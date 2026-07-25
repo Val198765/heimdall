@@ -1,36 +1,58 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Heimdall — Frontend
 
-## Getting Started
+Next.js (App Router) + TypeScript + Tailwind terminal UI. See the [root README](../README.md)
+for the full project overview and [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md) for design
+decisions.
 
-First, run the development server:
+## Setup
 
 ```bash
+npm install
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Open [http://localhost:3000](http://localhost:3000). Requires the backend running at
+`http://localhost:8000` (see [`../backend/README.md`](../backend/README.md)) — override the
+API base URL with a `.env.local`:
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+```
+NEXT_PUBLIC_API_URL=http://localhost:8000/api
+```
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## Pages
 
-## Learn More
+| Route | File | Purpose |
+|---|---|---|
+| `/` | `src/app/page.tsx` | Overview dashboard — default strategy vs. benchmark |
+| `/strategies` | `src/app/strategies/page.tsx` | Strategy Console — write & run `on_rebalance` code |
+| `/portfolio` | `src/app/portfolio/page.tsx` | Portfolio Builder — multi-sleeve blending with allocation dials |
+| `/risk` | `src/app/risk/page.tsx` | Risk & Optimization — bounds-constrained mean-variance optimizer |
+| `/settings` | `src/app/settings/page.tsx` | Engine-wide configuration |
 
-To learn more about Next.js, take a look at the following resources:
+## Components (`src/app/components/`)
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+- `NavShell` — sidebar nav + status bar shell, wraps every page via `layout.tsx`
+- `PerformanceChart` — two-series (portfolio vs. benchmark) line chart, built on
+  [`lightweight-charts`](https://github.com/tradingview/lightweight-charts)
+- `MultiSeriesChart` — arbitrary-series overlay chart (used for sleeve comparisons)
+- `AllocationDial` — hand-rolled radial drag control for sleeve weights
+- `FrontierChart` — plain-SVG scatter/line chart for the efficient frontier
+- `StatTile` — the small labeled-metric tiles used across all four analytics panels
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+## Design tokens
 
-## Deploy on Vercel
+All colors, spacing tokens, and the categorical chart palette live as CSS custom properties
+in `src/app/globals.css` — change them there rather than hardcoding hex values in components
+(the chart components are an exception: `lightweight-charts` draws to canvas and needs actual
+color strings, not `var(--x)`, so their series colors are hardcoded to match the tokens).
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+## Checks
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+```bash
+npx eslint .        # lint
+npx tsc --noEmit    # typecheck
+```
+
+No frontend test suite yet — verification has been manual (in-browser) against the real
+backend. If you add non-trivial component logic, consider adding Vitest + React Testing
+Library rather than continuing to rely solely on manual checks.

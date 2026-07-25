@@ -1,6 +1,6 @@
 """Shared helper: run each of several strategy "sleeves" through the backtest engine and
-collect their return series. Used by both the portfolio blend endpoint and the optimizer,
-so a sleeve's returns are computed identically in both places."""
+collect their full results. Used by both the portfolio blend endpoint and the optimizer, so a
+sleeve's returns/turnover/leverage are computed identically in both places."""
 
 from __future__ import annotations
 
@@ -9,15 +9,25 @@ from datetime import date
 import pandas as pd
 
 from app.data.feed import DataFeed
-from app.engine.backtest import BacktestEngine
+from app.engine.backtest import BacktestEngine, BacktestResult
 from app.engine.runner import CodeStrategy, StrategyRunError, compile_on_rebalance
 
 
 class SleeveSpec:
-    def __init__(self, name: str, code: str, symbols: list[str]) -> None:
+    """Exactly one of `symbols`/`universe_index` should be set — a fixed symbol list, or a
+    dynamic point-in-time index universe (see BacktestEngine.run)."""
+
+    def __init__(
+        self,
+        name: str,
+        code: str,
+        symbols: list[str] | None = None,
+        universe_index: str | None = None,
+    ) -> None:
         self.name = name
         self.code = code
         self.symbols = symbols
+        self.universe_index = universe_index
 
 
 def compute_sleeve_returns(
@@ -26,27 +36,61 @@ def compute_sleeve_returns(
     start: date,
     end: date,
     feed: DataFeed,
-) -> tuple[dict[str, pd.Series], pd.Series]:
-    """Returns ({sleeve_name: daily_returns}, benchmark_daily_returns), all aligned to the
-    same date index. Raises StrategyRunError (with the offending sleeve's name prefixed)
-    on a bad strategy or missing data."""
+) -> tuple[dict[str, BacktestResult], pd.Series]:
+    """Returns ({sleeve_name: BacktestResult}, benchmark_daily_returns), all aligned to the
+    same date index. Each sleeve is run gross of costs — the caller applies the cost model
+    once at the blended portfolio level (a fund has one MER and one financing line, not one
+    per sleeve). Raises StrategyRunError (with the offending sleeve's name prefixed) on a bad
+    strategy or missing data."""
 
     engine = BacktestEngine(feed)
-    sleeve_returns: dict[str, pd.Series] = {}
+    sleeve_results: dict[str, BacktestResult] = {}
     benchmark_returns: pd.Series | None = None
 
     for sleeve in sleeves:
         try:
             strategy = CodeStrategy(compile_on_rebalance(sleeve.code))
-            result = engine.run(strategy, sleeve.symbols, benchmark_symbol, start, end)
+            result = engine.run(
+                strategy,
+                universe=sleeve.symbols,
+                benchmark_symbol=benchmark_symbol,
+                start=start,
+                end=end,
+                universe_index=sleeve.universe_index,
+            )
         except StrategyRunError as exc:
             raise StrategyRunError(f"[{sleeve.name}] {exc}") from exc
         except Exception as exc:
             raise StrategyRunError(f"[{sleeve.name}] {exc}") from exc
 
-        sleeve_returns[sleeve.name] = result.portfolio_returns
+        sleeve_results[sleeve.name] = result
         if benchmark_returns is None:
             benchmark_returns = result.benchmark_returns
 
     assert benchmark_returns is not None
-    return sleeve_returns, benchmark_returns
+    return sleeve_results, benchmark_returns
+
+
+def sleeve_returns_frame(sleeve_results: dict[str, BacktestResult]) -> pd.DataFrame:
+    """Gross daily returns per sleeve, aligned into one DataFrame (missing days -> 0)."""
+    return pd.DataFrame({name: r.portfolio_returns for name, r in sleeve_results.items()}).fillna(0)
+
+
+def blend_sleeves(
+    sleeve_results: dict[str, BacktestResult], weights: pd.Series
+) -> tuple[pd.Series, pd.Series, pd.Series]:
+    """Combines each sleeve's gross returns, turnover, and leverage into one blended series,
+    weighted by capital allocation. Turnover/leverage use `abs(weight)` — a short allocation
+    to a sleeve still consumes capital and trades, so it still contributes to the fund's
+    overall turnover and gross exposure. The blended series are what the cost model (MER,
+    financing, trading costs) is applied to — once, at the fund level, not per sleeve."""
+
+    returns_frame = sleeve_returns_frame(sleeve_results)
+    turnover_frame = pd.DataFrame({name: r.turnover for name, r in sleeve_results.items()}).fillna(0)
+    leverage_frame = pd.DataFrame({name: r.leverage_ratio for name, r in sleeve_results.items()}).fillna(0)
+
+    w = weights.reindex(returns_frame.columns).fillna(0)
+    blended_returns = (returns_frame * w).sum(axis=1)
+    blended_turnover = (turnover_frame * w.abs()).sum(axis=1)
+    blended_leverage = (leverage_frame * w.abs()).sum(axis=1)
+    return blended_returns, blended_turnover, blended_leverage

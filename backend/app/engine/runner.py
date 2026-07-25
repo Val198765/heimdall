@@ -79,15 +79,24 @@ def compile_on_rebalance(code: str):
 def run_strategy_code(
     code: str,
     feed: DataFeed,
-    symbols: list[str],
+    symbols: list[str] | None,
     start: date,
     end: date,
+    universe_index: str | None = None,
 ) -> list[dict[str, Any]]:
     """Calls the compiled `on_rebalance` once per trading day in [start, end] with data
-    available up to and including that day. Returns a list of {date, weights} records."""
+    available up to and including that day. Returns a list of {date, weights} records.
+
+    Provide exactly one of `symbols` (fixed list) or `universe_index` (a Norgate
+    watchlist/index name — each day's snapshot is restricted to that day's actual point-in-time
+    constituents, same as BacktestEngine.run)."""
+
+    if bool(symbols) == bool(universe_index):
+        raise StrategyRunError("Provide exactly one of `symbols` or `universe_index`.")
 
     on_rebalance = compile_on_rebalance(code)
-    bars_by_symbol = {s: feed.get_eod_bars(s, start, end) for s in symbols}
+    roster = feed.get_universe_symbols(universe_index) if universe_index else symbols
+    bars_by_symbol = {s: feed.get_eod_bars(s, start, end) for s in roster}
 
     all_dates: set[pd.Timestamp] = set()
     for bars in bars_by_symbol.values():
@@ -96,20 +105,26 @@ def run_strategy_code(
 
     results: list[dict[str, Any]] = []
     for as_of in trading_days:
-        snapshot = MarketSnapshot(
-            as_of=as_of.date() if hasattr(as_of, "date") else as_of,
-            bars={s: df.loc[:as_of] for s, df in bars_by_symbol.items()},
-        )
+        as_of_date = as_of.date() if hasattr(as_of, "date") else as_of
+        if universe_index:
+            active_symbols = feed.get_index_constituents(universe_index, as_of_date)
+            snapshot_bars = {
+                s: bars_by_symbol[s].loc[:as_of] for s in active_symbols if s in bars_by_symbol
+            }
+        else:
+            snapshot_bars = {s: df.loc[:as_of] for s, df in bars_by_symbol.items()}
+
+        snapshot = MarketSnapshot(as_of=as_of_date, bars=snapshot_bars)
         try:
             weights = on_rebalance(snapshot)
         except Exception as exc:
-            raise StrategyRunError(f"Strategy raised an error on {as_of.date()}: {exc}") from exc
+            raise StrategyRunError(f"Strategy raised an error on {as_of_date}: {exc}") from exc
 
         if not isinstance(weights, dict):
             raise StrategyRunError(
                 f"on_rebalance must return a dict[str, float], got {type(weights).__name__}"
             )
 
-        results.append({"date": str(as_of.date()), "weights": weights})
+        results.append({"date": str(as_of_date), "weights": weights})
 
     return results

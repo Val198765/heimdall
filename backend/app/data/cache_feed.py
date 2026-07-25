@@ -52,6 +52,15 @@ class CachedFeed:
         row = membership.loc[as_of_ts]
         return [symbol for symbol, is_member in row.items() if is_member == 1]
 
+    def get_universe_symbols(self, index_symbol: str) -> list[str]:
+        path = MEMBERSHIP_DIR / f"{index_symbol}.parquet"
+        if not path.exists():
+            raise CacheMissError(
+                f"No cached membership for {index_symbol}. Run scripts/sync_norgate_cache.py first."
+            )
+        membership = pd.read_parquet(path)
+        return list(membership.columns)
+
 
 def write_price_cache(symbol: str, bars: pd.DataFrame) -> None:
     PRICES_DIR.mkdir(parents=True, exist_ok=True)

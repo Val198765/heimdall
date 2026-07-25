@@ -20,6 +20,13 @@ class DataFeed(Protocol):
         """Returns the constituent symbols of an index as of a given date (survivorship-bias-free)."""
         ...
 
+    def get_universe_symbols(self, index_symbol: str) -> list[str]:
+        """Returns every symbol that was EVER a constituent of the index (the full historical
+        roster) — distinct from `get_index_constituents`, which is point-in-time membership.
+        Used to bulk-load bars once for a dynamic universe, before filtering to each day's
+        actual membership."""
+        ...
+
 
 class CompositeFeed:
     """Tries `primary` first (fast, portable), falls back to `fallback` on a cache miss.
@@ -47,3 +54,11 @@ class CompositeFeed:
             return self.primary.get_index_constituents(index_symbol, as_of)
         except CacheMissError:
             return self.fallback.get_index_constituents(index_symbol, as_of)
+
+    def get_universe_symbols(self, index_symbol: str) -> list[str]:
+        from app.data.cache_feed import CacheMissError
+
+        try:
+            return self.primary.get_universe_symbols(index_symbol)
+        except CacheMissError:
+            return self.fallback.get_universe_symbols(index_symbol)

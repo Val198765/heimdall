@@ -31,7 +31,7 @@ class NorgateFeed:
         in the index against its membership flag on `as_of`, rather than returning today's list."""
         import norgatedata
 
-        universe = norgatedata.watchlist_symbols(f"{index_symbol} Current & Past")
+        universe = self.get_universe_symbols(index_symbol)
         members = []
         for symbol in universe:
             membership = norgatedata.index_constituent_timeseries(
@@ -41,3 +41,12 @@ class NorgateFeed:
             if as_of_ts in membership.index and membership.loc[as_of_ts, "Index Constituent"] == 1:
                 members.append(symbol)
         return members
+
+    def get_universe_symbols(self, index_symbol: str) -> list[str]:
+        """The full historical roster: every symbol that was ever a constituent of the index.
+        Slow-ish on live Norgate (this is a single watchlist lookup, cheap) — it's
+        `get_index_constituents` that's the expensive one on a large index without the
+        Parquet cache synced, since it iterates this whole roster per call."""
+        import norgatedata
+
+        return norgatedata.watchlist_symbols(f"{index_symbol} Current & Past")

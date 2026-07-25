@@ -8,6 +8,8 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
+from app.analytics.costs import CostModel
+
 SETTINGS_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "settings.json"
 
 
@@ -21,6 +23,16 @@ class EngineSettings(BaseModel):
     risk_free_rate: float = 0.0
     mode: str = "backtest"  # backtest | paper | live
 
+    # Cost & financing model defaults (see app/analytics/costs.py for the research behind
+    # these numbers) — every backtest/portfolio/risk request can override them per-run.
+    aum: float = 10_000_000.0
+    commission_bps: float = 1.0
+    slippage_bps: float = 5.0
+    mer_annual: float = 0.01
+    financing_base_rate: float = 0.045
+    financing_spread: float = 0.01
+    collateral_haircut: float = 1.02
+
 
 def load_settings() -> EngineSettings:
     if not SETTINGS_PATH.exists():
@@ -31,3 +43,15 @@ def load_settings() -> EngineSettings:
 def save_settings(settings: EngineSettings) -> None:
     SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
     SETTINGS_PATH.write_text(settings.model_dump_json(indent=2))
+
+
+def default_cost_model(settings: EngineSettings) -> CostModel:
+    return CostModel(
+        aum=settings.aum,
+        commission_bps=settings.commission_bps,
+        slippage_bps=settings.slippage_bps,
+        mer_annual=settings.mer_annual,
+        financing_base_rate=settings.financing_base_rate,
+        financing_spread=settings.financing_spread,
+        collateral_haircut=settings.collateral_haircut,
+    )

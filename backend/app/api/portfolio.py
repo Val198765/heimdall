@@ -1,16 +1,22 @@
 """Multi-strategy blending: allocate capital across several alpha sleeves and see the
-combined portfolio's performance and risk versus a single beta benchmark."""
+combined portfolio's performance and risk versus a single beta benchmark. The cost model
+(MER, trading costs, financing) is applied once at the blended fund level, not per sleeve —
+a fund pays one management fee and finances against its total exposure, not sleeve by sleeve."""
 
 from datetime import date
 
 import pandas as pd
 from fastapi import APIRouter
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
+from app.analytics.costs import CostModel
 from app.analytics.ex_post import compute_metrics
+from app.api.schemas import CostTotals, LeveragePoint, Metrics, build_leverage_series
+from app.core.settings_store import default_cost_model, load_settings
 from app.data.default_feed import default_feed
+from app.engine.backtest import apply_cost_model
 from app.engine.runner import StrategyRunError
-from app.engine.sleeves import SleeveSpec, compute_sleeve_returns
+from app.engine.sleeves import SleeveSpec, blend_sleeves, compute_sleeve_returns
 
 router = APIRouter(prefix="/portfolio", tags=["portfolio"])
 
@@ -18,8 +24,15 @@ router = APIRouter(prefix="/portfolio", tags=["portfolio"])
 class SleeveInput(BaseModel):
     name: str
     code: str
-    symbols: list[str]
+    symbols: list[str] | None = None
+    universe_index: str | None = None
     weight: float  # capital allocation to this sleeve; sleeves need not sum to 1 (gross leverage)
+
+    @model_validator(mode="after")
+    def _exactly_one_universe_source(self) -> "SleeveInput":
+        if bool(self.symbols) == bool(self.universe_index):
+            raise ValueError("Provide exactly one of `symbols` or `universe_index`.")
+        return self
 
 
 class BlendRequest(BaseModel):
@@ -27,11 +40,13 @@ class BlendRequest(BaseModel):
     benchmark_symbol: str
     start: date
     end: date
+    cost_model: CostModel | None = None
 
 
 class BlendSeriesPoint(BaseModel):
     date: str
-    blended_cum_return: float
+    blended_gross_cum_return: float
+    blended_net_cum_return: float
     benchmark_cum_return: float
 
 
@@ -40,22 +55,15 @@ class SleevePoint(BaseModel):
     cum_return: float
 
 
-class BlendMetrics(BaseModel):
-    information_ratio: float | None
-    tracking_error: float | None
-    active_return_annualized: float | None
-    hit_rate: float | None
-    max_drawdown: float | None
-    sharpe: float | None
-    benchmark_sharpe: float | None
-
-
 class BlendResponse(BaseModel):
     ok: bool
-    gross_leverage: float = 0.0
+    capital_allocation_leverage: float = 0.0  # sum(|sleeve weight|) — capital allocated, not trading exposure
     series: list[BlendSeriesPoint] = []
     sleeve_series: dict[str, list[SleevePoint]] = {}
-    metrics: BlendMetrics | None = None
+    gross_metrics: Metrics | None = None
+    net_metrics: Metrics | None = None
+    cost_totals: CostTotals | None = None
+    leverage_series: list[LeveragePoint] = []
     error: str | None = None
 
 
@@ -65,8 +73,11 @@ def run_portfolio_backtest(request: BlendRequest) -> BlendResponse:
         return BlendResponse(ok=False, error="Add at least one sleeve.")
 
     try:
-        sleeve_returns, benchmark_returns = compute_sleeve_returns(
-            [SleeveSpec(s.name, s.code, s.symbols) for s in request.sleeves],
+        sleeve_results, benchmark_returns = compute_sleeve_returns(
+            [
+                SleeveSpec(s.name, s.code, s.symbols, s.universe_index)
+                for s in request.sleeves
+            ],
             request.benchmark_symbol,
             request.start,
             request.end,
@@ -77,38 +88,48 @@ def run_portfolio_backtest(request: BlendRequest) -> BlendResponse:
     except Exception as exc:  # noqa: BLE001 - surface engine/data errors to the caller
         return BlendResponse(ok=False, error=str(exc))
 
-    returns_frame = pd.DataFrame(sleeve_returns).fillna(0)
     weights = pd.Series({s.name: s.weight for s in request.sleeves})
-    gross_leverage = float(weights.abs().sum())
+    capital_allocation_leverage = float(weights.abs().sum())
 
-    blended_returns = (returns_frame * weights).sum(axis=1)
-    benchmark_returns = benchmark_returns.reindex(blended_returns.index).fillna(0)
+    blended_gross, blended_turnover, blended_leverage = blend_sleeves(sleeve_results, weights)
+    benchmark_returns = benchmark_returns.reindex(blended_gross.index).fillna(0)
 
-    blended_cum = (1 + blended_returns).cumprod() - 1
+    cost_model = request.cost_model or default_cost_model(load_settings())
+    net_returns, nav, revolver_draw, cost_totals = apply_cost_model(
+        blended_gross, blended_turnover, blended_leverage, cost_model
+    )
+
+    gross_cum = (1 + blended_gross).cumprod() - 1
+    net_cum = (1 + net_returns).cumprod() - 1
     benchmark_cum = (1 + benchmark_returns).cumprod() - 1
 
     series = [
         BlendSeriesPoint(
             date=str(d.date()),
-            blended_cum_return=float(blended_cum.loc[d]),
+            blended_gross_cum_return=float(gross_cum.loc[d]),
+            blended_net_cum_return=float(net_cum.loc[d]),
             benchmark_cum_return=float(benchmark_cum.loc[d]),
         )
-        for d in blended_cum.index
+        for d in gross_cum.index
     ]
 
     sleeve_series = {}
-    for name, returns in sleeve_returns.items():
-        cum = (1 + returns.fillna(0)).cumprod() - 1
+    for name, result in sleeve_results.items():
+        cum = (1 + result.portfolio_returns.fillna(0)).cumprod() - 1
         sleeve_series[name] = [
             SleevePoint(date=str(d.date()), cum_return=float(cum.loc[d])) for d in cum.index
         ]
 
-    metrics = BlendMetrics(**compute_metrics(blended_returns, benchmark_returns))
+    gross_metrics = Metrics(**compute_metrics(blended_gross, benchmark_returns))
+    net_metrics = Metrics(**compute_metrics(net_returns, benchmark_returns))
 
     return BlendResponse(
         ok=True,
-        gross_leverage=gross_leverage,
+        capital_allocation_leverage=capital_allocation_leverage,
         series=series,
         sleeve_series=sleeve_series,
-        metrics=metrics,
+        gross_metrics=gross_metrics,
+        net_metrics=net_metrics,
+        cost_totals=CostTotals(**cost_totals),
+        leverage_series=build_leverage_series(nav, blended_leverage, revolver_draw),
     )

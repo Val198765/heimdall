@@ -7,6 +7,7 @@ from app.api.risk import router as risk_router
 from app.api.routes import router
 from app.api.settings import router as settings_router
 from app.api.strategies import router as strategies_router
+from app.api.strategy_library import router as strategy_library_router
 from app.core.config import settings
 
 app = FastAPI(title=settings.app_name)
@@ -24,3 +25,4 @@ app.include_router(strategies_router, prefix="/api")
 app.include_router(backtest_router, prefix="/api")
 app.include_router(portfolio_router, prefix="/api")
 app.include_router(risk_router, prefix="/api")
+app.include_router(strategy_library_router, prefix="/api")

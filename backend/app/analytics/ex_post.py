@@ -43,3 +43,22 @@ def sharpe_ratio(returns: pd.Series, risk_free: float = 0.0, periods_per_year: i
     if excess.std() == 0:
         return float("nan")
     return (excess.mean() / excess.std()) * np.sqrt(periods_per_year)
+
+
+def safe_float(value: float) -> float | None:
+    """NaN doesn't survive JSON — collapse it to None so API responses stay valid JSON."""
+    return None if value != value else float(value)  # NaN != NaN
+
+
+def compute_metrics(portfolio_returns: pd.Series, benchmark_returns: pd.Series) -> dict[str, float | None]:
+    return {
+        "information_ratio": safe_float(information_ratio(portfolio_returns, benchmark_returns)),
+        "tracking_error": safe_float(tracking_error(portfolio_returns, benchmark_returns)),
+        "active_return_annualized": safe_float(
+            active_return(portfolio_returns, benchmark_returns).mean() * 252
+        ),
+        "hit_rate": safe_float(hit_rate(portfolio_returns, benchmark_returns)),
+        "max_drawdown": safe_float(max_drawdown(portfolio_returns)),
+        "sharpe": safe_float(sharpe_ratio(portfolio_returns)),
+        "benchmark_sharpe": safe_float(sharpe_ratio(benchmark_returns)),
+    }

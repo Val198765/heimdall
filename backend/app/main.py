@@ -1,6 +1,9 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.backtest import router as backtest_router
+from app.api.portfolio import router as portfolio_router
+from app.api.risk import router as risk_router
 from app.api.routes import router
 from app.api.settings import router as settings_router
 from app.api.strategies import router as strategies_router
@@ -18,3 +21,6 @@ app.add_middleware(
 app.include_router(router, prefix="/api")
 app.include_router(settings_router, prefix="/api")
 app.include_router(strategies_router, prefix="/api")
+app.include_router(backtest_router, prefix="/api")
+app.include_router(portfolio_router, prefix="/api")
+app.include_router(risk_router, prefix="/api")

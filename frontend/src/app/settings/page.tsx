@@ -34,7 +34,7 @@ export default function SettingsPage() {
   }, []);
 
   if (!settings) {
-    return <p className="text-zinc-500">Loading settings…</p>;
+    return <p style={{ color: "var(--text-muted)" }}>Loading settings…</p>;
   }
 
   const update = <K extends keyof EngineSettings>(key: K, value: EngineSettings[K]) => {
@@ -53,13 +53,13 @@ export default function SettingsPage() {
 
   return (
     <div>
-      <h1 className="text-2xl font-semibold tracking-tight">Engine Settings</h1>
-      <p className="mt-2 text-sm text-zinc-400">
+      <h1 className="text-sm font-semibold tracking-tight">Engine Settings</h1>
+      <p className="mt-1 text-[12px]" style={{ color: "var(--text-muted)" }}>
         Requirements every backtest and live run reads from — universe, benchmark,
         rebalance timing, and leverage limits.
       </p>
 
-      <div className="mt-8 grid max-w-2xl gap-6 rounded-lg border border-zinc-800 bg-zinc-900/50 p-6">
+      <div className="panel mt-4 grid max-w-2xl gap-5 p-5">
         <Field label={FIELD_LABELS.benchmark_symbol}>
           <input
             className="input"
@@ -133,15 +133,12 @@ export default function SettingsPage() {
         </Field>
 
         <div className="flex items-center gap-3">
-          <button
-            onClick={save}
-            className="rounded-md bg-zinc-100 px-4 py-2 text-sm font-medium text-zinc-900 hover:bg-white"
-          >
+          <button onClick={save} className="btn-primary">
             Save settings
           </button>
-          {status === "saving" && <span className="text-sm text-zinc-500">Saving…</span>}
-          {status === "saved" && <span className="text-sm text-emerald-400">Saved</span>}
-          {status === "error" && <span className="text-sm text-red-400">Failed to save</span>}
+          {status === "saving" && <span className="text-[12px]" style={{ color: "var(--text-muted)" }}>Saving…</span>}
+          {status === "saved" && <span className="text-[12px]" style={{ color: "var(--status-good)" }}>Saved</span>}
+          {status === "error" && <span className="text-[12px]" style={{ color: "var(--status-critical)" }}>Failed to save</span>}
         </div>
       </div>
     </div>
@@ -151,9 +148,7 @@ export default function SettingsPage() {
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <label className="block">
-      <span className="mb-1.5 block text-xs uppercase tracking-widest text-zinc-500">
-        {label}
-      </span>
+      <span className="panel-label mb-1.5 block">{label}</span>
       {children}
     </label>
   );

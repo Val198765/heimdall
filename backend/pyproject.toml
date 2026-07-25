@@ -11,6 +11,8 @@ dependencies = [
     "pandas==2.3.3",
     "numpy==2.3.5",
     "norgatedata==1.0.77",
+    "pyarrow==18.1.0",
+    "scipy==1.16.2",
 ]
 
 [project.optional-dependencies]
@@ -22,6 +24,9 @@ dev = [
 
 [tool.ruff]
 line-length = 100
+
+[tool.setuptools.packages.find]
+include = ["app*"]
 
 [build-system]
 requires = ["setuptools>=68"]

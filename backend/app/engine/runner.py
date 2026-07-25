@@ -48,16 +48,21 @@ class StrategyRunError(Exception):
     pass
 
 
-def run_strategy_code(
-    code: str,
-    feed: DataFeed,
-    symbols: list[str],
-    start: date,
-    end: date,
-) -> list[dict[str, Any]]:
-    """Compiles `code` (must define `on_rebalance(snapshot) -> dict[str, float]`), then calls it
-    once per trading day in [start, end] with data available up to and including that day.
-    Returns a list of {date, weights} records — one per rebalance date."""
+class CodeStrategy:
+    """Adapts a compiled `on_rebalance` function into the Strategy protocol the
+    BacktestEngine expects."""
+
+    def __init__(self, on_rebalance) -> None:
+        self._on_rebalance = on_rebalance
+
+    def on_rebalance(self, snapshot: MarketSnapshot) -> dict[str, float]:
+        return self._on_rebalance(snapshot)
+
+
+def compile_on_rebalance(code: str):
+    """Compiles `code` (must define `on_rebalance(snapshot) -> dict[str, float]`) with the
+    trimmed builtins namespace, and returns the callable. Shared by the strategy console,
+    single-strategy backtests, and multi-strategy portfolio blends."""
 
     namespace: dict[str, Any] = {"__builtins__": _SAFE_BUILTINS, "pd": pd}
     try:
@@ -68,7 +73,20 @@ def run_strategy_code(
     on_rebalance = namespace.get("on_rebalance")
     if on_rebalance is None or not callable(on_rebalance):
         raise StrategyRunError("Strategy code must define a function `on_rebalance(snapshot)`.")
+    return on_rebalance
 
+
+def run_strategy_code(
+    code: str,
+    feed: DataFeed,
+    symbols: list[str],
+    start: date,
+    end: date,
+) -> list[dict[str, Any]]:
+    """Calls the compiled `on_rebalance` once per trading day in [start, end] with data
+    available up to and including that day. Returns a list of {date, weights} records."""
+
+    on_rebalance = compile_on_rebalance(code)
     bars_by_symbol = {s: feed.get_eod_bars(s, start, end) for s in symbols}
 
     all_dates: set[pd.Timestamp] = set()

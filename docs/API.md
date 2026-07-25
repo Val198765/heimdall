@@ -13,22 +13,24 @@ def on_rebalance(snapshot):
     return {"AAPL": 0.5, "MSFT": 0.5}  # target weights
 ```
 
+A universe is always **exactly one** of `symbols` (a fixed list) or `universe_index` (a
+Norgate watchlist/index name, e.g. `"Dow Jones Industrial Average"` — the engine restricts
+each day's snapshot to that day's actual point-in-time constituents). Every endpoint below
+that takes a universe validates this and returns a 422 if both or neither are set.
+
 ---
 
 ## `GET /health`
 
-Health check.
-
-**Response**
-```json
-{"status": "ok"}
-```
+Health check. **Response**: `{"status": "ok"}`
 
 ---
 
 ## `GET /settings` / `PUT /settings`
 
-Engine-wide configuration, persisted to `backend/data/settings.json`.
+Engine-wide configuration, persisted to `backend/data/settings.json`. Also the source of the
+default `cost_model` used by `/backtest/run`, `/portfolio/backtest`, and `/risk/optimize` when
+a request doesn't override it.
 
 **Schema (`EngineSettings`)**
 ```json
@@ -40,12 +42,41 @@ Engine-wide configuration, persisted to `backend/data/settings.json`.
   "execution_timing": "next_close",
   "max_gross_leverage": 1.0,
   "risk_free_rate": 0.0,
-  "mode": "backtest"
+  "mode": "backtest",
+  "aum": 10000000.0,
+  "commission_bps": 1.0,
+  "slippage_bps": 5.0,
+  "mer_annual": 0.01,
+  "financing_base_rate": 0.045,
+  "financing_spread": 0.01,
+  "collateral_haircut": 1.02
 }
 ```
 
 `GET` returns the current settings (defaults above if never saved). `PUT` accepts the same
 shape and persists it.
+
+---
+
+## `GET /strategy-library` / `POST /strategy-library` / `PUT /strategy-library/{id}` / `DELETE /strategy-library/{id}`
+
+CRUD for the strategy library — named, reusable strategies picked as sleeves in Portfolio
+Builder and Risk & Optimization.
+
+**Schema (`SavedStrategy`)**
+```json
+{
+  "id": "1978c8de64f54ef59bba6831087679b4",
+  "name": "Dow EW",
+  "code": "def on_rebalance(snapshot):\n    ...",
+  "symbols": null,
+  "universe_index": "Dow Jones Industrial Average"
+}
+```
+
+`GET` returns the full list. `POST` creates one (`id` is server-assigned, ignored if sent).
+`PUT /{id}` replaces one; 404 if the id doesn't exist. `DELETE /{id}` removes one; 404 if
+missing, otherwise `{"ok": true}`.
 
 ---
 
@@ -60,6 +91,7 @@ Console for fast iteration.
 {
   "code": "def on_rebalance(snapshot):\n    s = list(snapshot.bars.keys())\n    w = 1.0/len(s)\n    return {x: w for x in s}",
   "symbols": ["AAPL", "MSFT"],
+  "universe_index": null,
   "start": "2024-08-01",
   "end": "2024-08-15"
 }
@@ -77,88 +109,117 @@ Console for fast iteration.
 }
 ```
 
-On a bad strategy (syntax error, missing `on_rebalance`, or a raised exception), `ok` is
-`false` and `error` holds a human-readable message; `results` is empty.
+On a bad strategy (syntax error, missing `on_rebalance`, a raised exception, or a bad
+universe) `ok` is `false` and `error` holds a human-readable message; `results` is empty.
 
 ---
 
 ## `POST /backtest/run`
 
-Runs a single strategy through the full backtest engine (the N → N+1 → N+2 timing model) and
-returns a cumulative-return series plus ex post metrics vs. a benchmark. Powers the Overview
-dashboard's performance chart.
+Runs a single strategy through the full backtest engine (the N → N+1 → N+2 timing model, plus
+the cost/financing model) and returns gross **and** net cumulative-return series, both sets
+of ex post metrics, the realized cost breakdown, and the NAV/leverage/revolver-draw path.
+Powers the Overview dashboard.
 
 **Request**
 ```json
 {
   "code": "def on_rebalance(snapshot): ...",
   "symbols": ["AAPL", "MSFT"],
+  "universe_index": null,
   "benchmark_symbol": "SPY",
   "start": "2024-08-01",
-  "end": "2024-09-15"
+  "end": "2024-09-15",
+  "cost_model": null
 }
 ```
+
+`cost_model` is optional — omit it (or send `null`) to use Settings' defaults, or supply a
+full or partial override (`{"commission_bps": 0.0, "mer_annual": 0.02, ...}` — the `CostModel`
+shape shown under `/settings` above, all fields optional with the same defaults) to test a
+scenario without changing global settings.
 
 **Response**
 ```json
 {
   "ok": true,
   "series": [
-    {"date": "2024-08-05", "portfolio_cum_return": -0.0404, "benchmark_cum_return": -0.0291},
+    {"date": "2024-08-05", "gross_cum_return": -0.0404, "net_cum_return": -0.0450, "benchmark_cum_return": -0.0291},
     ...
   ],
-  "metrics": {
-    "information_ratio": -1.73,
-    "tracking_error": 0.094,
-    "active_return_annualized": -0.163,
-    "hit_rate": 0.414,
-    "max_drawdown": -0.0398,
-    "sharpe": 1.66,
-    "benchmark_sharpe": 2.70
+  "gross_metrics": {
+    "information_ratio": -1.73, "tracking_error": 0.094, "active_return_annualized": -0.163,
+    "hit_rate": 0.414, "max_drawdown": -0.0398, "sharpe": 1.66, "benchmark_sharpe": 2.70
   },
+  "net_metrics": { "...": "same shape as gross_metrics, computed on net_returns" },
+  "cost_totals": {
+    "total_commission": 1000.0,
+    "total_slippage": 5000.0,
+    "total_financing": 0.0,
+    "total_mer": 11612.27,
+    "trading_expense_ratio_annualized": 0.0052,
+    "financing_expense_ratio_annualized": 0.0,
+    "mer_realized_annualized": 0.00999,
+    "total_expense_ratio_annualized": 0.0152
+  },
+  "leverage_series": [
+    {"date": "2024-08-05", "nav": 10086414.5, "leverage_ratio": 1.0, "revolver_draw": 0.0},
+    ...
+  ],
   "error": null
 }
 ```
 
 Any metric that would be `NaN` (e.g. tracking error of zero making information ratio
-undefined) is returned as `null`.
+undefined) is returned as `null`. `total_expense_ratio_annualized` is this project's TER
+definition: MER + realized trading expense ratio + realized financing expense ratio — see
+[docs/ARCHITECTURE.md](ARCHITECTURE.md#cost--financing-model).
 
 ---
 
 ## `POST /portfolio/backtest`
 
-Runs **multiple** strategy "sleeves" independently, blends their returns by a per-sleeve
-weight, and returns the blended result vs. benchmark plus each sleeve's own cumulative
-return (for overlay charting). Weights don't need to sum to 1 — `gross_leverage` reports
-the sum of absolute weights.
+Runs **multiple** strategy "sleeves" independently (gross of costs), blends their returns by
+a per-sleeve capital-allocation weight, applies the cost model **once at the blended level**
+(one MER/financing line for the whole book), and returns the blended gross/net result vs.
+benchmark plus each sleeve's own gross cumulative return (for overlay charting).
 
 **Request**
 ```json
 {
   "sleeves": [
-    {"name": "TechEW", "code": "def on_rebalance(snapshot): ...", "symbols": ["AAPL", "MSFT"], "weight": 0.6},
-    {"name": "SingleAAPL", "code": "def on_rebalance(snapshot): return {\"AAPL\": 1.0}", "symbols": ["AAPL"], "weight": 0.4}
+    {"name": "TechEW", "code": "def on_rebalance(snapshot): ...", "symbols": ["AAPL", "MSFT"], "universe_index": null, "weight": 0.6},
+    {"name": "DowMomentum", "code": "def on_rebalance(snapshot): ...", "symbols": null, "universe_index": "Dow Jones Industrial Average", "weight": 0.4}
   ],
   "benchmark_symbol": "SPY",
   "start": "2024-08-01",
-  "end": "2024-09-15"
+  "end": "2024-09-15",
+  "cost_model": null
 }
 ```
+
+Sleeve weights don't need to sum to 1 — `capital_allocation_leverage` in the response reports
+the sum of their absolute values (distinct from the day-by-day `leverage_ratio` in
+`leverage_series`, which reflects the sleeves' own internal trading exposure scaled by
+allocation, and is what the cost model actually uses for financing).
 
 **Response**
 ```json
 {
   "ok": true,
-  "gross_leverage": 1.0,
+  "capital_allocation_leverage": 1.0,
   "series": [
-    {"date": "2024-08-05", "blended_cum_return": -0.0435, "benchmark_cum_return": -0.0291},
+    {"date": "2024-08-05", "blended_gross_cum_return": -0.0435, "blended_net_cum_return": -0.0480, "benchmark_cum_return": -0.0291},
     ...
   ],
   "sleeve_series": {
     "TechEW": [{"date": "2024-08-05", "cum_return": -0.040}, ...],
-    "SingleAAPL": [{"date": "2024-08-05", "cum_return": -0.048}, ...]
+    "DowMomentum": [{"date": "2024-08-05", "cum_return": -0.048}, ...]
   },
-  "metrics": { "...": "same shape as /backtest/run's metrics" },
+  "gross_metrics": { "...": "same shape as /backtest/run" },
+  "net_metrics": { "...": "same shape as /backtest/run" },
+  "cost_totals": { "...": "same shape as /backtest/run" },
+  "leverage_series": [ "...": "same shape as /backtest/run" ],
   "error": null
 }
 ```
@@ -168,23 +229,25 @@ the sum of absolute weights.
 ## `POST /risk/optimize`
 
 Bounds-constrained mean-variance optimization across sleeves: given each sleeve's historical
-return series (computed the same way as `/portfolio/backtest`), solves for the weights that
-maximize `mu·w - risk_aversion * w'Σw` subject to per-sleeve `[min_weight, max_weight]` bounds
-and a gross leverage cap. Also returns an efficient frontier (the same problem re-solved
-across a range of `risk_aversion` values) for charting.
+**gross** return series (computed the same way as `/portfolio/backtest`), solves for the
+weights that maximize `mu·w - risk_aversion * w'Σw` subject to per-sleeve
+`[min_weight, max_weight]` bounds and a gross leverage cap, then blends the resulting weights
+and applies the cost model exactly like `/portfolio/backtest`. Also returns an efficient
+frontier (the same optimization re-solved across a range of `risk_aversion` values) for charting.
 
 **Request**
 ```json
 {
   "sleeves": [
-    {"name": "TechEW", "code": "def on_rebalance(snapshot): ...", "symbols": ["AAPL", "MSFT"], "min_weight": 0.0, "max_weight": 1.0},
-    {"name": "SingleAAPL", "code": "def on_rebalance(snapshot): return {\"AAPL\": 1.0}", "symbols": ["AAPL"], "min_weight": 0.0, "max_weight": 1.0}
+    {"name": "TechEW", "code": "def on_rebalance(snapshot): ...", "symbols": ["AAPL", "MSFT"], "universe_index": null, "min_weight": 0.0, "max_weight": 1.0},
+    {"name": "DowMomentum", "code": "def on_rebalance(snapshot): ...", "symbols": null, "universe_index": "Dow Jones Industrial Average", "min_weight": 0.0, "max_weight": 1.0}
   ],
   "benchmark_symbol": "SPY",
   "start": "2024-08-01",
   "end": "2024-09-15",
   "max_gross_leverage": 1.0,
-  "risk_aversion": 3.0
+  "risk_aversion": 3.0,
+  "cost_model": null
 }
 ```
 
@@ -196,14 +259,17 @@ Moderate → 5, Aggressive → 1.
 ```json
 {
   "ok": true,
-  "weights": {"TechEW": 1.0, "SingleAAPL": 0.0},
+  "weights": {"TechEW": 1.0, "DowMomentum": 0.0},
   "expected_return_annualized": 0.3147,
   "volatility_annualized": 0.1897,
   "series": [
-    {"date": "2024-08-05", "blended_cum_return": -0.0404, "benchmark_cum_return": -0.0291},
+    {"date": "2024-08-05", "blended_gross_cum_return": -0.0404, "blended_net_cum_return": -0.0421, "benchmark_cum_return": -0.0291},
     ...
   ],
-  "metrics": { "...": "same shape as /backtest/run's metrics" },
+  "gross_metrics": { "...": "same shape as /backtest/run" },
+  "net_metrics": { "...": "same shape as /backtest/run" },
+  "cost_totals": { "...": "same shape as /backtest/run" },
+  "leverage_series": [ "...": "same shape as /backtest/run" ],
   "frontier": [
     {"risk_aversion": 0.1, "expected_return_annualized": 0.252, "volatility_annualized": 0.317},
     ...
@@ -219,5 +285,5 @@ Moderate → 5, Aggressive → 1.
 Every endpoint above returns `ok: false` with a populated `error` string on failure — bad
 strategy code, a symbol with no data in range, an empty sleeve list, etc. — rather than an
 HTTP error status, so the frontend can render the message inline without special-casing HTTP
-status codes. (Malformed request bodies that fail Pydantic validation still return a
-standard FastAPI 422.)
+status codes. (Malformed request bodies — e.g. both `symbols` and `universe_index` set, or
+neither — still return a standard FastAPI 422.)

@@ -83,13 +83,33 @@ NorgateFeed ──┘     (cache first, live fallback on a miss)
 ```
 
 `DataFeed` ([`data/feed.py`](../backend/app/data/feed.py)) is the protocol every adapter
-implements: `get_eod_bars(symbol, start, end)` and `get_index_constituents(index, as_of)`
-(the latter is point-in-time / survivorship-bias-free — it checks each symbol that was
-*ever* in the index against its membership flag on that date, not today's constituent list).
+implements: `get_eod_bars(symbol, start, end)`, `get_index_constituents(index, as_of)` (the
+point-in-time / survivorship-bias-free membership — checks each symbol that was *ever* in the
+index against its membership flag on that date, not today's constituent list), and
+`get_universe_symbols(index)` (the full historical roster — every symbol ever in the index,
+used to bulk-load bars once before filtering to each day's actual membership; see
+[Dynamic universe](#dynamic-point-in-time-universe) below).
 
 `JMTLBlendedFeed` ([`data/jmtl_feed.py`](../backend/app/data/jmtl_feed.py)) is a stub adapter
 meant to re-point the JMTL index-series engine's leverage/roll logic at Norgate-sourced bars.
 Not wired up yet.
+
+## Dynamic (point-in-time) universe
+
+`BacktestEngine.run` takes either `universe: list[str]` (a fixed symbol list) or
+`universe_index: str` (a Norgate watchlist/index name) — exactly one, validated at the top of
+`run()`. When `universe_index` is set: the engine calls `get_universe_symbols` once to bulk-load
+bars for the full historical roster, then at each signal day calls `get_index_constituents`
+to get that day's actual point-in-time membership and restricts `snapshot.bars` to just those
+symbols. A strategy written against a dynamic universe never hardcodes tickers — it sees
+`list(snapshot.bars.keys())`, whatever that was on that date — so "run this against everyone
+in the S&P 500" is a real, survivorship-bias-free operation instead of a fixed list someone
+maintains by hand.
+
+**Performance caveat, not hidden**: `get_index_constituents` on live Norgate iterates the
+entire roster per call — fine for something like the Dow 30, slow for the S&P 500 without the
+Parquet cache synced first (`scripts/sync_norgate_cache.py`). Large universes should always
+go through the cache.
 
 ## Strategy code execution: trust model
 
@@ -128,24 +148,78 @@ These are architecturally different problems, kept in separate modules on purpos
   error or VaR *before* the strategy has traded. This needs an actual risk model — a choice
   not yet made (sample covariance vs. shrinkage estimator vs. factor model).
 
+## Cost & financing model
+
+`analytics/costs.py` defines `CostModel` — commission/slippage (bps of turnover), a daily-
+accrued MER, and financing interest on any gross exposure beyond 1.0x NAV, collateralized at
+a haircut and drawn from a modeled revolver. Defaults are grounded in real convention, not
+invented: **102% collateral haircut** is the standard US equity securities-lending margin and
+the Canadian mutual-fund regulatory minimum for repo collateral; the **financing rate**
+(4.5% base + 1.0% spread) mirrors how SOFR-referenced portfolio financing is actually priced;
+**commission/slippage** as bps-of-turnover is standard backtesting practice (commissions are
+the easy, roughly-fixed part of transaction costs; slippage the harder, liquidity-dependent
+part).
+
+`BacktestEngine.run(..., cost_model=None)` — `None` (the default) means no costs applied at
+all, reproducing the engine's original behavior exactly, so nothing that predates the cost
+model needed to change. When a `CostModel` is supplied, `apply_cost_model` (in
+`engine/backtest.py`, public — not engine-private, see below) walks NAV forward day by day:
+
+- **Turnover** — `Σ|w_new - w_old|` between consecutive rebalances — drives trading costs.
+- **Leverage** — `Σ|w|` from the weights just decided — anything over 1.0x is `excess`;
+  `collateral_required = excess * NAV * haircut` is the modeled revolver draw for that day;
+  financing interest is `draw * annual_rate / 252`.
+- **MER** accrues every day regardless of rebalancing: `NAV * mer_annual / 252`.
+- `net_return = gross_return - (trading_cost + financing_interest + mer) / prior_NAV`, then
+  `NAV` compounds forward on `net_return`.
+
+`BacktestResult` gained `net_returns`, `nav`, `leverage_ratio`, `revolver_draw`, `turnover`,
+and `cost_totals` (dollar totals plus each annualized as a % of average NAV — trading costs
+and financing costs annualized this way plus MER's realized rate together form **TER**, this
+project's explicit definition: MER + realized trading expense ratio + realized financing
+expense ratio. The term is genuinely inconsistent across the industry — this is a documented
+choice, not an assumption of universal meaning).
+
+**Known simplification, not hidden**: all exposure beyond 1.0x NAV is financed identically
+whether it comes from a long position or a short — a real short-borrow desk prices individual
+"hard to borrow" names very differently. Fine for a research/backtesting engine; would need
+real desk-level borrow rates before this became a live trading cost model.
+
 ## Multi-strategy blending and optimization
 
 `engine/sleeves.py` provides `compute_sleeve_returns` — runs each of several strategies
-independently through `BacktestEngine` and returns their aligned daily return series. This
-is the shared primitive behind two features:
+independently through `BacktestEngine` (gross of costs) and returns their full
+`BacktestResult`s, aligned to the same benchmark. Two more helpers there — `sleeve_returns_frame`
+and `blend_sleeves` — combine sleeves' gross returns, turnover, and leverage into one blended
+series, weighted by capital allocation (`abs(weight)` for turnover/leverage, since a short
+allocation to a sleeve still trades and still consumes exposure). **The cost model is applied
+once, at this blended level** — a fund pays one MER and finances against its total exposure,
+not one per sleeve. This is the shared primitive behind two features:
 
 - **Portfolio Builder** (`api/portfolio.py`): takes user-specified weights per sleeve
-  (allocation dials in the UI) and computes `blended_returns = Σ weight_i * sleeve_returns_i`.
-  Weights don't have to sum to 1 — the sum of their absolute values is reported as gross
-  leverage.
-- **Risk & Optimization** (`api/risk.py`, `analytics/optimizer.py`): given the same sleeve
-  return series, computes their sample mean (`mu`) and covariance (`Sigma`), then solves
-  `maximize mu·w - risk_aversion * w'Σw` subject to per-sleeve weight bounds and a gross
-  leverage cap, via `scipy.optimize.minimize` (SLSQP). The "efficient frontier" shown in the
-  UI sweeps `risk_aversion` across a range and re-solves at each point — it's a simple
-  mean-variance model with no transaction costs and no factor risk model, meant as a
-  starting point for "what allocation would have worked historically, given these bounds,"
-  not a production risk system.
+  (allocation dials in the UI), blends, then applies the cost model to get net-of-cost
+  performance. Weights don't have to sum to 1 — `capital_allocation_leverage` (the sum of
+  their absolute values) is reported separately from the day-by-day trading `leverage_ratio`
+  the cost model actually uses.
+- **Risk & Optimization** (`api/risk.py`, `analytics/optimizer.py`): computes each sleeve's
+  sample mean (`mu`) and covariance (`Sigma`) from **gross** returns (asset-level return
+  characteristics — costs shouldn't distort the optimizer's view of the assets themselves),
+  solves `maximize mu·w - risk_aversion * w'Σw` subject to per-sleeve weight bounds and a
+  gross leverage cap via `scipy.optimize.minimize` (SLSQP), then blends the *resulting*
+  weights the same way Portfolio Builder does and applies the cost model afterward. The
+  "efficient frontier" sweeps `risk_aversion` across a range and re-solves at each point —
+  a simple mean-variance model with no factor risk model, meant as a starting point for "what
+  allocation would have worked historically, given these bounds," not a production risk system.
+
+## Strategy Library
+
+`core/strategy_store.py` persists named strategies (`SavedStrategy`: id, name, code, and
+exactly one of `symbols`/`universe_index`) to a JSON file, same pattern as `settings_store.py`.
+`api/strategy_library.py` exposes full CRUD. This exists so a strategy written once in the
+Strategy Console can be picked — possibly several at once, via the frontend's
+`StrategyPicker` component — into Portfolio Builder or Risk & Optimization sleeves, instead
+of re-pasting its code every time. Ad-hoc, unsaved custom-code sleeves remain available
+alongside the library in both pages — saving isn't required to use a strategy, just to reuse it.
 
 ## Frontend
 
@@ -153,15 +227,24 @@ Next.js (App Router) + TypeScript + Tailwind, deliberately dense rather than spa
 brief was "a terminal, not a vibe-coded web app." Design tokens (colors, categorical palette)
 live in [`globals.css`](../frontend/src/app/globals.css) as CSS custom properties. Charts use
 TradingView's `lightweight-charts` (not the hosted TradingView widget — the open-source
-canvas-rendering library) via two thin wrapper components:
+canvas-rendering library) via a few thin wrapper components:
 
-- `PerformanceChart` — two fixed series (portfolio vs. benchmark), used on Overview and Risk pages.
-- `MultiSeriesChart` — an arbitrary list of named series, used on Portfolio Builder to overlay
-  the blend, benchmark, and each sleeve. Note: this component's chart-creation effect must
+- `PerformanceChart` — a fixed two-series (portfolio vs. benchmark) chart; still used where
+  only two series are needed.
+- `MultiSeriesChart` — an arbitrary list of named series; used everywhere gross/net/benchmark
+  or per-sleeve overlays are shown (Overview, Portfolio Builder, Risk & Optimization). Also
+  used for the NAV/revolver-draw charts via its `valueFormat="dollar"` option (percent is the
+  default; lightweight-charts needs an actual `PriceFormatCustom` formatter function for
+  dollars, not just a different number). Note: this component's chart-creation effect must
   reset `seriesRefs.current = []` in its cleanup — without that, React Strict Mode's
   dev-mode double-invoke leaves stale series references pointing at an already-disposed
   chart instance, which throws on the next `removeSeries` call. (This was a real bug, not a
   hypothetical — see git history if you hit something similar.)
+- `WaterfallChart` — a plain horizontal-bar breakdown (not a true connected waterfall shape,
+  deliberately: annualized cost components don't sum exactly against annualized gross/net
+  returns due to compounding, so a shape implying exact additivity would overstate precision).
+- `StrategyPicker` — checkbox multi-select over the strategy library, used by Portfolio
+  Builder and Risk & Optimization to add sleeves.
 
 `AllocationDial` is a hand-rolled radial control (drag vertically to change value) rather than
 a plain range slider, since the brief specifically asked for dials, not sliders.

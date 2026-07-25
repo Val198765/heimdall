@@ -40,11 +40,43 @@ by default — override with `NEXT_PUBLIC_API_URL` if needed.
 
 | Section | Route | What it does |
 |---|---|---|
-| Overview | `/` | Dashboard: alpha vs. beta cumulative return chart + ex post analytics for a default strategy |
-| Strategy Console | `/strategies` | Write an `on_rebalance` strategy in Python, run it against real Norgate data, see the resulting weights per rebalance date |
-| Portfolio Builder | `/portfolio` | Mix multiple strategy "sleeves" with an allocation dial each, see the blended portfolio vs. benchmark |
-| Risk & Optimization | `/risk` | Bounds-constrained mean-variance optimizer across sleeves, with risk-profile presets and an efficient frontier chart |
-| Settings | `/settings` | Universe, benchmark, rebalance timing, leverage cap, mode (backtest/paper/live) |
+| Overview | `/` | Dashboard: AUM/exposure/revolver header stats, gross-vs-net-vs-benchmark chart, cost waterfall, NAV/financing chart, net-of-cost analytics, saved strategies |
+| Strategy Console | `/strategies` | Write an `on_rebalance` strategy in Python — against a fixed symbol list or a dynamic index universe — run it against real Norgate data, and save it to the strategy library |
+| Portfolio Builder | `/portfolio` | Mix multiple strategy sleeves (pick saved strategies or write ad-hoc code) with an allocation dial each, see the blended portfolio net of costs vs. benchmark |
+| Risk & Optimization | `/risk` | Bounds-constrained mean-variance optimizer across sleeves, with risk-profile presets, an efficient frontier chart, and net-of-cost performance |
+| Settings | `/settings` | Universe, benchmark, rebalance timing, leverage cap, mode, and the cost/financing model defaults (AUM, commission, slippage, MER, financing rate/spread, collateral haircut) |
+
+## Cost & financing model
+
+Every backtest is run net of a real institutional cost model, not just gross returns:
+
+- **Trading costs**: commission + slippage, charged in bps of turnover at each rebalance.
+- **MER** (management fee): accrued daily against NAV, same convention as a mutual fund.
+- **Financing**: any gross exposure beyond 1.0x NAV is treated as financed via a modeled
+  revolver, collateralized at **102%** — the standard US equity securities-lending margin and
+  the Canadian mutual-fund regulatory minimum for repo collateral — at a SOFR-proxy base rate
+  plus a spread.
+- **TER** (total expense ratio) is defined here as MER + realized trading expense ratio +
+  realized financing expense ratio, annualized — deliberately explicit since the term is used
+  inconsistently across the industry.
+
+All of it is configurable in Settings (with sensible institutional defaults) and overridable
+per API call. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#cost--financing-model) for the
+full mechanics and the research behind the default numbers.
+
+## Dynamic (point-in-time) universe
+
+A strategy can target a fixed symbol list, or a Norgate index/watchlist — in which case the
+engine restricts each day's snapshot to that day's *actual* point-in-time constituents
+(survivorship-bias-free), not today's list. Pick this in the Strategy Console, Portfolio
+Builder, or Risk & Optimization via the "Index universe" toggle.
+
+## Strategy Library
+
+Save a strategy once in the Strategy Console (name, code, and either fixed symbols or a
+dynamic universe), then pick any number of saved strategies as sleeves in Portfolio Builder
+or Risk & Optimization — no more re-pasting code per sleeve. Backed by
+`GET/POST/PUT/DELETE /api/strategy-library`.
 
 See [docs/API.md](docs/API.md) for the full endpoint reference and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 for the design decisions behind the engine.
@@ -73,23 +105,24 @@ backend/
   app/
     data/       # DataFeed protocol + adapters: NorgateFeed (live), CachedFeed (Parquet),
                 #   CompositeFeed (cache-first w/ live fallback), JMTLBlendedFeed (stub)
-    engine/     # Strategy protocol, BacktestEngine (N -> N+1 timing), strategy code runner,
-                #   multi-sleeve return computation
+    engine/     # Strategy protocol, BacktestEngine (N -> N+1 timing + cost/NAV walk),
+                #   strategy code runner, sleeves.py (multi-sleeve blending)
     analytics/  # ex_post.py (realized: IR, tracking error, Sharpe, drawdown),
-                #   ex_ante.py (stub — forecasted risk), optimizer.py (mean-variance)
+                #   ex_ante.py (stub — forecasted risk), optimizer.py (mean-variance),
+                #   costs.py (CostModel: commission/slippage/MER/financing/collateral)
     live/       # Live execution adapter interface (stub)
-    api/        # FastAPI routes — one module per resource
-    core/       # Settings persistence, app config
+    api/        # FastAPI routes — one module per resource, schemas.py for shared response shapes
+    core/       # Settings persistence, strategy library persistence, app config
   scripts/      # Norgate smoke tests + the cache sync ETL job
   tests/        # pytest suite (synthetic data, no live Norgate connection required)
 frontend/
   src/app/
     page.tsx, strategies/, portfolio/, risk/, settings/   # the five sections
     components/    # NavShell, PerformanceChart & MultiSeriesChart (lightweight-charts),
-                   #   AllocationDial, FrontierChart, StatTile
+                   #   AllocationDial, FrontierChart, WaterfallChart, StrategyPicker, StatTile
   src/lib/api.ts   # fetch helpers, reads NEXT_PUBLIC_API_URL
 docs/
-  ARCHITECTURE.md  # design decisions, trust model, timing model
+  ARCHITECTURE.md  # design decisions, trust model, timing model, cost model
   API.md           # endpoint reference
 ```
 
@@ -130,4 +163,7 @@ npx tsc --noEmit                             # typecheck
 - Blend the actual JMTL index-series engine (leverage/roll logic) into `jmtl_feed.py` — currently a pass-through stub.
 - Ex ante risk model (forecasted tracking error / VaR) — `analytics/ex_ante.py` is a stub pending a model choice (factor vs. sample covariance).
 - Live broker execution adapter — `live/execution.py` defines the interface, nothing implements it yet.
+- Per-security short-borrow ("hard to borrow") fees — the cost model currently treats all
+  exposure beyond 1.0x NAV uniformly (long or short) for financing purposes; a real short
+  desk prices individual names very differently.
 - Hard execution timeout / stronger isolation for user strategy code if this is ever exposed beyond a single trusted operator (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#strategy-code-execution-trust-model)).

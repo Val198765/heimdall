@@ -24,11 +24,14 @@ else (the API server, the engine, the cache) runs anywhere Python 3.12 runs.
 app/
   data/       # DataFeed protocol + adapters (see docs/ARCHITECTURE.md for the acquisition/
               #   consumption split): NorgateFeed, CachedFeed, CompositeFeed, JMTLBlendedFeed
-  engine/     # Strategy protocol, BacktestEngine, strategy code runner, sleeve blending
-  analytics/  # ex_post (realized metrics), ex_ante (stub), optimizer (mean-variance)
+  engine/     # Strategy protocol, BacktestEngine (timing + cost/NAV walk), strategy code
+              #   runner, sleeves.py (multi-sleeve blending)
+  analytics/  # ex_post (realized metrics), ex_ante (stub), optimizer (mean-variance),
+              #   costs (CostModel: commission/slippage/MER/financing/collateral)
   live/       # Live execution adapter interface (stub — nothing implements it yet)
-  api/        # One router module per resource, all mounted under /api in main.py
-  core/       # App config + engine settings persistence
+  api/        # One router module per resource, all mounted under /api in main.py;
+              #   schemas.py holds response shapes shared across backtest/portfolio/risk
+  core/       # App config, engine settings persistence, strategy library persistence
 scripts/
   sync_norgate_cache.py         # ETL: Norgate -> Parquet cache (run on Windows, once per close)
   test_norgate_pull.py          # manual smoke test: pull real EOD bars

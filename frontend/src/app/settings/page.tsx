@@ -12,17 +12,13 @@ type EngineSettings = {
   max_gross_leverage: number;
   risk_free_rate: number;
   mode: string;
-};
-
-const FIELD_LABELS: Record<keyof EngineSettings, string> = {
-  data_source: "Data source",
-  benchmark_symbol: "Benchmark symbol (beta layer)",
-  universe_watchlist: "Universe watchlist",
-  rebalance_frequency: "Rebalance frequency",
-  execution_timing: "Execution timing",
-  max_gross_leverage: "Max gross leverage",
-  risk_free_rate: "Risk-free rate",
-  mode: "Mode",
+  aum: number;
+  commission_bps: number;
+  slippage_bps: number;
+  mer_annual: number;
+  financing_base_rate: number;
+  financing_spread: number;
+  collateral_haircut: number;
 };
 
 export default function SettingsPage() {
@@ -56,90 +52,175 @@ export default function SettingsPage() {
       <h1 className="text-sm font-semibold tracking-tight">Engine Settings</h1>
       <p className="mt-1 text-[12px]" style={{ color: "var(--text-muted)" }}>
         Requirements every backtest and live run reads from — universe, benchmark,
-        rebalance timing, and leverage limits.
+        rebalance timing, leverage limits, and the cost/financing model. Any of this can be
+        overridden per run without changing these defaults.
       </p>
 
-      <div className="panel mt-4 grid max-w-2xl gap-5 p-5">
-        <Field label={FIELD_LABELS.benchmark_symbol}>
-          <input
-            className="input"
-            value={settings.benchmark_symbol}
-            onChange={(e) => update("benchmark_symbol", e.target.value)}
-          />
-        </Field>
+      <div className="mt-4 grid gap-4 lg:grid-cols-2">
+        <div className="panel grid gap-5 p-5">
+          <div className="panel-label">Universe &amp; Benchmark</div>
 
-        <Field label={FIELD_LABELS.universe_watchlist}>
-          <input
-            className="input"
-            value={settings.universe_watchlist}
-            onChange={(e) => update("universe_watchlist", e.target.value)}
-          />
-        </Field>
+          <Field label="Benchmark symbol (beta layer)">
+            <input
+              className="input"
+              value={settings.benchmark_symbol}
+              onChange={(e) => update("benchmark_symbol", e.target.value)}
+            />
+          </Field>
 
-        <Field label={FIELD_LABELS.rebalance_frequency}>
-          <select
-            className="input"
-            value={settings.rebalance_frequency}
-            onChange={(e) => update("rebalance_frequency", e.target.value)}
-          >
-            <option value="daily">Daily</option>
-            <option value="weekly">Weekly</option>
-            <option value="monthly">Monthly</option>
-          </select>
-        </Field>
+          <Field label="Universe watchlist">
+            <input
+              className="input"
+              value={settings.universe_watchlist}
+              onChange={(e) => update("universe_watchlist", e.target.value)}
+            />
+          </Field>
+          <p className="-mt-3 text-[11px]" style={{ color: "var(--text-muted)" }}>
+            Large universes (e.g. S&amp;P 500) are slow against live Norgate — sync{" "}
+            <code className="tabular">scripts/sync_norgate_cache.py</code> first.
+          </p>
 
-        <Field label={FIELD_LABELS.execution_timing}>
-          <select
-            className="input"
-            value={settings.execution_timing}
-            onChange={(e) => update("execution_timing", e.target.value)}
-          >
-            <option value="next_close">
-              Next close / MOC auction (signal N → execute N+1)
-            </option>
-          </select>
-        </Field>
+          <Field label="Rebalance frequency">
+            <select
+              className="input"
+              value={settings.rebalance_frequency}
+              onChange={(e) => update("rebalance_frequency", e.target.value)}
+            >
+              <option value="daily">Daily</option>
+              <option value="weekly">Weekly</option>
+              <option value="monthly">Monthly</option>
+            </select>
+          </Field>
 
-        <Field label={FIELD_LABELS.max_gross_leverage}>
-          <input
-            type="number"
-            step="0.1"
-            className="input"
-            value={settings.max_gross_leverage}
-            onChange={(e) => update("max_gross_leverage", parseFloat(e.target.value))}
-          />
-        </Field>
+          <Field label="Execution timing">
+            <select
+              className="input"
+              value={settings.execution_timing}
+              onChange={(e) => update("execution_timing", e.target.value)}
+            >
+              <option value="next_close">
+                Next close / MOC auction (signal N → execute N+1)
+              </option>
+            </select>
+          </Field>
 
-        <Field label={FIELD_LABELS.risk_free_rate}>
-          <input
-            type="number"
-            step="0.001"
-            className="input"
-            value={settings.risk_free_rate}
-            onChange={(e) => update("risk_free_rate", parseFloat(e.target.value))}
-          />
-        </Field>
-
-        <Field label={FIELD_LABELS.mode}>
-          <select
-            className="input"
-            value={settings.mode}
-            onChange={(e) => update("mode", e.target.value)}
-          >
-            <option value="backtest">Backtest</option>
-            <option value="paper">Paper</option>
-            <option value="live">Live</option>
-          </select>
-        </Field>
-
-        <div className="flex items-center gap-3">
-          <button onClick={save} className="btn-primary">
-            Save settings
-          </button>
-          {status === "saving" && <span className="text-[12px]" style={{ color: "var(--text-muted)" }}>Saving…</span>}
-          {status === "saved" && <span className="text-[12px]" style={{ color: "var(--status-good)" }}>Saved</span>}
-          {status === "error" && <span className="text-[12px]" style={{ color: "var(--status-critical)" }}>Failed to save</span>}
+          <Field label="Mode">
+            <select
+              className="input"
+              value={settings.mode}
+              onChange={(e) => update("mode", e.target.value)}
+            >
+              <option value="backtest">Backtest</option>
+              <option value="paper">Paper</option>
+              <option value="live">Live</option>
+            </select>
+          </Field>
         </div>
+
+        <div className="panel grid gap-5 p-5">
+          <div className="panel-label">Cost &amp; Financing Model</div>
+
+          <Field label="AUM ($)">
+            <input
+              type="number"
+              step="100000"
+              className="input"
+              value={settings.aum}
+              onChange={(e) => update("aum", parseFloat(e.target.value) || 0)}
+            />
+          </Field>
+
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="Commission (bps of turnover)">
+              <input
+                type="number"
+                step="0.5"
+                className="input"
+                value={settings.commission_bps}
+                onChange={(e) => update("commission_bps", parseFloat(e.target.value) || 0)}
+              />
+            </Field>
+            <Field label="Slippage (bps of turnover)">
+              <input
+                type="number"
+                step="0.5"
+                className="input"
+                value={settings.slippage_bps}
+                onChange={(e) => update("slippage_bps", parseFloat(e.target.value) || 0)}
+              />
+            </Field>
+          </div>
+
+          <Field label="MER — management fee (annual %)">
+            <input
+              type="number"
+              step="0.1"
+              className="input"
+              value={settings.mer_annual * 100}
+              onChange={(e) => update("mer_annual", (parseFloat(e.target.value) || 0) / 100)}
+            />
+          </Field>
+
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="Financing base rate (%, SOFR proxy)">
+              <input
+                type="number"
+                step="0.1"
+                className="input"
+                value={settings.financing_base_rate * 100}
+                onChange={(e) => update("financing_base_rate", (parseFloat(e.target.value) || 0) / 100)}
+              />
+            </Field>
+            <Field label="Financing spread (%)">
+              <input
+                type="number"
+                step="0.1"
+                className="input"
+                value={settings.financing_spread * 100}
+                onChange={(e) => update("financing_spread", (parseFloat(e.target.value) || 0) / 100)}
+              />
+            </Field>
+          </div>
+
+          <Field label="Collateral haircut (% — 102% is standard securities-lending/repo margin)">
+            <input
+              type="number"
+              step="0.5"
+              className="input"
+              value={settings.collateral_haircut * 100}
+              onChange={(e) => update("collateral_haircut", (parseFloat(e.target.value) || 0) / 100)}
+            />
+          </Field>
+
+          <Field label="Max gross leverage">
+            <input
+              type="number"
+              step="0.1"
+              className="input"
+              value={settings.max_gross_leverage}
+              onChange={(e) => update("max_gross_leverage", parseFloat(e.target.value) || 0)}
+            />
+          </Field>
+
+          <Field label="Risk-free rate (annual %)">
+            <input
+              type="number"
+              step="0.1"
+              className="input"
+              value={settings.risk_free_rate * 100}
+              onChange={(e) => update("risk_free_rate", (parseFloat(e.target.value) || 0) / 100)}
+            />
+          </Field>
+        </div>
+      </div>
+
+      <div className="mt-4 flex items-center gap-3">
+        <button onClick={save} className="btn-primary">
+          Save settings
+        </button>
+        {status === "saving" && <span className="text-[12px]" style={{ color: "var(--text-muted)" }}>Saving…</span>}
+        {status === "saved" && <span className="text-[12px]" style={{ color: "var(--status-good)" }}>Saved</span>}
+        {status === "error" && <span className="text-[12px]" style={{ color: "var(--status-critical)" }}>Failed to save</span>}
       </div>
     </div>
   );

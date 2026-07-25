@@ -23,7 +23,15 @@ function toUtc(dateStr: string): UTCTimestamp {
   return (new Date(dateStr + "T00:00:00Z").getTime() / 1000) as UTCTimestamp;
 }
 
-export function MultiSeriesChart({ series, height = 288 }: { series: NamedSeries[]; height?: number }) {
+export function MultiSeriesChart({
+  series,
+  height = 288,
+  valueFormat = "percent",
+}: {
+  series: NamedSeries[];
+  height?: number;
+  valueFormat?: "percent" | "dollar" | "number";
+}) {
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const seriesRefs = useRef<ISeriesApi<"Line">[]>([]);
@@ -77,15 +85,22 @@ export function MultiSeriesChart({ series, height = 288 }: { series: NamedSeries
       const lineSeries = chart.addSeries(LineSeries, {
         color: s.color,
         lineWidth: 2,
-        priceFormat: { type: "percent", precision: 1 },
+        priceFormat:
+          valueFormat === "percent"
+            ? { type: "percent", precision: 1 }
+            : valueFormat === "dollar"
+              ? { type: "custom", formatter: (v: number) => `$${(v / 1_000_000).toFixed(2)}M`, minMove: 1000 }
+              : { type: "custom", formatter: (v: number) => v.toFixed(2), minMove: 0.01 },
         lastValueVisible: false,
         priceLineVisible: false,
       });
-      lineSeries.setData(s.points.map((p) => ({ time: toUtc(p.date), value: p.value * 100 })));
+      lineSeries.setData(
+        s.points.map((p) => ({ time: toUtc(p.date), value: valueFormat === "percent" ? p.value * 100 : p.value }))
+      );
       seriesRefs.current.push(lineSeries);
     }
     chart.timeScale().fitContent();
-  }, [series]);
+  }, [series, valueFormat]);
 
   return (
     <div>

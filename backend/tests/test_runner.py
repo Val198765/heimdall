@@ -1,0 +1,57 @@
+from datetime import date
+
+import pandas as pd
+import pytest
+
+from app.engine.runner import StrategyRunError, run_strategy_code
+
+
+class FakeFeed:
+    """Synthetic feed so this test doesn't require a live Norgate connection."""
+
+    def get_eod_bars(self, symbol: str, start: date, end: date) -> pd.DataFrame:
+        dates = pd.date_range(start, end, freq="B")
+        return pd.DataFrame(
+            {"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1000},
+            index=dates,
+        )
+
+    def get_index_constituents(self, index_symbol: str, as_of: date) -> list[str]:
+        return []
+
+
+def test_equal_weight_strategy_runs_for_every_trading_day():
+    code = """
+def on_rebalance(snapshot):
+    symbols = list(snapshot.bars.keys())
+    weight = 1.0 / len(symbols)
+    return {s: weight for s in symbols}
+"""
+    results = run_strategy_code(code, FakeFeed(), ["AAA", "BBB"], date(2024, 1, 1), date(2024, 1, 5))
+
+    assert len(results) > 0
+    for r in results:
+        assert r["weights"] == {"AAA": 0.5, "BBB": 0.5}
+
+
+def test_missing_on_rebalance_raises():
+    with pytest.raises(StrategyRunError, match="on_rebalance"):
+        run_strategy_code("x = 1", FakeFeed(), ["AAA"], date(2024, 1, 1), date(2024, 1, 3))
+
+
+def test_strategy_exception_is_wrapped():
+    code = """
+def on_rebalance(snapshot):
+    raise ValueError("boom")
+"""
+    with pytest.raises(StrategyRunError, match="boom"):
+        run_strategy_code(code, FakeFeed(), ["AAA"], date(2024, 1, 1), date(2024, 1, 3))
+
+
+def test_non_dict_return_raises():
+    code = """
+def on_rebalance(snapshot):
+    return "not a dict"
+"""
+    with pytest.raises(StrategyRunError, match="dict"):
+        run_strategy_code(code, FakeFeed(), ["AAA"], date(2024, 1, 1), date(2024, 1, 3))

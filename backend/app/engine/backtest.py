@@ -14,7 +14,7 @@ from datetime import date
 import pandas as pd
 
 from app.data.feed import DataFeed
-from app.engine.strategy import MarketSnapshot, Strategy
+from app.engine.strategy import Strategy
 
 
 @dataclass

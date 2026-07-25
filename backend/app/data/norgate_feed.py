@@ -27,6 +27,17 @@ class NorgateFeed:
         )
 
     def get_index_constituents(self, index_symbol: str, as_of: date) -> list[str]:
+        """Point-in-time, survivorship-bias-free membership: checks each symbol that was ever
+        in the index against its membership flag on `as_of`, rather than returning today's list."""
         import norgatedata
 
-        return norgatedata.index_constituents(index_symbol, as_of.isoformat())
+        universe = norgatedata.watchlist_symbols(f"{index_symbol} Current & Past")
+        members = []
+        for symbol in universe:
+            membership = norgatedata.index_constituent_timeseries(
+                symbol, index_symbol, format="pandas-dataframe"
+            )
+            as_of_ts = pd.Timestamp(as_of)
+            if as_of_ts in membership.index and membership.loc[as_of_ts, "Index Constituent"] == 1:
+                members.append(symbol)
+        return members

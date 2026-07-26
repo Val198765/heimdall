@@ -26,14 +26,23 @@ type DataCoverage = {
   membership: { index: string; symbol_count: number; first_date: string | null; last_date: string | null; synced_at: string | null }[];
 };
 
+type RiskFreeRateStatus = {
+  synced: boolean;
+  start_date: string | null;
+  end_date: string | null;
+  latest_rate_pct: number | null;
+};
+
 export default function SettingsPage() {
   const [settings, setSettings] = useState<EngineSettings | null>(null);
   const [status, setStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [coverage, setCoverage] = useState<DataCoverage | null>(null);
+  const [rfStatus, setRfStatus] = useState<RiskFreeRateStatus | null>(null);
 
   useEffect(() => {
     apiGet<EngineSettings>("/settings").then(setSettings).catch(() => setStatus("error"));
     apiGet<DataCoverage>("/data-coverage").then(setCoverage).catch(() => {});
+    apiGet<RiskFreeRateStatus>("/settings/risk-free-rate-status").then(setRfStatus).catch(() => {});
   }, []);
 
   if (!settings) {
@@ -188,6 +197,7 @@ export default function SettingsPage() {
               />
             </Field>
           </div>
+          <RiskFreeRateStatusNote rfStatus={rfStatus} />
 
           <Field label="Collateral haircut (% — 102% is standard securities-lending/repo margin)">
             <input
@@ -218,6 +228,7 @@ export default function SettingsPage() {
               onChange={(e) => update("risk_free_rate", (parseFloat(e.target.value) || 0) / 100)}
             />
           </Field>
+          <RiskFreeRateStatusNote rfStatus={rfStatus} />
         </div>
       </div>
 
@@ -294,6 +305,26 @@ function CoverageTile({ label, value, tone = "neutral" }: { label: string; value
       <div className="panel-label mb-1">{label}</div>
       <div className="tabular text-[15px] font-semibold" style={{ color }}>{value}</div>
     </div>
+  );
+}
+
+function RiskFreeRateStatusNote({ rfStatus }: { rfStatus: RiskFreeRateStatus | null }) {
+  if (!rfStatus) return null;
+  if (rfStatus.synced) {
+    return (
+      <p className="-mt-3 text-[11px]" style={{ color: "var(--status-good)" }}>
+        Historical FRED series active ({rfStatus.start_date} → {rfStatus.end_date}, latest{" "}
+        {rfStatus.latest_rate_pct}%) — used in place of the flat rate above for Sharpe/Sortino
+        and financing costs.
+      </p>
+    );
+  }
+  return (
+    <p className="-mt-3 text-[11px]" style={{ color: "var(--text-muted)" }}>
+      Not synced — the flat rate above is used everywhere. Run{" "}
+      <code className="tabular">scripts/sync_risk_free_rates.py</code> to pull the historical
+      FRED series instead.
+    </p>
   );
 }
 

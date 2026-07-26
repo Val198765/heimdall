@@ -56,6 +56,35 @@ a request doesn't override it.
 `GET` returns the current settings (defaults above if never saved). `PUT` accepts the same
 shape and persists it.
 
+`rebalance_frequency` (`"daily"` | `"weekly"` | `"monthly"`) actually drives how often
+`BacktestEngine.run` asks a strategy for new weights — on off days the prior rebalance's
+weights carry forward unchanged (zero turnover that day). `risk_free_rate` and
+`financing_base_rate` are both flat-rate **fallbacks**: once `scripts/sync_risk_free_rates.py`
+has been run, every Sharpe/Sortino calculation and the cost model's financing charge use the
+actual historical FRED short rate for each date instead — see `GET
+/settings/risk-free-rate-status` below and [ARCHITECTURE.md](ARCHITECTURE.md#cost--financing-model).
+
+---
+
+## `GET /settings/risk-free-rate-status`
+
+Whether the historical FRED risk-free-rate series (`scripts/sync_risk_free_rates.py`) has been
+synced, and its date coverage — drives the indicator shown next to the Risk-free rate and
+Financing base rate fields in the Settings page.
+
+**Response**
+```json
+{
+  "synced": true,
+  "start_date": "1950-01-01",
+  "end_date": "2026-07-25",
+  "latest_rate_pct": 3.63
+}
+```
+`synced: false` (with the other fields `null`) means the sync hasn't been run yet — every
+Sharpe/Sortino calculation and financing charge is using the flat `risk_free_rate`/
+`financing_base_rate` Settings values instead.
+
 ---
 
 ## `GET /strategy-library` / `POST /strategy-library` / `PUT /strategy-library/{id}` / `DELETE /strategy-library/{id}`
@@ -137,7 +166,10 @@ Powers the Overview dashboard.
 `cost_model` is optional — omit it (or send `null`) to use Settings' defaults, or supply a
 full or partial override (`{"commission_bps": 0.0, "mer_annual": 0.02, ...}` — the `CostModel`
 shape shown under `/settings` above, all fields optional with the same defaults) to test a
-scenario without changing global settings.
+scenario without changing global settings. `CostModel` also has
+`use_historical_financing_rate` (default `true`) — set it `false` to force the flat
+`financing_base_rate` even when the historical FRED series is synced (this is how
+`ZERO_COST`/no-cost runs stay genuinely zero-cost regardless of sync state).
 
 **Response**
 ```json

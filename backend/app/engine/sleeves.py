@@ -36,6 +36,7 @@ def compute_sleeve_returns(
     start: date,
     end: date,
     feed: DataFeed,
+    rebalance_frequency: str = "daily",
 ) -> tuple[dict[str, BacktestResult], pd.Series]:
     """Returns ({sleeve_name: BacktestResult}, benchmark_daily_returns), all aligned to the
     same date index. Each sleeve is run gross of costs — the caller applies the cost model
@@ -57,6 +58,7 @@ def compute_sleeve_returns(
                 start=start,
                 end=end,
                 universe_index=sleeve.universe_index,
+                rebalance_frequency=rebalance_frequency,
             )
         except StrategyRunError as exc:
             raise StrategyRunError(f"[{sleeve.name}] {exc}") from exc

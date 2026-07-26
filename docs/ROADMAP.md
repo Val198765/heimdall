@@ -86,33 +86,46 @@ exercises the Fundamental Law's IC calculation meaningfully.
 - 36 backend tests (was 21), covering the new share-accounting, ex-ante, fundamental-law, and
   optimizer modules.
 
----
-
-## Next up
-
-### E. Historical US risk-free rate series — built, needs a live run to confirm
+### E. Historical US risk-free rate series — done, confirmed live
 `scripts/sync_risk_free_rates.py` pulls 3-Month Treasury Bill (FRED `TB3MS`, monthly, back to
 1934 — covers 1950 with room to spare), Effective Federal Funds Rate (FRED `DFF`, daily, back
 to 1954-07-01) for modern-era daily granularity, and SOFR (FRED `SOFR`, daily, back to
 2018-04-03) as the current market-convention overnight rate now that LIBOR is fully phased out.
-Splices them into one daily series (TB3MS forward-filled pre-1954, DFF from 1954 onward, SOFR
-stored alongside post-2018 for comparison) at `backend/data/cache/rates/risk_free_rate_daily.parquet`.
-`ex_post.py`'s `sharpe_ratio`/`compute_metrics` now accept either a flat scalar or this
-date-indexed series, and `core/risk_free_rates.py::effective_risk_free_rate` is wired into every
-`/backtest`, `/portfolio`, and `/risk` endpoint — Sharpe/CAPM-style metrics use the *actual*
-historical rate on each date once synced, and fall back to the flat Settings value exactly as
-before when they haven't been.
+Splices them into one daily series at
+`backend/data/cache/rates/risk_free_rate_daily.parquet` — see
+[DATA.md](DATA.md#risk-free-rate-cache) for the confirmed live-run results (27,965 rows,
+1950-present, clean splice boundary). `ex_post.py`'s Sharpe/Sortino and
+`engine/backtest.py`'s financing-cost calculation both now use the real historical rate for
+each date instead of one flat Settings scalar for the whole backtest, falling back to the flat
+value exactly as before when unsynced. A one-time backfill by design — no scheduled refresh.
+Settings page shows a sync-status indicator (`GET /settings/risk-free-rate-status`).
 
-**Not yet confirmed against real data**: this sandbox's network access to
-`fred.stlouisfed.org` failed under both `curl` (TLS certificate-revocation-check failure) and
-Python's `urllib` (connection resets after the TLS handshake) — specific to this
-tool-execution environment (other sites like Google worked fine). The fetch/splice/parse logic
-was verified correct against synthetic data built to match FRED's exact known CSV format
-(`DATE,<SERIES_ID>` header, `.` for missing values) — every splice boundary and forward-fill
-behaved as expected — but **run `scripts/sync_risk_free_rates.py` once on a machine with normal
-internet access to confirm it pulls the real historical data** before relying on it. No API key
-is needed; it uses FRED's public CSV export endpoint the same way "download data" on the FRED
-website does.
+### New example strategies — done
+Three more saved to the library, complementary to the existing four (leverage/vol-target/trend/
+proportional-momentum): **12-1 Momentum**, **Short-Term Reversal**, and **Low-Volatility
+Anomaly** (all on S&P 100), the three most-cited cross-sectional equity factors. Backtested
+2024-07-25→2026-07-24 with monthly rebalancing: momentum and reversal both showed positive IR
+(0.33, 0.48) vs. SPY; low-vol showed negative excess return over this specific window — expected,
+since the anomaly typically lags in a strong momentum-driven bull market, not a bug.
+
+### Rebalance-frequency fix — done
+`rebalance_frequency` (`"daily"`/`"weekly"`/`"monthly"`) was a dead Settings field — persisted,
+shown in the UI, never read by the backtest engine, so every backtest rebalanced daily
+regardless of the selection. `BacktestEngine.run` now only calls the strategy on scheduled
+rebalance days (see [ARCHITECTURE.md](ARCHITECTURE.md#the-timing-model-no-lookahead-by-construction)),
+wired through `/backtest/run`, `/portfolio/backtest`, and `/risk/optimize`. 6 new tests confirm
+call frequency and turnover actually drop under weekly/monthly.
+
+### Fundamental data — investigated, not built
+Norgate's `fundamental()`/`sharesoutstanding()`/`sharesfloat()` are current-snapshot-only (no
+historical time series) and `financial_summary()` is free text, not structured numerics — see
+[DATA.md](DATA.md#fundamental-data--investigated-not-usable-for-backtesting) for why this makes
+them unsuitable for point-in-time backtesting without lookahead bias. Not built out; flagged so
+this isn't re-investigated as a false opportunity later.
+
+---
+
+## Next up
 
 ### F. Universe-picker / Settings consistency
 Settings' "Universe watchlist" field predates `UniversePicker` and still stores the full
@@ -145,6 +158,14 @@ weights) and for a real factor risk model (the natural v2 beyond Ledoit-Wolf shr
 ### K. Live execution
 `live/execution.py` remains an unimplemented stub (`ExecutionAdapter` protocol only) — no
 broker/API has been chosen yet.
+
+### L. Strategy lookback pre-roll
+`run_strategy_code`/`BacktestEngine.run` fetch price data starting exactly at the requested
+`start` date, with no buffer before it — a strategy needing e.g. 273 days of history (a 12-1
+momentum signal) silently returns empty weights for its entire window if the window is shorter
+than its lookback, with no error or warning. Found while validating the new momentum strategy.
+Needs either an explicit lookback-buffer parameter or a warning when a strategy returns empty
+weights on every rebalance day.
 
 See the in-progress companion research doc (new ideas + a plan per part, requested
 2026-07-26) for a broader look at what an institutional client would expect beyond this list.

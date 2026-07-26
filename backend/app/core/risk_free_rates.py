@@ -31,3 +31,17 @@ def effective_risk_free_rate(settings_flat_rate: float) -> float | pd.Series:
     this feature is additive (works better once synced, never breaks before that)."""
     daily = load_daily_risk_free_rate()
     return daily if daily is not None else settings_flat_rate
+
+
+def sync_status() -> dict:
+    """Sync state for display in Settings -- whether the historical FRED series is active for
+    Sharpe/Sortino and financing-cost calculations, and its date coverage/latest value."""
+    daily = load_daily_risk_free_rate()
+    if daily is None:
+        return {"synced": False, "start_date": None, "end_date": None, "latest_rate_pct": None}
+    return {
+        "synced": True,
+        "start_date": str(daily.index.min().date()),
+        "end_date": str(daily.index.max().date()),
+        "latest_rate_pct": round(float(daily.iloc[-1]) * 100.0, 2),
+    }

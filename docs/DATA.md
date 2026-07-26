@@ -73,6 +73,49 @@ Indexed by `Date`, one boolean (0/1) column per symbol that was ever a constitue
 slices per rebalance day to get point-in-time constituents (see
 [ARCHITECTURE.md](ARCHITECTURE.md#dynamic-point-in-time-universe)).
 
+## Risk-free rate cache (`backend/data/cache/rates/risk_free_rate_daily.parquet`)
+
+Built by `scripts/sync_risk_free_rates.py`, **not** part of `sync_norgate_cache.py` (this data
+comes from FRED, not Norgate). Splices three FRED series into one daily annual-decimal rate
+back to 1950: `TB3MS` (3-Month T-Bill, monthly, pre-1954-07), `DFF` (Effective Fed Funds Rate,
+daily, 1954-07 onward — primary series throughout the modern era), and `SOFR` (daily, 2018-04+,
+stored alongside as `sofr_pct` for reference, not used in the splice). Columns: `rate_pct`
+(the spliced series, e.g. `3.63` means 3.63%/year), `source` (`"TB3MS"` or `"DFF"` per row),
+`sofr_pct`.
+
+Confirmed live 2026-07-25: 27,965 daily rows, 1950-01-01 through today, clean splice at the
+1954-07-01 boundary, no nulls in `rate_pct`, range 0.04%–22.36% (matches known Fed Funds
+history including the Volcker-era peak). Uses the official FRED API
+(`api.stlouisfed.org/fred/series/observations`) when `HEIMDALL_FRED_API_KEY` is set in
+`backend/.env` (free key: https://fred.stlouisfed.org/docs/api/api_key.html), else falls back
+to FRED's key-less public CSV export endpoint. No scheduled refresh — this was a deliberate
+one-time backfill, not a daily sync; re-run the script manually to bring it forward.
+
+`core/risk_free_rates.py::load_daily_risk_free_rate()` returns `None` gracefully when the
+parquet doesn't exist yet, so every caller (`ex_post.py`'s Sharpe/Sortino, and
+`engine/backtest.py::apply_cost_model`'s financing rate) falls back to the flat Settings scalar
+— see [ARCHITECTURE.md](ARCHITECTURE.md#cost--financing-model).
+
+## Fundamental data — investigated, not usable for backtesting
+
+Norgate exposes `norgatedata.fundamental()` / `sharesoutstanding()` / `sharesfloat()` /
+`financial_summary()`, but it's much thinner than it sounds and is **not wired into this
+project**:
+
+- `sharesoutstanding("AAPL")` / `sharesfloat("AAPL")` return a single **current** value plus its
+  as-of date (e.g. `(14687400000.0, '2026-05-06')`) — no historical time series through this
+  API. There's no way to ask "what were shares outstanding on 2020-01-01," which is what a
+  point-in-time backtest would need — using today's value across historical dates would be
+  lookahead bias.
+- `financial_summary("AAPL")` returns a free-text paragraph (e.g. "revenues increased 6% to
+  $416.16B..."), not structured numeric fields — no P/E, EPS, book value, or revenue as a
+  queryable series.
+
+Realistic uses are limited to **current-only** display/filtering (e.g. a market-cap column in
+a live Watchlist, or a live/paper-trading universe filter) — not a backtestable factor. Not
+built out for now since nothing in this terminal currently needs a current-only, non-historical
+data point.
+
 ## The manifest (`backend/data/cache/manifest.json`)
 
 Written by every sync run. Two sections:

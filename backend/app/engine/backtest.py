@@ -23,6 +23,7 @@ from datetime import date
 import pandas as pd
 
 from app.analytics.costs import CostModel
+from app.core.risk_free_rates import effective_risk_free_rate
 from app.data.feed import DataFeed, get_constituents_frame, get_eod_bars_bulk
 from app.engine.share_accounting import run_share_based
 from app.engine.strategy import LazyBars, MarketSnapshot, Strategy, precompute_slice_positions
@@ -60,6 +61,28 @@ def _members_on(membership_frame: pd.DataFrame, as_of: pd.Timestamp) -> list[str
     return [symbol for symbol, is_member in row.items() if is_member == 1]
 
 
+def _rebalance_signal_days(signal_days: list[pd.Timestamp], frequency: str) -> set[pd.Timestamp]:
+    """Which of `signal_days` the strategy is actually asked for new weights on -- the rest
+    hold the prior rebalance's target weights unchanged (zero turnover, no new cost) rather
+    than re-querying the strategy every single trading day regardless of `frequency`. Picks the
+    first trading day of each new week/month as the decision day (signal on day N, execute N+1
+    per the engine's two-day timing model -- see `BacktestEngine.run`'s docstring)."""
+    if frequency == "daily" or not signal_days:
+        return set(signal_days)
+    if frequency == "weekly":
+        period = lambda d: (d.isocalendar()[0], d.isocalendar()[1])
+    elif frequency == "monthly":
+        period = lambda d: (d.year, d.month)
+    else:
+        raise ValueError(f"Unknown rebalance_frequency: {frequency!r}")
+
+    rebalance_days = {signal_days[0]}
+    for prev_day, day in zip(signal_days, signal_days[1:]):
+        if period(day) != period(prev_day):
+            rebalance_days.add(day)
+    return rebalance_days
+
+
 class BacktestEngine:
     def __init__(self, feed: DataFeed) -> None:
         self.feed = feed
@@ -77,19 +100,25 @@ class BacktestEngine:
         whole_shares: bool = False,
         min_cash_pct: float = 0.0,
         max_gross_leverage: float = 1.0,
+        rebalance_frequency: str = "daily",
     ) -> BacktestResult:
-        """Runs `strategy` over [start, end] with daily rebalancing.
+        """Runs `strategy` over [start, end], asking it for new weights on each rebalance day
+        per `rebalance_frequency` ("daily" | "weekly" | "monthly" -- see
+        `_rebalance_signal_days`); on other trading days the prior rebalance's weights carry
+        forward unchanged (zero turnover that day).
 
         Provide exactly one of `universe` (a fixed symbol list) or `universe_index` (a Norgate
         watchlist/index name — the engine loads the full historical roster once, then restricts
         each day's snapshot to that day's actual point-in-time constituents, so the strategy
         never sees a survivorship-biased "today's constituents" list).
 
-        For each trading day N (except the last two, which have no N+2 to realize a return on):
+        For each rebalance day N (except the last two trading days, which have no N+2 to
+        realize a return on):
           1. Build a MarketSnapshot from data up to and including close of N.
           2. Ask the strategy for target weights.
           3. Those weights are treated as executed at the close of N+1, so they earn the
-             return from N+1's close to N+2's close.
+             return from N+1's close to N+2's close, and continue to earn it on every
+             subsequent trading day until the next rebalance day.
 
         `whole_shares=True` switches the return calculation from the default continuous-weight
         multiplier to `share_accounting.run_share_based` — real integer share positions, splits
@@ -145,6 +174,8 @@ class BacktestEngine:
         # symbol per day -- see `precompute_slice_positions` for why this matters at scale.
         slice_positions = precompute_slice_positions(bars_by_symbol, trading_days)
 
+        rebalance_days = _rebalance_signal_days(trading_days[:-2], rebalance_frequency)
+
         weights_rows: dict[pd.Timestamp, dict[str, float]] = {}
         gross_returns: dict[pd.Timestamp, float] = {}
         turnover_by_day: dict[pd.Timestamp, float] = {}
@@ -157,19 +188,22 @@ class BacktestEngine:
             # trading_days[i + 1] (execute_day) is realize_day's immediate predecessor.
             realize_day = trading_days[i + 2]
 
-            if universe_index is not None:
-                if membership_frame is not None:
-                    active_symbols = _members_on(membership_frame, signal_day)
+            if signal_day in rebalance_days:
+                if universe_index is not None:
+                    if membership_frame is not None:
+                        active_symbols = _members_on(membership_frame, signal_day)
+                    else:
+                        active_symbols = self.feed.get_index_constituents(universe_index, signal_day.date())
+                    active_symbols = [s for s in active_symbols if s in bars_by_symbol]
                 else:
-                    active_symbols = self.feed.get_index_constituents(universe_index, signal_day.date())
-                active_symbols = [s for s in active_symbols if s in bars_by_symbol]
-            else:
-                active_symbols = list(bars_by_symbol)
-            snapshot_bars = LazyBars(active_symbols, bars_by_symbol, slice_positions, i)
+                    active_symbols = list(bars_by_symbol)
+                snapshot_bars = LazyBars(active_symbols, bars_by_symbol, slice_positions, i)
 
-            snapshot = MarketSnapshot(as_of=signal_day.date(), bars=snapshot_bars)
-            weights = strategy.on_rebalance(snapshot)
-            weights_rows[signal_day] = weights
+                snapshot = MarketSnapshot(as_of=signal_day.date(), bars=snapshot_bars)
+                weights = strategy.on_rebalance(snapshot)
+                weights_rows[signal_day] = weights
+            else:
+                weights = prev_weights  # hold the prior rebalance's target weights unchanged
 
             all_symbols = set(weights) | set(prev_weights)
             turnover_by_day[realize_day] = sum(
@@ -254,7 +288,13 @@ def apply_cost_model(
 
     Public (not engine-private) because the portfolio-blend and optimizer endpoints apply
     this same NAV walk to a *blended* multi-sleeve return/turnover/leverage series, not just
-    a single BacktestEngine.run() result — see app/engine/sleeves.py."""
+    a single BacktestEngine.run() result — see app/engine/sleeves.py.
+
+    The financing base rate uses the historical daily FRED series (TB3MS/DFF, see
+    `app/core/risk_free_rates.py`) when it's been synced, reindexed/forward-filled onto
+    `gross_returns.index` exactly like the Sharpe/Sortino risk-free rate — so leverage drawn
+    in, say, 2008's near-zero-rate regime isn't charged the same financing rate as leverage
+    drawn in 2023's 5%+ regime. Falls back to the flat `cm.financing_base_rate` when unsynced."""
 
     dates = gross_returns.index
     net_returns = pd.Series(index=dates, dtype=float)
@@ -265,6 +305,15 @@ def apply_cost_model(
     financing = pd.Series(index=dates, dtype=float)
     mer = pd.Series(index=dates, dtype=float)
 
+    if cm.use_historical_financing_rate:
+        base_rate = effective_risk_free_rate(cm.financing_base_rate)
+    else:
+        base_rate = cm.financing_base_rate
+    if isinstance(base_rate, pd.Series):
+        base_rate_daily = base_rate.reindex(dates, method="ffill").fillna(cm.financing_base_rate)
+    else:
+        base_rate_daily = pd.Series(base_rate, index=dates)
+
     prev_nav = cm.aum
     for d in dates:
         turnover_t = turnover.loc[d]
@@ -274,7 +323,8 @@ def apply_cost_model(
         commission_d = turnover_t * prev_nav * (cm.commission_bps / 10_000)
         slippage_d = turnover_t * prev_nav * (cm.slippage_bps / 10_000)
         draw_d = excess_t * prev_nav * cm.collateral_haircut
-        financing_d = draw_d * cm.financing_annual_rate / 252
+        financing_rate_t = base_rate_daily.loc[d] + cm.financing_spread
+        financing_d = draw_d * financing_rate_t / 252
         mer_d = prev_nav * cm.mer_annual / 252
 
         total_cost = commission_d + slippage_d + financing_d + mer_d

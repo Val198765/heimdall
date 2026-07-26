@@ -73,6 +73,8 @@ def run_portfolio_backtest(request: BlendRequest) -> BlendResponse:
     if not request.sleeves:
         return BlendResponse(ok=False, error="Add at least one sleeve.")
 
+    settings = load_settings()
+
     try:
         sleeve_results, benchmark_returns = compute_sleeve_returns(
             [
@@ -83,6 +85,7 @@ def run_portfolio_backtest(request: BlendRequest) -> BlendResponse:
             request.start,
             request.end,
             default_feed,
+            rebalance_frequency=settings.rebalance_frequency,
         )
     except StrategyRunError as exc:
         return BlendResponse(ok=False, error=str(exc))
@@ -95,7 +98,6 @@ def run_portfolio_backtest(request: BlendRequest) -> BlendResponse:
     blended_gross, blended_turnover, blended_leverage = blend_sleeves(sleeve_results, weights)
     benchmark_returns = benchmark_returns.reindex(blended_gross.index).fillna(0)
 
-    settings = load_settings()
     cost_model = request.cost_model or default_cost_model(settings)
     net_returns, nav, revolver_draw, cost_totals = apply_cost_model(
         blended_gross, blended_turnover, blended_leverage, cost_model

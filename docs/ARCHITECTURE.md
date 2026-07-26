@@ -42,6 +42,24 @@ and including `as_of` — there is no way for a strategy to accidentally see `N+
 deciding what to do on `N`. If you're extending the engine, preserve this: don't hand a
 strategy a feed object it could use to peek forward, only the pre-sliced snapshot.
 
+`rebalance_frequency` (`"daily"` | `"weekly"` | `"monthly"`, from `EngineSettings`) controls
+*which* signal days actually call into `on_rebalance` — `_rebalance_signal_days` in
+`engine/backtest.py` picks the first trading day of each new week/month as the decision day.
+On every other trading day the prior rebalance's weights simply carry forward unchanged (zero
+turnover, no new cost), rather than the engine re-querying the strategy — and therefore
+re-trading to the exact same target — on every single trading day regardless of the setting.
+This used to be a dead setting (persisted, shown in the UI, never actually read anywhere); it's
+now threaded through every call site (`/backtest/run`, and `compute_sleeve_returns` for
+`/portfolio/backtest` and `/risk/optimize`).
+
+**Known gap, not yet fixed**: strategy data is fetched starting exactly at the requested
+`start` date, with no lookback buffer before it. A strategy needing e.g. 273 days of history
+(a 12-1 momentum signal) silently returns empty weights for its *entire* window if the
+requested window is shorter than its lookback — no error, just a flat/empty result that looks
+like a successful run. Pick a `start` date with enough real history behind it (this account's
+cache begins 2024-07-25 — see [DATA.md](DATA.md)) until this gets an explicit fix (either a
+lookback-buffer parameter or a warning when a strategy returns empty weights on every day).
+
 ## One code path, backtest and live
 
 A strategy is a function: `on_rebalance(snapshot: MarketSnapshot) -> dict[str, float]`
@@ -160,6 +178,16 @@ the Canadian mutual-fund regulatory minimum for repo collateral; the **financing
 **commission/slippage** as bps-of-turnover is standard backtesting practice (commissions are
 the easy, roughly-fixed part of transaction costs; slippage the harder, liquidity-dependent
 part).
+
+The **4.5% financing base rate is only the fallback** used when the historical FRED
+short-rate series hasn't been synced (`scripts/sync_risk_free_rates.py`, see
+[DATA.md](DATA.md#risk-free-rate-cache)). Once synced, `apply_cost_model` charges each
+backtest day's *actual* historical rate (TB3MS/DFF, same series `ex_post.py`'s Sharpe/Sortino
+use) plus `financing_spread` instead of one flat rate for the whole backtest — so leverage
+drawn in a near-zero-rate period isn't charged the same financing cost as leverage drawn during
+a high-rate period. `CostModel.use_historical_financing_rate` (default `true`) is the escape
+hatch: `ZERO_COST` sets it `false` so a "no cost" run is genuinely zero-cost regardless of
+whether the historical series is synced.
 
 `BacktestEngine.run(..., cost_model=None)` — `None` (the default) means no costs applied at
 all, reproducing the engine's original behavior exactly, so nothing that predates the cost

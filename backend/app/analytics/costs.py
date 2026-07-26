@@ -6,7 +6,11 @@ Defaults are grounded in real market convention, not invented:
   FEDS Notes, "Proportionate margining for repo transactions", 2025-02-21).
 - `financing_base_rate`/`financing_spread` (4.5% + 1.0%): SOFR-referenced portfolio/margin
   financing is typically priced as SOFR + a spread; institutional all-in rates run roughly
-  5-7% (Stockstead "SBLOC Rates 2026"; LPL "SBLOC Pricing").
+  5-7% (Stockstead "SBLOC Rates 2026"; LPL "SBLOC Pricing"). `financing_base_rate` is only the
+  fallback flat rate used when the historical FRED short-rate series hasn't been synced
+  (`scripts/sync_risk_free_rates.py`) -- once synced, `app/engine/backtest.py::apply_cost_model`
+  charges each backtest day's actual historical rate instead, so a decades-long backtest isn't
+  charged one flat 2026-era rate for financing drawn back in, say, the 2008 near-zero era.
 - `commission_bps`/`slippage_bps`: commissions are the small, roughly-fixed part of
   transaction costs; slippage is the larger, liquidity-dependent part — both modeled as a
   simple bps-of-turnover charge (BSIC "Transaction Cost Modelling"; QuantStart).
@@ -33,10 +37,11 @@ class CostModel(BaseModel):
     financing_base_rate: float = 0.045
     financing_spread: float = 0.01
     collateral_haircut: float = 1.02
-
-    @property
-    def financing_annual_rate(self) -> float:
-        return self.financing_base_rate + self.financing_spread
+    use_historical_financing_rate: bool = True
+    """When True (the default), `apply_cost_model` charges each day's actual historical
+    FRED short rate instead of the flat `financing_base_rate` -- see the module docstring.
+    `ZERO_COST` sets this False so a "no cost" backtest is actually zero-cost regardless of
+    whether the historical series has been synced."""
 
     @property
     def trading_cost_bps(self) -> float:
@@ -50,4 +55,5 @@ ZERO_COST = CostModel(
     financing_base_rate=0.0,
     financing_spread=0.0,
     collateral_haircut=1.0,
+    use_historical_financing_rate=False,
 )

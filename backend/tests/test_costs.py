@@ -2,6 +2,7 @@ import pandas as pd
 import pytest
 
 from app.analytics.costs import CostModel
+from app.core import risk_free_rates
 from app.engine.backtest import apply_cost_model
 
 
@@ -61,6 +62,43 @@ def test_turnover_triggers_trading_cost():
 
 def test_zero_cost_model_matches_zero_cost_constant():
     from app.analytics.costs import ZERO_COST
+
+    gross, turnover, leverage = _make_series(5, gross_return=0.01, turnover=0.5, leverage=1.5)
+    net_returns, nav, revolver_draw, cost_totals = apply_cost_model(gross, turnover, leverage, ZERO_COST)
+
+    assert net_returns.equals(gross)
+    assert cost_totals["total_expense_ratio_annualized"] == 0.0
+
+
+def test_financing_uses_historical_rate_series_when_synced(tmp_path, monkeypatch):
+    # Two flat-rate regimes spliced together: 0% for the first half, 10% for the second --
+    # financing charged on identical leverage/draw should differ day-to-day accordingly,
+    # rather than using one flat `financing_base_rate` for the whole backtest.
+    dates = pd.date_range("2024-01-01", periods=10, freq="B")
+    rate_path = tmp_path / "risk_free_rate_daily.parquet"
+    pd.DataFrame(
+        {"rate_pct": [0.0] * 5 + [10.0] * 5},
+        index=pd.date_range("2024-01-01", periods=10, freq="D"),
+    ).to_parquet(rate_path)
+    monkeypatch.setattr(risk_free_rates, "RATE_PATH", rate_path)
+
+    gross, turnover, leverage = _make_series(10, gross_return=0.0, turnover=0.0, leverage=2.0)
+    cm = CostModel(mer_annual=0.0, commission_bps=0.0, slippage_bps=0.0, financing_spread=0.0)
+    net_returns, nav, revolver_draw, cost_totals = apply_cost_model(gross, turnover, leverage, cm)
+
+    assert net_returns.iloc[0] == pytest.approx(0.0)  # 0% base rate -> no financing drag
+    assert net_returns.iloc[-1] < net_returns.iloc[0]  # 10% base rate -> real financing drag
+
+
+def test_zero_cost_model_ignores_historical_rate_even_when_synced(tmp_path, monkeypatch):
+    from app.analytics.costs import ZERO_COST
+
+    rate_path = tmp_path / "risk_free_rate_daily.parquet"
+    pd.DataFrame(
+        {"rate_pct": [10.0] * 10},
+        index=pd.date_range("2024-01-01", periods=10, freq="D"),
+    ).to_parquet(rate_path)
+    monkeypatch.setattr(risk_free_rates, "RATE_PATH", rate_path)
 
     gross, turnover, leverage = _make_series(5, gross_return=0.01, turnover=0.5, leverage=1.5)
     net_returns, nav, revolver_draw, cost_totals = apply_cost_model(gross, turnover, leverage, ZERO_COST)

@@ -70,6 +70,7 @@ def run_backtest(request: RunBacktestRequest) -> RunBacktestResponse:
             whole_shares=request.whole_shares,
             min_cash_pct=request.min_cash_pct,
             max_gross_leverage=request.max_gross_leverage,
+            rebalance_frequency=settings.rebalance_frequency,
         )
     except StrategyRunError as exc:
         return RunBacktestResponse(ok=False, error=str(exc))

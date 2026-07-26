@@ -12,6 +12,7 @@ from app.api.strategies import router as strategies_router
 from app.api.strategy_library import router as strategy_library_router
 from app.api.symbols import router as symbols_router
 from app.api.universes import router as universes_router
+from app.api.weighting_library import router as weighting_library_router
 from app.core.config import settings
 
 app = FastAPI(title=settings.app_name)
@@ -34,3 +35,4 @@ app.include_router(strategy_library_router, prefix="/api")
 app.include_router(universes_router, prefix="/api")
 app.include_router(data_coverage_router, prefix="/api")
 app.include_router(symbols_router, prefix="/api")
+app.include_router(weighting_library_router, prefix="/api")

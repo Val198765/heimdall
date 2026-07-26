@@ -24,12 +24,14 @@ class SleeveSpec:
         symbols: list[str] | None = None,
         universe_index: str | None = None,
         lookback_days: int = 0,
+        enforce_membership_eligibility: bool = False,
     ) -> None:
         self.name = name
         self.code = code
         self.symbols = symbols
         self.universe_index = universe_index
         self.lookback_days = lookback_days
+        self.enforce_membership_eligibility = enforce_membership_eligibility
 
 
 def compute_sleeve_returns(
@@ -49,6 +51,10 @@ def compute_sleeve_returns(
     engine = BacktestEngine(feed)
     sleeve_results: dict[str, BacktestResult] = {}
     benchmark_returns: pd.Series | None = None
+    # Shared across every sleeve in this call -- sleeves on the same universe/benchmark/window
+    # (common: several signals over the same index) reuse one bulk price fetch and membership
+    # matrix instead of each sleeve independently refetching and rebuilding them.
+    data_cache: dict = {}
 
     for sleeve in sleeves:
         try:
@@ -63,6 +69,8 @@ def compute_sleeve_returns(
                 universe_index=sleeve.universe_index,
                 rebalance_frequency=rebalance_frequency,
                 lookback_days=max(sleeve.lookback_days, code_warmup_days),
+                data_cache=data_cache,
+                enforce_membership_eligibility=sleeve.enforce_membership_eligibility,
             )
         except StrategyRunError as exc:
             raise StrategyRunError(f"[{sleeve.name}] {exc}") from exc

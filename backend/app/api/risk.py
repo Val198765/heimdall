@@ -24,12 +24,11 @@ from app.analytics.fundamental_law import (
 )
 from app.analytics.optimizer import (
     efficient_frontier,
-    mean_variance_weights,
     portfolio_stats,
     resampled_frontier,
-    risk_budgeted_weights,
 )
 from app.analytics.stress_testing import run_stress_tests
+from app.analytics.walk_forward import walk_forward_optimize
 from app.api.schemas import (
     BenchmarkComparison,
     CostTotals,
@@ -45,6 +44,7 @@ from app.data.feed import get_eod_bars_bulk
 from app.engine.backtest import BacktestResult, apply_cost_model
 from app.engine.runner import StrategyRunError
 from app.engine.sleeves import SleeveSpec, blend_sleeves, compute_sleeve_returns, sleeve_returns_frame
+from app.engine.weighting import VALID_OPTIMIZE_MODES, solve_sleeve_weights
 
 router = APIRouter(prefix="/risk", tags=["risk"])
 
@@ -57,6 +57,9 @@ class SleeveBoundsInput(BaseModel):
     min_weight: float = 0.0
     max_weight: float = 1.0
     lookback_days: int = 0
+    # Only meaningful with `universe_index` -- see BacktestEngine.run's docstring. Off by
+    # default (today's behavior: a departed name simply disappears from view the day it leaves).
+    enforce_membership_eligibility: bool = False
 
     @model_validator(mode="after")
     def _exactly_one_universe_source(self) -> "SleeveBoundsInput":
@@ -71,12 +74,26 @@ class OptimizeRequest(BaseModel):
     start: date
     end: date
     max_gross_leverage: float = 1.0
+    # Which objective decides sleeve weights:
+    #  - "risk_aversion": maximize mu.w - risk_aversion * w'Sigma w (mean_variance_weights).
+    #  - "risk_budget": maximize expected return subject to forecasted (ex-ante,
+    #    shrinkage-covariance) tracking error <= target_tracking_error.
+    #  - "volatility_target": maximize expected return subject to the portfolio's own
+    #    (sample-covariance) annualized volatility <= target_volatility -- same mechanics as
+    #    risk_budget, just against the raw sample covariance and framed as an absolute risk
+    #    dial rather than a shrinkage-model active-risk budget.
+    #  - "min_variance": ignore expected return entirely, solve for the smallest-variance point
+    #    fully invested to max_gross_leverage (min_variance_weights).
+    #  - "custom": run a user-supplied `weighting_code` script (see engine/weighting.py) --
+    #    the escape hatch for anything the four presets above can't express.
+    optimize_mode: str = "risk_aversion"
     risk_aversion: float = 3.0
-    # When set, switches from the `risk_aversion` mean-variance mode to risk-budgeted mode:
-    # maximize expected return subject to forecasted (ex ante, shrinkage-covariance) tracking
-    # error <= this value (annualized), instead of trading return against variance via a bare
-    # aversion scalar.
     target_tracking_error: float | None = None
+    target_volatility: float | None = None
+    # Only used when optimize_mode == "custom": Python source defining
+    # `compute_weights(mu, cov, sleeve_returns, bounds, max_gross_leverage) -> dict[str, float]`,
+    # run in the same sandboxed-code mechanism as strategy `on_rebalance` code.
+    weighting_code: str | None = None
     cost_model: CostModel | None = None
     compare_benchmark_symbols: list[str] = []
     # Black-Litterman: when `sleeve_views` is non-empty, the return estimate fed into whichever
@@ -206,7 +223,10 @@ def optimize_portfolio(request: OptimizeRequest) -> OptimizeResponse:
     try:
         sleeve_results, benchmark_returns = compute_sleeve_returns(
             [
-                SleeveSpec(s.name, s.code, s.symbols, s.universe_index, s.lookback_days)
+                SleeveSpec(
+                    s.name, s.code, s.symbols, s.universe_index, s.lookback_days,
+                    s.enforce_membership_eligibility,
+                )
                 for s in request.sleeves
             ],
             request.benchmark_symbol,
@@ -243,26 +263,49 @@ def optimize_portfolio(request: OptimizeRequest) -> OptimizeResponse:
         mu = blend_views(equilibrium, views_daily, request.view_confidence, ex_ante_cov)
         return_model = "black_litterman"
 
-    mode = "risk_budgeted" if request.target_tracking_error is not None else "mean_variance"
-    if mode == "risk_budgeted":
-        weights = risk_budgeted_weights(
-            mu, ex_ante_cov, bounds, request.max_gross_leverage, request.target_tracking_error
+    mode = request.optimize_mode
+    if mode not in VALID_OPTIMIZE_MODES:
+        return OptimizeResponse(ok=False, error=f"Unknown optimize_mode: {mode!r}")
+    if mode == "custom" and not request.weighting_code:
+        return OptimizeResponse(ok=False, error="optimize_mode 'custom' requires `weighting_code`.")
+
+    try:
+        weights = solve_sleeve_weights(
+            mode, mu, sample_cov, ex_ante_cov, returns_frame, bounds, request.max_gross_leverage,
+            risk_aversion=request.risk_aversion,
+            target_tracking_error=request.target_tracking_error or 0.10,
+            target_volatility=request.target_volatility or 0.10,
+            weighting_code=request.weighting_code,
         )
-    else:
-        weights = mean_variance_weights(mu, sample_cov, bounds, request.max_gross_leverage, request.risk_aversion)
+    except StrategyRunError as exc:
+        return OptimizeResponse(ok=False, error=str(exc))
+
     expected_return, volatility = portfolio_stats(weights, mu, sample_cov)
 
     # Constraint-drag diagnostic: solve the same objective with per-sleeve bounds/leverage
     # relaxed (not the risk budget/aversion itself -- that's a preference, not an operator
     # constraint) and compare to what was actually chosen. 1.0 means the bounds/leverage cap
     # cost nothing; lower means real constraint drag.
+    #
+    # min_variance's full-investment target is an equality (see min_variance_weights), not a
+    # slack cap -- relax the *per-sleeve* bounds only, holding the same total leverage, to
+    # isolate how much the per-sleeve min/max bounds (not the leverage level) are costing. Every
+    # other mode relaxes both bounds and leverage.
     wide_bounds = {name: (-10.0, 10.0) for name in bounds}
-    if mode == "risk_budgeted":
-        unconstrained_weights = risk_budgeted_weights(
-            mu, ex_ante_cov, wide_bounds, 1000.0, request.target_tracking_error
+    wide_leverage = request.max_gross_leverage if mode == "min_variance" else 1000.0
+    try:
+        unconstrained_weights = solve_sleeve_weights(
+            mode, mu, sample_cov, ex_ante_cov, returns_frame, wide_bounds, wide_leverage,
+            risk_aversion=request.risk_aversion,
+            target_tracking_error=request.target_tracking_error or 0.10,
+            target_volatility=request.target_volatility or 0.10,
+            weighting_code=request.weighting_code,
         )
-    else:
-        unconstrained_weights = mean_variance_weights(mu, sample_cov, wide_bounds, 1000.0, request.risk_aversion)
+    except StrategyRunError:
+        # Best-effort for "custom": if the script errors under relaxed inputs, there's no
+        # meaningful unconstrained comparison to make -- fall back to the constrained solution
+        # (transfer_coefficient == 1.0).
+        unconstrained_weights = weights
     tc = transfer_coefficient(unconstrained_weights, weights)
 
     ex_ante_te = forecast_tracking_error(weights, ex_ante_cov)
@@ -358,4 +401,151 @@ def optimize_portfolio(request: OptimizeRequest) -> OptimizeResponse:
         additional_benchmarks=additional_benchmarks,
         stress_tests=[StressTestResult(**s) for s in stress_tests],
         resampled_weights=resampled_weights,
+    )
+
+
+class WalkForwardRequest(BaseModel):
+    sleeves: list[SleeveBoundsInput]
+    benchmark_symbol: str
+    start: date
+    end: date
+    max_gross_leverage: float = 1.0
+    optimize_mode: str = "risk_aversion"
+    risk_aversion: float = 3.0
+    target_tracking_error: float | None = None
+    target_volatility: float | None = None
+    weighting_code: str | None = None
+    # Trading days used to fit weights on each step, and trading days those fixed weights are
+    # then held out-of-sample before the window rolls forward and re-fits. Defaults: ~6 months
+    # train / ~1 month test, a common walk-forward cadence for daily sleeve-level data.
+    train_window_days: int = 126
+    test_window_days: int = 21
+
+
+class WalkForwardSegmentResult(BaseModel):
+    train_start: str
+    train_end: str
+    test_start: str
+    test_end: str
+    weights: dict[str, float]
+    sharpe: float | None
+    active_return_annualized: float | None
+
+
+class WalkForwardSeriesPoint(BaseModel):
+    date: str
+    out_of_sample_cum_return: float
+    benchmark_cum_return: float
+
+
+class WalkForwardResponse(BaseModel):
+    ok: bool
+    segments: list[WalkForwardSegmentResult] = []
+    series: list[WalkForwardSeriesPoint] = []
+    out_of_sample_metrics: Metrics | None = None
+    error: str | None = None
+
+
+@router.post("/walk-forward", response_model=WalkForwardResponse)
+def walk_forward(request: WalkForwardRequest) -> WalkForwardResponse:
+    """Rolls a training window forward over the sleeves' return history, re-solving weights on
+    each window and scoring the immediately following window out-of-sample (never seen at fit
+    time) -- see `analytics/walk_forward.py` for the full mechanics. `segments` lets you see
+    whether the weighting logic is trending better or worse as it re-fits over time; the last
+    segment is, by construction, the most recent genuine out-of-sample test of it."""
+    if not request.sleeves:
+        return WalkForwardResponse(ok=False, error="Add at least one sleeve.")
+    if request.optimize_mode not in VALID_OPTIMIZE_MODES:
+        return WalkForwardResponse(ok=False, error=f"Unknown optimize_mode: {request.optimize_mode!r}")
+    if request.optimize_mode == "custom" and not request.weighting_code:
+        return WalkForwardResponse(ok=False, error="optimize_mode 'custom' requires `weighting_code`.")
+    if request.train_window_days <= 1 or request.test_window_days <= 0:
+        return WalkForwardResponse(ok=False, error="train_window_days and test_window_days must be positive.")
+
+    settings = load_settings()
+
+    try:
+        sleeve_results, benchmark_returns = compute_sleeve_returns(
+            [
+                SleeveSpec(
+                    s.name, s.code, s.symbols, s.universe_index, s.lookback_days,
+                    s.enforce_membership_eligibility,
+                )
+                for s in request.sleeves
+            ],
+            request.benchmark_symbol,
+            request.start,
+            request.end,
+            default_feed,
+            rebalance_frequency=settings.rebalance_frequency,
+        )
+    except StrategyRunError as exc:
+        return WalkForwardResponse(ok=False, error=str(exc))
+    except Exception as exc:  # noqa: BLE001 - surface engine/data errors to the caller
+        return WalkForwardResponse(ok=False, error=str(exc))
+
+    returns_frame = sleeve_returns_frame(sleeve_results)
+    bounds = {s.name: (s.min_weight, s.max_weight) for s in request.sleeves}
+    risk_free = effective_risk_free_rate(settings.risk_free_rate)
+
+    if len(returns_frame) <= request.train_window_days:
+        return WalkForwardResponse(
+            ok=False,
+            error=(
+                f"Not enough history ({len(returns_frame)} trading days) for a "
+                f"{request.train_window_days}-day training window plus any test window -- "
+                "widen the date range or shorten train_window_days."
+            ),
+        )
+
+    try:
+        result = walk_forward_optimize(
+            returns_frame, benchmark_returns, request.optimize_mode, bounds, request.max_gross_leverage,
+            request.train_window_days, request.test_window_days,
+            risk_aversion=request.risk_aversion,
+            target_tracking_error=request.target_tracking_error or 0.10,
+            target_volatility=request.target_volatility or 0.10,
+            weighting_code=request.weighting_code,
+            risk_free=risk_free if isinstance(risk_free, float) else 0.0,
+        )
+    except StrategyRunError as exc:
+        return WalkForwardResponse(ok=False, error=str(exc))
+
+    if result.out_of_sample_returns.empty:
+        return WalkForwardResponse(
+            ok=False,
+            error="No full train+test window fit in the requested date range -- widen it or shorten the windows.",
+        )
+
+    oos_benchmark = benchmark_returns.reindex(result.out_of_sample_returns.index).fillna(0.0)
+    oos_cum = (1 + result.out_of_sample_returns).cumprod() - 1
+    benchmark_cum = (1 + oos_benchmark).cumprod() - 1
+
+    series = [
+        WalkForwardSeriesPoint(
+            date=str(d.date()),
+            out_of_sample_cum_return=float(oos_cum.loc[d]),
+            benchmark_cum_return=float(benchmark_cum.loc[d]),
+        )
+        for d in oos_cum.index
+    ]
+
+    out_of_sample_metrics = Metrics(**compute_metrics(result.out_of_sample_returns, oos_benchmark, risk_free))
+
+    return WalkForwardResponse(
+        ok=True,
+        segments=[
+            WalkForwardSegmentResult(
+                train_start=str(seg.train_start),
+                train_end=str(seg.train_end),
+                test_start=str(seg.test_start),
+                test_end=str(seg.test_end),
+                weights=seg.weights,
+                sharpe=seg.sharpe,
+                active_return_annualized=seg.active_return_annualized,
+            )
+            for seg in result.segments
+        ],
+        series=series,
+        out_of_sample_metrics=out_of_sample_metrics,
     )

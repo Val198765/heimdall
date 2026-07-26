@@ -1,7 +1,9 @@
 "use client";
 
 import { useState } from "react";
-import { apiPost } from "@/lib/api";
+import { apiPost, apiPut } from "@/lib/api";
+import { CodeEditor } from "../components/CodeEditor";
+import { Collapsible } from "../components/Collapsible";
 import { FrontierChart, type FrontierPoint } from "../components/FrontierChart";
 import { MultiSeriesChart, type NamedSeries } from "../components/MultiSeriesChart";
 import { StatTile } from "../components/StatTile";
@@ -9,6 +11,7 @@ import { StrategyPicker, type SavedStrategy } from "../components/StrategyPicker
 import { SymbolTypeahead } from "../components/SymbolTypeahead";
 import { UniversePicker } from "../components/UniversePicker";
 import { WaterfallChart, type WaterfallItem } from "../components/WaterfallChart";
+import { WeightingScriptPicker, type SavedWeightingScript } from "../components/WeightingScriptPicker";
 
 const SLEEVE_COLORS = ["#3987e5", "#199e70", "#c98500", "#d55181", "#9085e9", "#e66767"];
 
@@ -29,6 +32,7 @@ type Sleeve = {
   maxWeight: number;
   viewReturn: string;
   viewConfidence: number;
+  enforceMembershipEligibility: boolean;
 };
 
 const DEFAULT_SLEEVES: Sleeve[] = [
@@ -47,6 +51,7 @@ const DEFAULT_SLEEVES: Sleeve[] = [
     maxWeight: 1,
     viewReturn: "",
     viewConfidence: 0.5,
+    enforceMembershipEligibility: false,
   },
   {
     id: "2",
@@ -61,6 +66,7 @@ const DEFAULT_SLEEVES: Sleeve[] = [
     maxWeight: 1,
     viewReturn: "",
     viewConfidence: 0.5,
+    enforceMembershipEligibility: false,
   },
 ];
 
@@ -130,7 +136,36 @@ type OptimizeResponse = {
   error: string | null;
 };
 
-type OptimizeMode = "risk_aversion" | "risk_budget";
+type OptimizeMode = "risk_aversion" | "risk_budget" | "volatility_target" | "min_variance" | "custom";
+
+type WalkForwardSegment = {
+  train_start: string;
+  train_end: string;
+  test_start: string;
+  test_end: string;
+  weights: Record<string, number>;
+  sharpe: number | null;
+  active_return_annualized: number | null;
+};
+
+type WalkForwardResponse = {
+  ok: boolean;
+  segments: WalkForwardSegment[];
+  series: { date: string; out_of_sample_cum_return: number; benchmark_cum_return: number }[];
+  out_of_sample_metrics: Metrics | null;
+  error: string | null;
+};
+
+const DEFAULT_WEIGHTING_CODE = `# compute_weights receives each sleeve's daily mean return (mu), its
+# sleeve x sleeve covariance (cov), the full daily return history (sleeve_returns),
+# per-sleeve (min, max) bounds, and the gross leverage target -- and returns target
+# weights. numpy (np), pandas (pd), and the built-in optimizers are all available
+# without an import: mean_variance_weights, min_variance_weights, risk_budgeted_weights,
+# portfolio_stats.
+
+def compute_weights(mu, cov, sleeve_returns, bounds, max_gross_leverage):
+    return min_variance_weights(cov, bounds, max_gross_leverage).to_dict()
+`;
 
 function pct(v: number | null | undefined, digits = 1): string {
   if (v === null || v === undefined) return "—";
@@ -154,11 +189,24 @@ export default function RiskPage() {
   const [riskAversion, setRiskAversion] = useState(5);
   const [optimizeMode, setOptimizeMode] = useState<OptimizeMode>("risk_aversion");
   const [targetTrackingError, setTargetTrackingError] = useState(0.1);
+  const [targetVolatility, setTargetVolatility] = useState(0.1);
+  const [weightingCode, setWeightingCode] = useState(DEFAULT_WEIGHTING_CODE);
+  const [weightingScriptId, setWeightingScriptId] = useState<string | null>(null);
+  const [weightingScriptName, setWeightingScriptName] = useState("");
+  const [weightingScriptSaveStatus, setWeightingScriptSaveStatus] = useState<"idle" | "saving" | "saved" | "error">(
+    "idle"
+  );
+  const [weightingLibraryRefreshKey, setWeightingLibraryRefreshKey] = useState(0);
   const [useBlackLitterman, setUseBlackLitterman] = useState(false);
   const [runResampling, setRunResampling] = useState(false);
   const [nResamples, setNResamples] = useState(300);
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<OptimizeResponse | null>(null);
+
+  const [trainWindowDays, setTrainWindowDays] = useState(126);
+  const [testWindowDays, setTestWindowDays] = useState(21);
+  const [walkForwardRunning, setWalkForwardRunning] = useState(false);
+  const [walkForwardResult, setWalkForwardResult] = useState<WalkForwardResponse | null>(null);
 
   const updateSleeve = (id: string, patch: Partial<Sleeve>) => {
     setSleeves((prev) => prev.map((s) => (s.id === id ? { ...s, ...patch } : s)));
@@ -185,6 +233,7 @@ export default function RiskPage() {
           maxWeight: 1,
           viewReturn: "",
           viewConfidence: 0.5,
+          enforceMembershipEligibility: false,
         },
       ];
     });
@@ -212,13 +261,17 @@ export default function RiskPage() {
           universe_index: s.mode === "index" ? s.universeIndex : null,
           min_weight: s.minWeight,
           max_weight: s.maxWeight,
+          enforce_membership_eligibility: s.mode === "index" ? s.enforceMembershipEligibility : false,
         })),
         benchmark_symbol: benchmark,
         start,
         end,
         max_gross_leverage: maxGross,
+        optimize_mode: optimizeMode,
         risk_aversion: riskAversion,
         target_tracking_error: optimizeMode === "risk_budget" ? targetTrackingError : null,
+        target_volatility: optimizeMode === "volatility_target" ? targetVolatility : null,
+        weighting_code: optimizeMode === "custom" ? weightingCode : null,
         sleeve_views: sleeveViews,
         view_confidence: viewConfidence,
         run_resampling: runResampling,
@@ -228,7 +281,7 @@ export default function RiskPage() {
     } catch (e) {
       setResult({
         ok: false,
-        mode: "mean_variance",
+        mode: "risk_aversion",
         return_model: "sample_mean",
         weights: {},
         expected_return_annualized: 0,
@@ -251,6 +304,81 @@ export default function RiskPage() {
       setRunning(false);
     }
   };
+
+  const runWalkForward = async () => {
+    setWalkForwardRunning(true);
+    try {
+      const res = await apiPost<WalkForwardResponse>("/risk/walk-forward", {
+        sleeves: sleeves.map((s) => ({
+          name: s.name,
+          code: s.code,
+          symbols: s.mode === "symbols" ? s.symbols.split(",").map((x) => x.trim()).filter(Boolean) : null,
+          universe_index: s.mode === "index" ? s.universeIndex : null,
+          min_weight: s.minWeight,
+          max_weight: s.maxWeight,
+          enforce_membership_eligibility: s.mode === "index" ? s.enforceMembershipEligibility : false,
+        })),
+        benchmark_symbol: benchmark,
+        start,
+        end,
+        max_gross_leverage: maxGross,
+        optimize_mode: optimizeMode,
+        risk_aversion: riskAversion,
+        target_tracking_error: optimizeMode === "risk_budget" ? targetTrackingError : null,
+        target_volatility: optimizeMode === "volatility_target" ? targetVolatility : null,
+        weighting_code: optimizeMode === "custom" ? weightingCode : null,
+        train_window_days: trainWindowDays,
+        test_window_days: testWindowDays,
+      });
+      setWalkForwardResult(res);
+    } catch (e) {
+      setWalkForwardResult({ ok: false, segments: [], series: [], out_of_sample_metrics: null, error: String(e) });
+    } finally {
+      setWalkForwardRunning(false);
+    }
+  };
+
+  const saveWeightingScript = async (asNew = false) => {
+    if (!weightingScriptName.trim()) return;
+    setWeightingScriptSaveStatus("saving");
+    try {
+      if (weightingScriptId && !asNew) {
+        await apiPut(`/weighting-library/${weightingScriptId}`, { name: weightingScriptName.trim(), code: weightingCode });
+      } else {
+        const created = await apiPost<SavedWeightingScript>("/weighting-library", {
+          name: weightingScriptName.trim(),
+          code: weightingCode,
+        });
+        setWeightingScriptId(created.id);
+      }
+      setWeightingScriptSaveStatus("saved");
+      setWeightingLibraryRefreshKey((k) => k + 1);
+    } catch {
+      setWeightingScriptSaveStatus("error");
+    }
+  };
+
+  const loadWeightingScript = (script: SavedWeightingScript) => {
+    setWeightingCode(script.code);
+    setWeightingScriptId(script.id);
+    setWeightingScriptName(script.name);
+    setWeightingScriptSaveStatus("idle");
+  };
+
+  const walkForwardChartSeries: NamedSeries[] = walkForwardResult?.ok
+    ? [
+        {
+          name: "Out-of-sample",
+          color: "#ffffff",
+          points: walkForwardResult.series.map((p) => ({ date: p.date, value: p.out_of_sample_cum_return })),
+        },
+        {
+          name: `Benchmark (${benchmark})`,
+          color: "#d95926",
+          points: walkForwardResult.series.map((p) => ({ date: p.date, value: p.benchmark_cum_return })),
+        },
+      ]
+    : [];
 
   const selectedFrontierPoint =
     result?.ok
@@ -345,6 +473,20 @@ export default function RiskPage() {
                       onChange={(index) => updateSleeve(sleeve.id, { universeIndex: index })}
                     />
                   )}
+                  {sleeve.mode === "index" && (
+                    <label
+                      className="flex items-center gap-1.5 text-[11px]"
+                      style={{ color: "var(--text-secondary)" }}
+                      title="Once on, a name can only be newly bought while it's an actual current index constituent, and a name already held when it drops out of the index can only be sold/covered toward 0, never added to."
+                    >
+                      <input
+                        type="checkbox"
+                        checked={sleeve.enforceMembershipEligibility}
+                        onChange={(e) => updateSleeve(sleeve.id, { enforceMembershipEligibility: e.target.checked })}
+                      />
+                      Enforce membership eligibility
+                    </label>
+                  )}
                   {result?.ok && (
                     <WeightMeter
                       value={result.weights[sleeve.name] ?? 0}
@@ -381,38 +523,30 @@ export default function RiskPage() {
           </div>
 
           <div className="mt-4 border-t pt-3" style={{ borderColor: "var(--border)" }}>
-            <div className="panel-label mb-2">Add from Strategy Library</div>
-            <StrategyPicker selectedIds={sleeves.map((s) => s.id)} onToggle={toggleLibraryStrategy} />
+            <Collapsible title="Add from Strategy Library">
+              <StrategyPicker selectedIds={sleeves.map((s) => s.id)} onToggle={toggleLibraryStrategy} />
+            </Collapsible>
           </div>
 
           <div className="mt-4 border-t pt-3" style={{ borderColor: "var(--border)" }}>
-            <div className="panel-label mb-2">Risk Profile</div>
-            <div className="mb-2 flex gap-2">
-              <button
-                onClick={() => setOptimizeMode("risk_aversion")}
-                className="rounded px-2.5 py-1 text-[11px] font-medium"
-                style={{
-                  background: optimizeMode === "risk_aversion" ? "var(--series-1)" : "var(--panel-raised)",
-                  color: optimizeMode === "risk_aversion" ? "var(--plane)" : "var(--text-secondary)",
-                }}
+            <label className="block">
+              <span className="panel-label mb-1 block">Weighting Method</span>
+              <select
+                className="input"
+                value={optimizeMode}
+                onChange={(e) => setOptimizeMode(e.target.value as OptimizeMode)}
               >
-                Risk aversion (mean-variance)
-              </button>
-              <button
-                onClick={() => setOptimizeMode("risk_budget")}
-                className="rounded px-2.5 py-1 text-[11px] font-medium"
-                style={{
-                  background: optimizeMode === "risk_budget" ? "var(--series-1)" : "var(--panel-raised)",
-                  color: optimizeMode === "risk_budget" ? "var(--plane)" : "var(--text-secondary)",
-                }}
-              >
-                Risk budget (target tracking error)
-              </button>
-            </div>
+                <option value="risk_aversion">Risk aversion (mean-variance)</option>
+                <option value="risk_budget">Risk budget (target tracking error)</option>
+                <option value="volatility_target">Volatility target</option>
+                <option value="min_variance">Minimum variance</option>
+                <option value="custom">Custom script</option>
+              </select>
+            </label>
 
             {optimizeMode === "risk_aversion" ? (
               <>
-                <div className="flex gap-2">
+                <div className="mt-2 flex gap-2">
                   {RISK_PROFILES.map((p) => (
                     <button
                       key={p.label}
@@ -454,9 +588,9 @@ export default function RiskPage() {
                   </label>
                 </div>
               </>
-            ) : (
+            ) : optimizeMode === "risk_budget" ? (
               <>
-                <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                <p className="mt-2 text-[11px]" style={{ color: "var(--text-muted)" }}>
                   Maximizes expected return subject to forecasted (ex-ante, shrinkage-covariance) tracking error
                   staying under this budget — a risk figure a PM actually sets, instead of an abstract aversion score.
                 </p>
@@ -488,6 +622,141 @@ export default function RiskPage() {
                   </label>
                 </div>
               </>
+            ) : optimizeMode === "volatility_target" ? (
+              <>
+                <p className="mt-2 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                  Maximizes expected return subject to the portfolio&apos;s own (sample-covariance) annualized
+                  volatility staying under this target — the same mechanic as the risk budget above, but dialed
+                  against absolute risk instead of a shrinkage-model active-risk budget.
+                </p>
+                <div className="mt-2 grid grid-cols-3 gap-2">
+                  <label className="block">
+                    <span className="panel-label mb-1 block">Target volatility (ann. %)</span>
+                    <input
+                      type="number"
+                      step="1"
+                      min="0"
+                      className="input"
+                      value={targetVolatility * 100}
+                      onChange={(e) => setTargetVolatility((parseFloat(e.target.value) || 0) / 100)}
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="panel-label mb-1 block">Max gross leverage</span>
+                    <input
+                      type="number"
+                      step="0.1"
+                      className="input"
+                      value={maxGross}
+                      onChange={(e) => setMaxGross(parseFloat(e.target.value) || 0)}
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="panel-label mb-1 block">Benchmark</span>
+                    <input className="input" value={benchmark} onChange={(e) => setBenchmark(e.target.value)} />
+                  </label>
+                </div>
+              </>
+            ) : optimizeMode === "min_variance" ? (
+              <>
+                <p className="mt-2 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                  Ignores expected return entirely and solves for the smallest-variance allocation within each
+                  sleeve&apos;s bounds, fully invested to the leverage target below — the &quot;I don&apos;t trust my
+                  return forecasts, just minimize risk&quot; corner of the frontier.
+                </p>
+                <div className="mt-2 grid grid-cols-2 gap-2">
+                  <label className="block">
+                    <span className="panel-label mb-1 block">Fully-invested target (gross leverage)</span>
+                    <input
+                      type="number"
+                      step="0.1"
+                      className="input"
+                      value={maxGross}
+                      onChange={(e) => setMaxGross(parseFloat(e.target.value) || 0)}
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="panel-label mb-1 block">Benchmark</span>
+                    <input className="input" value={benchmark} onChange={(e) => setBenchmark(e.target.value)} />
+                  </label>
+                </div>
+              </>
+            ) : (
+              <>
+                <p className="mt-2 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                  Full control: a Python script decides sleeve weights directly, given each sleeve&apos;s mu, cov,
+                  full return history, bounds, and leverage target. Call{" "}
+                  <code>min_variance_weights</code>, <code>mean_variance_weights</code>, or{" "}
+                  <code>risk_budgeted_weights</code> directly, blend them, or write a custom objective — same
+                  sandboxed-code mechanism as Strategy Console.
+                </p>
+                <div className="mt-2">
+                  <CodeEditor
+                    value={weightingCode}
+                    onChange={(v) => {
+                      setWeightingCode(v);
+                      setWeightingScriptSaveStatus("idle");
+                    }}
+                    height={220}
+                  />
+                </div>
+
+                <div className="mt-2 flex items-end gap-2">
+                  <label className="block flex-1">
+                    <span className="panel-label mb-1 block">Script name</span>
+                    <input
+                      className="input"
+                      placeholder="e.g. My risk-parity blend"
+                      value={weightingScriptName}
+                      onChange={(e) => {
+                        setWeightingScriptName(e.target.value);
+                        setWeightingScriptSaveStatus("idle");
+                      }}
+                    />
+                  </label>
+                  <button onClick={() => saveWeightingScript(false)} className="btn-primary" style={{ height: 34 }}>
+                    {weightingScriptId ? "Save changes" : "Save"}
+                  </button>
+                  {weightingScriptId && (
+                    <button
+                      onClick={() => saveWeightingScript(true)}
+                      className="rounded px-2.5 text-[11px] font-medium"
+                      style={{ height: 34, background: "var(--panel-raised)", color: "var(--text-secondary)" }}
+                    >
+                      Save as new
+                    </button>
+                  )}
+                </div>
+                {weightingScriptSaveStatus === "saved" && (
+                  <p className="mt-1 text-[11px]" style={{ color: "var(--status-good)" }}>Saved.</p>
+                )}
+                {weightingScriptSaveStatus === "error" && (
+                  <p className="mt-1 text-[11px]" style={{ color: "var(--status-critical)" }}>Failed to save.</p>
+                )}
+
+                <div className="mt-3">
+                  <Collapsible title="Saved Weighting Scripts">
+                    <WeightingScriptPicker onLoad={loadWeightingScript} refreshKey={weightingLibraryRefreshKey} />
+                  </Collapsible>
+                </div>
+
+                <div className="mt-3 grid grid-cols-2 gap-2">
+                  <label className="block">
+                    <span className="panel-label mb-1 block">Max gross leverage</span>
+                    <input
+                      type="number"
+                      step="0.1"
+                      className="input"
+                      value={maxGross}
+                      onChange={(e) => setMaxGross(parseFloat(e.target.value) || 0)}
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="panel-label mb-1 block">Benchmark</span>
+                    <input className="input" value={benchmark} onChange={(e) => setBenchmark(e.target.value)} />
+                  </label>
+                </div>
+              </>
             )}
             <div className="mt-2 grid grid-cols-2 gap-2">
               <label className="block">
@@ -501,86 +770,7 @@ export default function RiskPage() {
             </div>
           </div>
 
-          <div className="mt-4 border-t pt-3" style={{ borderColor: "var(--border)" }}>
-            <label className="flex items-center gap-2 text-[12px] font-medium">
-              <input
-                type="checkbox"
-                checked={useBlackLitterman}
-                onChange={(e) => setUseBlackLitterman(e.target.checked)}
-              />
-              Black-Litterman views
-            </label>
-            <p className="mt-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
-              Blends each sleeve&apos;s equilibrium return (reverse-optimized from an equal sleeve weighting) with an
-              optional PM view, instead of trusting the raw historical sample mean. A blank view leaves that
-              sleeve at equilibrium.
-            </p>
-            {useBlackLitterman && (
-              <div className="mt-2 grid gap-2">
-                {sleeves.map((sleeve, i) => (
-                  <div key={sleeve.id} className="grid grid-cols-[1fr_110px_110px] items-center gap-2">
-                    <span className="text-[12px]" style={{ color: SLEEVE_COLORS[i % SLEEVE_COLORS.length] }}>
-                      {sleeve.name}
-                    </span>
-                    <label className="block">
-                      <span className="panel-label mb-1 block">View (ann. %)</span>
-                      <input
-                        type="number"
-                        step="1"
-                        className="input"
-                        placeholder="—"
-                        value={sleeve.viewReturn}
-                        onChange={(e) => updateSleeve(sleeve.id, { viewReturn: e.target.value })}
-                      />
-                    </label>
-                    <label className="block">
-                      <span className="panel-label mb-1 block">Confidence</span>
-                      <input
-                        type="number"
-                        step="0.05"
-                        min="0.01"
-                        max="0.99"
-                        className="input"
-                        value={sleeve.viewConfidence}
-                        onChange={(e) => updateSleeve(sleeve.id, { viewConfidence: parseFloat(e.target.value) || 0.5 })}
-                      />
-                    </label>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-
-          <div className="mt-4 border-t pt-3" style={{ borderColor: "var(--border)" }}>
-            <label className="flex items-center gap-2 text-[12px] font-medium">
-              <input
-                type="checkbox"
-                checked={runResampling}
-                onChange={(e) => setRunResampling(e.target.checked)}
-              />
-              Michaud resampled frontier
-            </label>
-            <p className="mt-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
-              Bootstrap-resamples the sleeve return history and re-solves the risk-aversion mean-variance objective
-              many times, averaging the result — a robustness check on how much the point-estimate allocation above
-              is estimation noise vs. signal.
-            </p>
-            {runResampling && (
-              <label className="mt-2 block w-40">
-                <span className="panel-label mb-1 block">Resamples</span>
-                <input
-                  type="number"
-                  step="50"
-                  min="10"
-                  className="input"
-                  value={nResamples}
-                  onChange={(e) => setNResamples(parseInt(e.target.value, 10) || 100)}
-                />
-              </label>
-            )}
-          </div>
-
-          <button onClick={run} disabled={running} className="btn-primary mt-3">
+          <button onClick={run} disabled={running} className="btn-primary mt-4">
             {running ? "Optimizing…" : "Run optimization"}
           </button>
           {result && !result.ok && (
@@ -588,6 +778,144 @@ export default function RiskPage() {
               {result.error}
             </p>
           )}
+
+          <div className="mt-4 border-t pt-3" style={{ borderColor: "var(--border)" }}>
+            <Collapsible
+              title="Return Model & Robustness"
+              badge={
+                (useBlackLitterman || runResampling) && (
+                  <span
+                    className="rounded px-1.5 py-0.5 text-[10px] font-medium"
+                    style={{ background: "var(--series-1)", color: "var(--plane)" }}
+                  >
+                    {[useBlackLitterman && "Black-Litterman", runResampling && "resampling"]
+                      .filter(Boolean)
+                      .join(" + ")}
+                  </span>
+                )
+              }
+            >
+              <label className="flex items-center gap-2 text-[12px] font-medium">
+                <input
+                  type="checkbox"
+                  checked={useBlackLitterman}
+                  onChange={(e) => setUseBlackLitterman(e.target.checked)}
+                />
+                Black-Litterman views
+              </label>
+              <p className="mt-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                Blends each sleeve&apos;s equilibrium return (reverse-optimized from an equal sleeve weighting) with
+                an optional PM view, instead of trusting the raw historical sample mean. A blank view leaves that
+                sleeve at equilibrium.
+              </p>
+              {useBlackLitterman && (
+                <div className="mt-2 grid gap-2">
+                  {sleeves.map((sleeve, i) => (
+                    <div key={sleeve.id} className="grid grid-cols-[1fr_110px_110px] items-center gap-2">
+                      <span className="text-[12px]" style={{ color: SLEEVE_COLORS[i % SLEEVE_COLORS.length] }}>
+                        {sleeve.name}
+                      </span>
+                      <label className="block">
+                        <span className="panel-label mb-1 block">View (ann. %)</span>
+                        <input
+                          type="number"
+                          step="1"
+                          className="input"
+                          placeholder="—"
+                          value={sleeve.viewReturn}
+                          onChange={(e) => updateSleeve(sleeve.id, { viewReturn: e.target.value })}
+                        />
+                      </label>
+                      <label className="block">
+                        <span className="panel-label mb-1 block">Confidence</span>
+                        <input
+                          type="number"
+                          step="0.05"
+                          min="0.01"
+                          max="0.99"
+                          className="input"
+                          value={sleeve.viewConfidence}
+                          onChange={(e) =>
+                            updateSleeve(sleeve.id, { viewConfidence: parseFloat(e.target.value) || 0.5 })
+                          }
+                        />
+                      </label>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <label className="mt-3 flex items-center gap-2 text-[12px] font-medium">
+                <input
+                  type="checkbox"
+                  checked={runResampling}
+                  onChange={(e) => setRunResampling(e.target.checked)}
+                />
+                Michaud resampled frontier
+              </label>
+              <p className="mt-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                Bootstrap-resamples the sleeve return history and re-solves the risk-aversion mean-variance
+                objective many times, averaging the result — a robustness check on how much the point-estimate
+                allocation above is estimation noise vs. signal.
+              </p>
+              {runResampling && (
+                <label className="mt-2 block w-40">
+                  <span className="panel-label mb-1 block">Resamples</span>
+                  <input
+                    type="number"
+                    step="50"
+                    min="10"
+                    className="input"
+                    value={nResamples}
+                    onChange={(e) => setNResamples(parseInt(e.target.value, 10) || 100)}
+                  />
+                </label>
+              )}
+            </Collapsible>
+          </div>
+
+          <div className="mt-4 border-t pt-3" style={{ borderColor: "var(--border)" }}>
+            <Collapsible title="Walk-Forward Test">
+              <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                Rolls a training window forward, re-fitting the weighting method above on each window and scoring
+                the immediately following window out-of-sample (never seen at fit time) — shows whether the
+                weighting logic is trending better or worse as it re-fits, with the final segment as the most
+                recent genuine out-of-sample test.
+              </p>
+              <div className="mt-2 grid grid-cols-2 gap-2">
+                <label className="block">
+                  <span className="panel-label mb-1 block">Train window (trading days)</span>
+                  <input
+                    type="number"
+                    step="1"
+                    min="2"
+                    className="input"
+                    value={trainWindowDays}
+                    onChange={(e) => setTrainWindowDays(parseInt(e.target.value, 10) || 0)}
+                  />
+                </label>
+                <label className="block">
+                  <span className="panel-label mb-1 block">Test window (trading days)</span>
+                  <input
+                    type="number"
+                    step="1"
+                    min="1"
+                    className="input"
+                    value={testWindowDays}
+                    onChange={(e) => setTestWindowDays(parseInt(e.target.value, 10) || 0)}
+                  />
+                </label>
+              </div>
+              <button onClick={runWalkForward} disabled={walkForwardRunning} className="btn-primary mt-2">
+                {walkForwardRunning ? "Running…" : "Run walk-forward test"}
+              </button>
+              {walkForwardResult && !walkForwardResult.ok && (
+                <p className="mt-2 whitespace-pre-wrap text-[12px]" style={{ color: "var(--status-critical)" }}>
+                  {walkForwardResult.error}
+                </p>
+              )}
+            </Collapsible>
+          </div>
         </div>
 
         <div className="panel p-4">
@@ -646,7 +974,18 @@ export default function RiskPage() {
             <StatTile label="Ex Ante Tracking Error" value={pct(result.ex_ante_tracking_error_annualized)} />
             <StatTile label="Ex Ante VaR 95% (daily)" value={pct(result.ex_ante_var_95, 2)} tone="bad" />
             <StatTile label="Transfer Coefficient" value={num(result.transfer_coefficient)} />
-            <StatTile label="Mode" value={result.mode === "risk_budgeted" ? "Risk budget" : "Risk aversion"} />
+            <StatTile
+              label="Mode"
+              value={
+                {
+                  risk_aversion: "Risk aversion",
+                  risk_budget: "Risk budget",
+                  volatility_target: "Volatility target",
+                  min_variance: "Minimum variance",
+                  custom: "Custom script",
+                }[result.mode] ?? result.mode
+              }
+            />
             <StatTile
               label="Return Model"
               value={result.return_model === "black_litterman" ? "Black-Litterman" : "Sample mean"}
@@ -760,6 +1099,57 @@ export default function RiskPage() {
                     <td className="tabular py-1 pr-4" style={{ color: "var(--text-secondary)" }}>{pct(w.point_estimate)}</td>
                     <td className="tabular py-1 pr-4" style={{ color: "var(--text-secondary)" }}>{pct(w.resampled_mean)}</td>
                     <td className="tabular py-1" style={{ color: "var(--text-secondary)" }}>{pct(w.resampled_std)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {walkForwardResult?.ok && (
+        <div className="panel mt-4 p-4">
+          <div className="panel-label mb-3">Walk-Forward Test — Out-of-Sample Performance</div>
+          <MultiSeriesChart series={walkForwardChartSeries} height={200} />
+          <div className="mt-4 grid grid-cols-3 gap-6 sm:grid-cols-6">
+            <StatTile label="Sharpe (OOS)" value={num(walkForwardResult.out_of_sample_metrics?.sharpe)} />
+            <StatTile
+              label="Active Return (ann.)"
+              value={pct(walkForwardResult.out_of_sample_metrics?.active_return_annualized)}
+            />
+            <StatTile label="Hit Rate" value={pct(walkForwardResult.out_of_sample_metrics?.hit_rate)} />
+            <StatTile label="Max Drawdown" value={pct(walkForwardResult.out_of_sample_metrics?.max_drawdown)} tone="bad" />
+            <StatTile label="Tracking Error" value={pct(walkForwardResult.out_of_sample_metrics?.tracking_error)} />
+            <StatTile label="Segments" value={String(walkForwardResult.segments.length)} />
+          </div>
+          <p className="mt-3 text-[11px]" style={{ color: "var(--text-muted)" }}>
+            Each row below is one re-fit: weights are solved only on the training window, then held fixed and scored
+            on the following (never-seen) test window — watch the Sharpe/active return columns trend across rows to
+            see if re-fitting is helping. The last row is the most recent genuine out-of-sample test.
+          </p>
+          <div className="mt-2 overflow-x-auto">
+            <table className="w-full text-[11px]">
+              <thead>
+                <tr className="text-left" style={{ color: "var(--text-muted)" }}>
+                  <th className="py-1 pr-4 font-medium">Train Window</th>
+                  <th className="py-1 pr-4 font-medium">Test Window</th>
+                  <th className="py-1 pr-4 font-medium">Sharpe (OOS)</th>
+                  <th className="py-1 font-medium">Active Return (ann.)</th>
+                </tr>
+              </thead>
+              <tbody>
+                {walkForwardResult.segments.map((seg, i) => (
+                  <tr key={i} className="border-t" style={{ borderColor: "var(--border)" }}>
+                    <td className="tabular py-1 pr-4" style={{ color: "var(--text-secondary)" }}>
+                      {seg.train_start} → {seg.train_end}
+                    </td>
+                    <td className="tabular py-1 pr-4" style={{ color: "var(--text-secondary)" }}>
+                      {seg.test_start} → {seg.test_end}
+                    </td>
+                    <td className="tabular py-1 pr-4" style={{ color: "var(--text-secondary)" }}>{num(seg.sharpe)}</td>
+                    <td className="tabular py-1" style={{ color: "var(--text-secondary)" }}>
+                      {pct(seg.active_return_annualized)}
+                    </td>
                   </tr>
                 ))}
               </tbody>

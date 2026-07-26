@@ -36,6 +36,9 @@ class SleeveInput(BaseModel):
     universe_index: str | None = None
     weight: float  # capital allocation to this sleeve; sleeves need not sum to 1 (gross leverage)
     lookback_days: int = 0
+    # Only meaningful with `universe_index` -- see BacktestEngine.run's docstring. Off by
+    # default (today's behavior: a departed name simply disappears from view the day it leaves).
+    enforce_membership_eligibility: bool = False
 
     @model_validator(mode="after")
     def _exactly_one_universe_source(self) -> "SleeveInput":
@@ -95,7 +98,10 @@ def run_portfolio_backtest(request: BlendRequest) -> BlendResponse:
     try:
         sleeve_results, benchmark_returns = compute_sleeve_returns(
             [
-                SleeveSpec(s.name, s.code, s.symbols, s.universe_index, s.lookback_days)
+                SleeveSpec(
+                    s.name, s.code, s.symbols, s.universe_index, s.lookback_days,
+                    s.enforce_membership_eligibility,
+                )
                 for s in request.sleeves
             ],
             request.benchmark_symbol,

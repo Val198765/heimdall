@@ -64,6 +64,19 @@ def _daily_risk_free(returns: pd.Series, risk_free: float | pd.Series, periods_p
     return risk_free / periods_per_year
 
 
+def _is_constant(x: pd.Series) -> bool:
+    """`x.std() == 0` is not a reliable "is this array constant" check: variance is computed via
+    a sum of squared deviations from the mean, and floating-point rounding in that computation
+    can leave a nonzero-but-tiny result (e.g. ~1e-18) even when every value is bit-for-bit
+    identical -- which happens in practice whenever a short window's daily risk-free rate is
+    flat (real rate series only update periodically, so a short walk-forward test segment can
+    land entirely between two rate changes). `scipy.stats.linregress` does its own *exact*
+    equality check on its x input and raises `ValueError` in that situation, so this uses the
+    same exact check (`ptp` == 0, i.e. max == min) up front instead of a tolerance-sensitive
+    variance comparison."""
+    return len(x) == 0 or bool(np.ptp(x.to_numpy()) == 0)
+
+
 def sortino_ratio(
     returns: pd.Series, risk_free: float | pd.Series = 0.0, periods_per_year: int = 252
 ) -> float:
@@ -137,7 +150,7 @@ def jensens_alpha_beta(
     daily_rate = _daily_risk_free(portfolio_returns, risk_free, periods_per_year)
     portfolio_excess = portfolio_returns - daily_rate
     benchmark_excess = benchmark_returns - daily_rate
-    if benchmark_excess.std() == 0:
+    if _is_constant(benchmark_excess):
         return float("nan"), float("nan")
     beta, daily_alpha, _, _, _ = stats.linregress(benchmark_excess, portfolio_excess)
     return daily_alpha * periods_per_year, float(beta)
@@ -174,7 +187,7 @@ def appraisal_ratio(
     daily_rate = _daily_risk_free(portfolio_returns, risk_free, periods_per_year)
     portfolio_excess = portfolio_returns - daily_rate
     benchmark_excess = benchmark_returns - daily_rate
-    if benchmark_excess.std() == 0:
+    if _is_constant(benchmark_excess):
         return float("nan")
     beta, daily_alpha, _, _, _ = stats.linregress(benchmark_excess, portfolio_excess)
     residuals = portfolio_excess - (daily_alpha + beta * benchmark_excess)

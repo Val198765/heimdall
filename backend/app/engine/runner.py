@@ -111,6 +111,7 @@ def run_strategy_code(
     end: date,
     universe_index: str | None = None,
     lookback_days: int = 0,
+    enforce_membership_eligibility: bool = False,
 ) -> tuple[list[dict[str, Any]], RunDiagnostics]:
     """Calls the compiled `on_rebalance` once per trading day in [start, end] with data
     available up to and including that day. Returns `([{date, weights}, ...], RunDiagnostics)`.
@@ -124,7 +125,12 @@ def run_strategy_code(
     `BacktestEngine.run`'s docstring for the same mechanism. The *effective* lookback used is
     `max(lookback_days, the strategy's own WARMUP_DAYS)` if the code declares one (see
     `compile_on_rebalance`). The returned records are still only for trading days in
-    [start, end]."""
+    [start, end].
+
+    `enforce_membership_eligibility` -- see `BacktestEngine.run`'s docstring for the exact
+    mechanics (buy-only-if-current-member, sell-only-toward-0 once removed). Applied here too
+    so a Strategy Console preview matches what an equivalent `BacktestEngine.run` call would
+    actually do."""
 
     if bool(symbols) == bool(universe_index):
         raise StrategyRunError("Provide exactly one of `symbols` or `universe_index`.")
@@ -153,20 +159,27 @@ def run_strategy_code(
     slice_positions = precompute_slice_positions(bars_by_symbol, trading_days)
 
     results: list[dict[str, Any]] = []
+    prev_weights: dict[str, float] = {}
     for i, as_of in enumerate(trading_days):
         as_of_date = as_of.date() if hasattr(as_of, "date") else as_of
         if universe_index:
             if membership_frame is not None:
-                active_symbols = (
+                current_members = (
                     [s for s, v in membership_frame.loc[as_of].items() if v == 1]
                     if as_of in membership_frame.index
                     else []
                 )
             else:
-                active_symbols = feed.get_index_constituents(universe_index, as_of_date)
-            active_symbols = [s for s in active_symbols if s in bars_by_symbol]
+                current_members = feed.get_index_constituents(universe_index, as_of_date)
+            current_members = [s for s in current_members if s in bars_by_symbol]
         else:
-            active_symbols = list(bars_by_symbol)
+            current_members = list(bars_by_symbol)
+
+        if enforce_membership_eligibility and universe_index:
+            held = {s for s, w in prev_weights.items() if w != 0.0}
+            active_symbols = [s for s in dict.fromkeys([*current_members, *held]) if s in bars_by_symbol]
+        else:
+            active_symbols = current_members
         snapshot_bars = LazyBars(active_symbols, bars_by_symbol, slice_positions, i)
 
         snapshot = MarketSnapshot(as_of=as_of_date, bars=snapshot_bars)
@@ -179,6 +192,22 @@ def run_strategy_code(
             raise StrategyRunError(
                 f"on_rebalance must return a dict[str, float], got {type(weights).__name__}"
             )
+
+        if enforce_membership_eligibility and universe_index:
+            current_members_set = set(current_members)
+            clamped = dict(weights)
+            for s, w in weights.items():
+                if s in current_members_set:
+                    continue
+                prior = prev_weights.get(s, 0.0)
+                if prior == 0.0:
+                    clamped[s] = 0.0
+                elif prior > 0:
+                    clamped[s] = min(max(w, 0.0), prior)
+                else:
+                    clamped[s] = max(min(w, 0.0), prior)
+            weights = clamped
+            prev_weights = weights
 
         results.append({"date": str(as_of_date), "weights": weights})
 

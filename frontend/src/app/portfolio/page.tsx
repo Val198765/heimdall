@@ -27,6 +27,7 @@ type Sleeve = {
   universeIndex: string;
   code: string;
   weight: number;
+  enforceMembershipEligibility: boolean;
 };
 
 const DEFAULT_SLEEVES: Sleeve[] = [
@@ -42,6 +43,7 @@ const DEFAULT_SLEEVES: Sleeve[] = [
     return {x: w for x in s}
 `,
     weight: 0.5,
+    enforceMembershipEligibility: false,
   },
   {
     id: "2",
@@ -53,6 +55,7 @@ const DEFAULT_SLEEVES: Sleeve[] = [
     return {"AAPL": 1.0}
 `,
     weight: 0.3,
+    enforceMembershipEligibility: false,
   },
 ];
 
@@ -62,6 +65,7 @@ type SavedPortfolioSleeve = {
   symbols: string[] | null;
   universe_index: string | null;
   weight: number;
+  enforce_membership_eligibility?: boolean;
 };
 
 type SavedPortfolio = {
@@ -144,6 +148,7 @@ export default function PortfolioPage() {
           symbols: s.mode === "symbols" ? s.symbols.split(",").map((x) => x.trim()).filter(Boolean) : null,
           universe_index: s.mode === "index" ? s.universeIndex : null,
           weight: s.weight,
+          enforce_membership_eligibility: s.mode === "index" ? s.enforceMembershipEligibility : false,
         })),
       });
       setSaveStatus("saved");
@@ -164,6 +169,7 @@ export default function PortfolioPage() {
         universeIndex: s.universe_index ?? "",
         code: s.code,
         weight: s.weight,
+        enforceMembershipEligibility: s.enforce_membership_eligibility ?? false,
       }))
     );
     setBenchmark(p.benchmark_symbol);
@@ -190,6 +196,7 @@ export default function PortfolioPage() {
         universeIndex: "",
         code: `def on_rebalance(snapshot):\n    return {"SPY": 1.0}\n`,
         weight: 0.2,
+        enforceMembershipEligibility: false,
       },
     ]);
   };
@@ -208,6 +215,7 @@ export default function PortfolioPage() {
           universeIndex: strategy.universe_index ?? "",
           code: strategy.code,
           weight: 0.2,
+          enforceMembershipEligibility: false,
         },
       ];
     });
@@ -227,6 +235,7 @@ export default function PortfolioPage() {
           symbols: s.mode === "symbols" ? s.symbols.split(",").map((x) => x.trim()).filter(Boolean) : null,
           universe_index: s.mode === "index" ? s.universeIndex : null,
           weight: s.weight,
+          enforce_membership_eligibility: s.mode === "index" ? s.enforceMembershipEligibility : false,
         })),
         benchmark_symbol: benchmark,
         start,
@@ -320,6 +329,20 @@ export default function PortfolioPage() {
                     className="tabular h-16 w-full resize-none rounded border p-2 text-[11px] leading-snug"
                     style={{ borderColor: "var(--border)", background: "var(--plane)", color: "var(--text-primary)" }}
                   />
+                  {sleeve.mode === "index" && (
+                    <label
+                      className="flex items-center gap-1.5 text-[11px]"
+                      style={{ color: "var(--text-secondary)" }}
+                      title="Once on, a name can only be newly bought while it's an actual current index constituent, and a name already held when it drops out of the index can only be sold/covered toward 0, never added to."
+                    >
+                      <input
+                        type="checkbox"
+                        checked={sleeve.enforceMembershipEligibility}
+                        onChange={(e) => updateSleeve(sleeve.id, { enforceMembershipEligibility: e.target.checked })}
+                      />
+                      Enforce membership eligibility
+                    </label>
+                  )}
                 </div>
                 <button
                   onClick={() => removeSleeve(sleeve.id)}

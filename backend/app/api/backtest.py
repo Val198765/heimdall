@@ -40,6 +40,12 @@ class RunBacktestRequest(BaseModel):
     # the alpha-vs-beta anchor for every other metric) -- e.g. compare a strategy against both
     # SPY and QQQ at once instead of only one benchmark per run.
     compare_benchmark_symbols: list[str] = []
+    # Only meaningful with `universe_index`: once on, a name can only be newly bought while it's
+    # an actual current index constituent, and a name already held when it drops out of the
+    # index can only be sold/covered toward 0, never added to -- see
+    # BacktestEngine.run's docstring for the full mechanics. Off by default (today's behavior:
+    # a departed name simply disappears from the strategy's view the day it leaves).
+    enforce_membership_eligibility: bool = False
 
     @model_validator(mode="after")
     def _exactly_one_universe_source(self) -> "RunBacktestRequest":
@@ -96,6 +102,7 @@ def run_backtest(request: RunBacktestRequest) -> RunBacktestResponse:
             max_gross_leverage=request.max_gross_leverage,
             rebalance_frequency=settings.rebalance_frequency,
             lookback_days=max(request.lookback_days, code_warmup_days),
+            enforce_membership_eligibility=request.enforce_membership_eligibility,
         )
     except StrategyRunError as exc:
         return RunBacktestResponse(ok=False, error=str(exc))

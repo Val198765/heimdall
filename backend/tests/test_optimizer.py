@@ -1,7 +1,49 @@
 import numpy as np
 import pandas as pd
+import pytest
 
-from app.analytics.optimizer import resampled_frontier, risk_budgeted_weights
+from app.analytics.optimizer import min_variance_weights, resampled_frontier, risk_budgeted_weights
+
+
+def test_min_variance_weights_prefers_the_lower_variance_asset():
+    # B has 4x A's variance and they're uncorrelated -- the minimum-variance solution should
+    # tilt hard toward A, unlike a return-driven objective which would ignore risk entirely.
+    cov = pd.DataFrame({"A": [0.01, 0.0], "B": [0.0, 0.04]}, index=["A", "B"])
+    bounds = {"A": (0.0, 1.0), "B": (0.0, 1.0)}
+
+    weights = min_variance_weights(cov, bounds, max_gross_leverage=1.0)
+
+    assert weights["A"] > weights["B"]
+    assert weights.sum() == pytest.approx(1.0, abs=1e-6)
+
+
+def test_min_variance_weights_is_fully_invested_at_the_leverage_target():
+    # Minimizing variance alone (no return term) is degenerate without a full-investment
+    # constraint -- all-cash always has zero variance -- so `max_gross_leverage` doubles as an
+    # equality target here, not a slack cap. Confirm it lands exactly on that target, scaled.
+    cov = pd.DataFrame({"A": [0.0001, 0.0], "B": [0.0, 0.0001]}, index=["A", "B"])
+    bounds = {"A": (0.0, 5.0), "B": (0.0, 5.0)}
+
+    weights = min_variance_weights(cov, bounds, max_gross_leverage=1.5)
+
+    assert weights.sum() == pytest.approx(1.5, abs=1e-6)
+
+
+def test_min_variance_weights_finds_true_minimum_on_correlated_assets():
+    # Two assets with equal variance but negative correlation -- the analytic fully-invested
+    # (sum-to-1) minimum-variance weight sits at 50/50 by symmetry; verify the solver actually
+    # reduces variance vs. a feasible concentrated alternative rather than just satisfying the
+    # constraints at any point.
+    cov = pd.DataFrame({"A": [0.04, -0.02], "B": [-0.02, 0.04]}, index=["A", "B"])
+    bounds = {"A": (0.0, 1.0), "B": (0.0, 1.0)}
+
+    weights = min_variance_weights(cov, bounds, max_gross_leverage=1.0)
+    w = weights.reindex(["A", "B"]).to_numpy()
+    variance = float(w @ cov.to_numpy() @ w)
+
+    concentrated = np.array([1.0, 0.0])
+    concentrated_variance = float(concentrated @ cov.to_numpy() @ concentrated)
+    assert variance <= concentrated_variance + 1e-9
 
 
 def test_risk_budgeted_weights_respects_tracking_error_budget():

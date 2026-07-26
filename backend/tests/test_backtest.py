@@ -8,11 +8,15 @@ from app.engine.backtest import BacktestEngine, _rebalance_signal_days
 
 
 class FakeFeed:
-    """Deterministic synthetic feed: `close` doubles every day for AAA, flat for BBB/NEWCO/SPY.
-    "TEST_INDEX" is a fake watchlist where NEWCO only joins partway through, for testing
-    point-in-time dynamic-universe membership."""
+    """Deterministic synthetic feed: `close` doubles every day for AAA, flat for
+    BBB/NEWCO/OLDCO/GHOST/SPY. "TEST_INDEX" is a fake watchlist where NEWCO only joins partway
+    through (for testing point-in-time dynamic-universe membership) and OLDCO leaves partway
+    through (for testing the sell-only-after-departure eligibility rule). GHOST is in the
+    roster (so bars exist) but never an actual index member -- for testing that a name can't be
+    newly bought when it was never eligible in the first place."""
 
     NEWCO_JOINS = date(2024, 1, 8)
+    OLDCO_LEAVES = date(2024, 1, 8)
 
     def get_eod_bars(self, symbol: str, start: date, end: date) -> pd.DataFrame:
         dates = pd.date_range(start, end, freq="B")
@@ -28,10 +32,12 @@ class FakeFeed:
         members = ["AAA", "BBB"]
         if as_of >= self.NEWCO_JOINS:
             members.append("NEWCO")
+        if as_of < self.OLDCO_LEAVES:
+            members.append("OLDCO")
         return members
 
     def get_universe_symbols(self, index_symbol: str) -> list[str]:
-        return ["AAA", "BBB", "NEWCO"] if index_symbol == "TEST_INDEX" else []
+        return ["AAA", "BBB", "NEWCO", "OLDCO", "GHOST"] if index_symbol == "TEST_INDEX" else []
 
 
 class EqualWeight:
@@ -294,3 +300,94 @@ def test_short_collateral_shortfall_draws_revolver_and_charges_short_borrow():
     # charged on the 0.4 short exposure regardless.
     assert result.cost_totals["total_short_borrow"] > 0
     assert (result.revolver_draw.fillna(0) >= 0).all()
+
+
+class GhostBuyerStrategy:
+    """Always tries to buy a name ("GHOST") that's never been an actual index member --
+    exercises the eligibility rule's buy-only-if-current-member half."""
+
+    def on_rebalance(self, snapshot):
+        weights = {"AAA": 0.5}
+        if "GHOST" in snapshot.bars:
+            weights["GHOST"] = 1.0
+        return weights
+
+
+def test_membership_eligibility_blocks_buying_a_name_that_was_never_a_member():
+    engine = BacktestEngine(FakeFeed())
+    result = engine.run(
+        GhostBuyerStrategy(),
+        benchmark_symbol="BBB",
+        start=date(2024, 1, 1),
+        end=date(2024, 1, 15),
+        universe_index="TEST_INDEX",
+        enforce_membership_eligibility=True,
+    )
+    weights = result.weights_history
+    assert "GHOST" not in weights.columns or weights["GHOST"].fillna(0).eq(0).all()
+
+
+class DepartureTestStrategy:
+    """Holds OLDCO at 0.3 while it's an index member. After it departs, tries to grow the
+    position to 1.0 up to `sell_from`, then tries to sell it to 0 from `sell_from` on --
+    exercises both halves of the sell-only-after-departure rule (can shrink, can't grow)."""
+
+    def __init__(self, sell_from: date) -> None:
+        self.sell_from = sell_from
+
+    def on_rebalance(self, snapshot):
+        weights = {"AAA": 0.5}
+        if "OLDCO" in snapshot.bars:
+            if snapshot.as_of < FakeFeed.OLDCO_LEAVES:
+                weights["OLDCO"] = 0.3
+            elif snapshot.as_of < self.sell_from:
+                weights["OLDCO"] = 1.0  # attempt to add to a departed name -- should be blocked
+            else:
+                weights["OLDCO"] = 0.0  # attempt to sell down -- should be allowed
+        return weights
+
+
+def test_membership_eligibility_disabled_drops_departed_name_immediately():
+    engine = BacktestEngine(FakeFeed())
+    result = engine.run(
+        DepartureTestStrategy(sell_from=date(2024, 1, 25)),
+        benchmark_symbol="BBB",
+        start=date(2024, 1, 1),
+        end=date(2024, 2, 15),
+        universe_index="TEST_INDEX",
+    )
+    weights = result.weights_history
+    after_leave = weights.index[weights.index.date >= FakeFeed.OLDCO_LEAVES]
+    assert len(after_leave) > 0
+    # Default behavior (unchanged): OLDCO simply isn't visible/tradeable once it's out.
+    assert "OLDCO" not in weights.columns or weights.loc[after_leave, "OLDCO"].fillna(0).eq(0).all()
+
+
+def test_membership_eligibility_caps_growth_but_allows_shrink_after_departure():
+    engine = BacktestEngine(FakeFeed())
+    sell_from = date(2024, 1, 25)
+    result = engine.run(
+        DepartureTestStrategy(sell_from=sell_from),
+        benchmark_symbol="BBB",
+        start=date(2024, 1, 1),
+        end=date(2024, 2, 15),
+        universe_index="TEST_INDEX",
+        enforce_membership_eligibility=True,
+    )
+    weights = result.weights_history
+    assert "OLDCO" in weights.columns
+
+    before_leave = weights.index[weights.index.date < FakeFeed.OLDCO_LEAVES]
+    assert (weights.loc[before_leave, "OLDCO"].fillna(0) - 0.3).abs().max() < 1e-9
+
+    grow_attempt = weights.index[
+        (weights.index.date >= FakeFeed.OLDCO_LEAVES) & (weights.index.date < sell_from)
+    ]
+    assert len(grow_attempt) > 0
+    # Strategy asked for 1.0 -- clamped back to the 0.3 it already held, never higher.
+    assert (weights.loc[grow_attempt, "OLDCO"].fillna(0) - 0.3).abs().max() < 1e-9
+
+    sell_attempt = weights.index[weights.index.date >= sell_from]
+    assert len(sell_attempt) > 0
+    # Strategy asked for 0.0 -- shrinking toward 0 is allowed.
+    assert weights.loc[sell_attempt, "OLDCO"].fillna(0).abs().max() < 1e-9

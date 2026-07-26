@@ -102,3 +102,12 @@ class LazyBars(Mapping[str, pd.DataFrame]):
 
     def __len__(self) -> int:
         return len(self._symbols)
+
+    def __contains__(self, symbol: object) -> bool:
+        # `Mapping`'s default `__contains__` falls back to `__getitem__`, which only checks
+        # `_bars_by_symbol` (the FULL historical roster) -- that would silently let `symbol in
+        # snapshot.bars` see a name that isn't actually eligible/active today (e.g. one that's
+        # left the index and isn't in `_symbols`), even though `.keys()`/iteration correctly
+        # restrict to `_symbols`. Override so `in` respects the same restriction as everything
+        # else -- this is exactly the check a membership-aware strategy relies on.
+        return symbol in self._symbols

@@ -54,6 +54,50 @@ def mean_variance_weights(
     return pd.Series(weights, index=names)
 
 
+def min_variance_weights(
+    cov: pd.DataFrame,
+    bounds: dict[str, tuple[float, float]],
+    max_gross_leverage: float = 1.0,
+) -> pd.Series:
+    """Markowitz minimum-variance portfolio: minimize `w' Sigma w` alone, with no expected-return
+    term at all, subject to per-sleeve weight bounds and *full investment* -- `sum(w) ==
+    max_gross_leverage` (an equality, not just a cap). Minimizing variance with no such
+    constraint is degenerate: all-cash (every weight at 0) has zero variance and is always
+    "optimal" otherwise, which is why `mean_variance_weights` gets away with a bare leverage
+    *cap* (its return term pulls weights away from zero on its own) but a pure variance
+    objective can't. `max_gross_leverage` doubles as the full-investment target here (1.0 ->
+    the classic fully-invested minimum-variance portfolio; >1.0 -> the same idea run at a
+    leveraged scale) rather than a slack inequality.
+    """
+    names = list(cov.index)
+    cov_arr = cov.reindex(index=names, columns=names).to_numpy()
+    bounds_list = [bounds.get(name, (0.0, 1.0)) for name in names]
+
+    def objective(w: np.ndarray) -> float:
+        return float(w @ cov_arr @ w)
+
+    n = len(names)
+    lo = np.array([b[0] for b in bounds_list])
+    hi = np.array([b[1] for b in bounds_list])
+    x0 = np.clip(np.full(n, max_gross_leverage / n if n else 0.0), lo, hi)
+
+    constraints = [
+        {"type": "eq", "fun": lambda w: np.sum(w) - max_gross_leverage},
+    ]
+
+    result = minimize(
+        objective,
+        x0=x0,
+        method="SLSQP",
+        bounds=bounds_list,
+        constraints=constraints,
+        options={"maxiter": 200, "ftol": 1e-10},
+    )
+
+    weights = result.x if result.success else x0
+    return pd.Series(weights, index=names)
+
+
 def portfolio_stats(weights: pd.Series, mu: pd.Series, cov: pd.DataFrame) -> tuple[float, float]:
     names = list(weights.index)
     w = weights.reindex(names).to_numpy()

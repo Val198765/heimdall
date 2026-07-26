@@ -52,11 +52,26 @@ def run_share_based(
     `execute_day_of`. Every day in `trading_days` still accrues dividends/splits and gets a
     NAV mark, rebalance or not."""
 
-    close = {s: df["close"] for s, df in bars_by_symbol.items() if df is not None and not df.empty}
-    dividend = {
-        s: (df["dividend"] if "dividend" in df.columns else pd.Series(dtype=float))
-        for s, df in bars_by_symbol.items()
-    }
+    # Pre-align both series onto the full `trading_days` axis as wide (day x symbol) matrices,
+    # same trick as `BacktestEngine.run`'s `close_df` -- one bulk reindex/fillna up front instead
+    # of a pandas Series `.get(day, 0.0)` label lookup per symbol per day. `fillna(0.0)`
+    # reproduces `.get(day, 0.0)`'s exact default for a day outside a symbol's own listed range
+    # (not-yet-listed / already-delisted), which the `price <= 0` check below already treats as
+    # "no tradable price today".
+    close_df = pd.DataFrame(
+        {s: df["close"] for s, df in bars_by_symbol.items() if df is not None and not df.empty}
+    ).reindex(trading_days).fillna(0.0)
+    dividend_df = pd.DataFrame(
+        {
+            s: (df["dividend"] if "dividend" in df.columns else pd.Series(0.0, index=df.index))
+            for s, df in bars_by_symbol.items()
+            if df is not None and not df.empty
+        }
+    ).reindex(trading_days).fillna(0.0)
+
+    col_index = {s: i for i, s in enumerate(close_df.columns)}
+    close_np = close_df.to_numpy()
+    dividend_np = dividend_df.to_numpy()
 
     # Signal day -> its target weights, re-keyed by the execute day they take effect on.
     rebalance_on: dict[pd.Timestamp, dict[str, float]] = {
@@ -76,11 +91,15 @@ def run_share_based(
     leverage_by_day: dict[pd.Timestamp, float] = {}
     prev_nav = aum
 
-    for day in trading_days:
+    for day_idx, day in enumerate(trading_days):
+        close_row = close_np[day_idx]
+        div_row = dividend_np[day_idx]
+
         # 1. Dividends: owed today, but only deployed at the *next* rebalance below. (Splits
         # need no step here -- see the module docstring for why.)
         for s, qty in shares.items():
-            div = dividend.get(s, pd.Series(dtype=float)).get(day, 0.0)
+            ci = col_index.get(s)
+            div = div_row[ci] if ci is not None else 0.0
             if div:
                 pending_cash += qty * div
 
@@ -91,7 +110,9 @@ def run_share_based(
             cash += pending_cash
             pending_cash = 0.0
 
-            position_value = sum(qty * close[s].get(day, 0.0) for s, qty in shares.items() if s in close)
+            position_value = sum(
+                qty * close_row[col_index[s]] for s, qty in shares.items() if s in col_index
+            )
             nav = cash + position_value
 
             target_weights = rebalance_on[day]
@@ -105,7 +126,8 @@ def run_share_based(
             new_shares: dict[str, float] = {}
             touched = set(target_weights) | set(shares)
             for s in touched:
-                price = close[s].get(day) if s in close else None
+                ci = col_index.get(s)
+                price = close_row[ci] if ci is not None else None
                 prior_qty = shares.get(s, 0.0)
                 if price is None or price <= 0:
                     if prior_qty:
@@ -118,9 +140,9 @@ def run_share_based(
                 turnover_dollars += abs((target_qty - prior_qty) * price)
 
             traded_value = sum(
-                (new_shares.get(s, 0.0) - shares.get(s, 0.0)) * close[s].get(day, 0.0)
+                (new_shares.get(s, 0.0) - shares.get(s, 0.0)) * close_row[col_index[s]]
                 for s in touched
-                if s in close
+                if s in col_index
             )
             cash -= traded_value
             shares = new_shares
@@ -128,12 +150,14 @@ def run_share_based(
         # 3. Daily mark, rebalance or not. `pending_cash` is real, owned cash the moment a
         # dividend is paid -- it belongs in NAV immediately. What's delayed to the next
         # rebalance is only its *redeployment* into new positions, not its recognition.
-        position_value = sum(qty * close[s].get(day, 0.0) for s, qty in shares.items() if s in close)
+        position_value = sum(
+            qty * close_row[col_index[s]] for s, qty in shares.items() if s in col_index
+        )
         nav = cash + pending_cash + position_value
         nav_by_day[day] = nav
         turnover_by_day[day] = turnover_dollars / prev_nav if prev_nav else 0.0
         leverage_by_day[day] = (
-            sum(abs(qty * close[s].get(day, 0.0)) for s, qty in shares.items() if s in close) / nav
+            sum(abs(qty * close_row[col_index[s]]) for s, qty in shares.items() if s in col_index) / nav
             if nav
             else 0.0
         )

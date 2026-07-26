@@ -26,6 +26,14 @@ from app.data.cache_feed import CacheMissError, MEMBERSHIP_DIR, PRICES_DIR
 
 
 class DuckDBFeed:
+    def __init__(self) -> None:
+        # `default_feed.py` constructs exactly one of these for the whole app's lifetime, so a
+        # single long-lived connection (instead of `duckdb.connect()`/`.close()` on every bulk
+        # fetch) avoids paying DuckDB's database-open overhead on every single call. `.cursor()`
+        # hands out a lightweight, independent handle onto the same connection per query — the
+        # documented way to let concurrent requests share one DuckDB connection safely.
+        self._con = duckdb.connect()
+
     def get_eod_bars(self, symbol: str, start: date, end: date) -> pd.DataFrame:
         bulk = self.get_eod_bars_bulk([symbol], start, end)
         df = bulk.get(symbol)
@@ -45,19 +53,15 @@ class DuckDBFeed:
         if not existing:
             return {}
 
-        con = duckdb.connect()
-        try:
-            frame = con.execute(
-                """
-                select *
-                from read_parquet(?, filename = true, union_by_name = true)
-                where "Date" >= ? and "Date" <= ?
-                order by "Date"
-                """,
-                [[str(p) for p in existing.values()], pd.Timestamp(start), pd.Timestamp(end)],
-            ).df()
-        finally:
-            con.close()
+        frame = self._con.cursor().execute(
+            """
+            select *
+            from read_parquet(?, filename = true, union_by_name = true)
+            where "Date" >= ? and "Date" <= ?
+            order by "Date"
+            """,
+            [[str(p) for p in existing.values()], pd.Timestamp(start), pd.Timestamp(end)],
+        ).df()
 
         if frame.empty:
             return {s: pd.DataFrame() for s in existing}

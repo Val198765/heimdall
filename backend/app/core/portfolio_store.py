@@ -20,6 +20,9 @@ class SavedPortfolioSleeve(BaseModel):
     symbols: list[str] | None = None
     universe_index: str | None = None
     weight: float
+    # Only meaningful with `universe_index` -- see BacktestEngine.run's docstring. Off by
+    # default (today's behavior: a departed name simply disappears from view the day it leaves).
+    enforce_membership_eligibility: bool = False
 
     @model_validator(mode="after")
     def _exactly_one_universe_source(self) -> "SavedPortfolioSleeve":

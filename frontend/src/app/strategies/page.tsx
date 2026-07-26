@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { apiDelete, apiGet, apiPost } from "@/lib/api";
 import { BacktestResultPanel, type BacktestResultShape } from "../components/BacktestResultPanel";
+import { CodeEditor } from "../components/CodeEditor";
 import type { SavedStrategy } from "../components/StrategyPicker";
 import { SymbolTypeahead } from "../components/SymbolTypeahead";
 import { UniversePicker } from "../components/UniversePicker";
@@ -45,6 +46,7 @@ export default function StrategiesPage() {
   const [minCashPct, setMinCashPct] = useState(0);
   const [maxGrossLeverage, setMaxGrossLeverage] = useState(1.0);
   const [lookbackDays, setLookbackDays] = useState(0);
+  const [enforceMembershipEligibility, setEnforceMembershipEligibility] = useState(false);
 
   const [strategyName, setStrategyName] = useState("");
   const [library, setLibrary] = useState<SavedStrategy[]>([]);
@@ -70,6 +72,7 @@ export default function StrategiesPage() {
         start,
         end,
         lookback_days: lookbackDays,
+        enforce_membership_eligibility: universeMode === "index" ? enforceMembershipEligibility : false,
       });
       setResult(res);
     } catch (e) {
@@ -96,6 +99,7 @@ export default function StrategiesPage() {
         max_gross_leverage: maxGrossLeverage,
         lookback_days: lookbackDays,
         compare_benchmark_symbols: compareBenchmarks.split(",").map((s) => s.trim()).filter(Boolean),
+        enforce_membership_eligibility: universeMode === "index" ? enforceMembershipEligibility : false,
       });
       setBacktestResult(res);
     } catch (e) {
@@ -152,13 +156,7 @@ export default function StrategiesPage() {
       <div className="grid gap-4 lg:grid-cols-[1fr_1fr_240px]">
         <div className="panel p-3">
           <div className="panel-label mb-2">Code</div>
-          <textarea
-            spellCheck={false}
-            value={code}
-            onChange={(e) => setCode(e.target.value)}
-            className="tabular h-80 w-full resize-none border-0 bg-transparent text-[12.5px] leading-relaxed focus:outline-none"
-            style={{ color: "var(--text-primary)" }}
-          />
+          <CodeEditor value={code} onChange={setCode} height={320} />
 
           <div className="mt-3 border-t pt-3" style={{ borderColor: "var(--border)" }}>
             <div className="mb-2 flex gap-2">
@@ -230,6 +228,21 @@ export default function StrategiesPage() {
               title="Fetches extra price history before Start so a signal needing e.g. 273 days of lookback (a 12-1 momentum signal) has real data on day one instead of returning empty weights."
             />
           </label>
+
+          {universeMode === "index" && (
+            <label
+              className="mt-3 flex items-center gap-2 border-t pt-3 text-[12px]"
+              style={{ borderColor: "var(--border)", color: "var(--text-secondary)" }}
+              title="Once on, a name can only be newly bought while it's an actual current index constituent, and a name already held when it drops out of the index can only be sold/covered toward 0, never added to -- it stays visible in snapshot.bars so the strategy has real data to unwind it, instead of just vanishing the day it leaves."
+            >
+              <input
+                type="checkbox"
+                checked={enforceMembershipEligibility}
+                onChange={(e) => setEnforceMembershipEligibility(e.target.checked)}
+              />
+              Enforce index membership eligibility (buy only current members, sell-only after departure)
+            </label>
+          )}
 
           <div className="mt-3 border-t pt-3" style={{ borderColor: "var(--border)" }}>
             <label className="flex items-center gap-2 text-[12px]" style={{ color: "var(--text-secondary)" }}>

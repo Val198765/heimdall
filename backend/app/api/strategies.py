@@ -16,6 +16,9 @@ class RunStrategyRequest(BaseModel):
     start: date
     end: date
     lookback_days: int = 0
+    # Only meaningful with `universe_index` -- see BacktestEngine.run's docstring. Off by
+    # default (today's behavior: a departed name simply disappears from view the day it leaves).
+    enforce_membership_eligibility: bool = False
 
     @model_validator(mode="after")
     def _exactly_one_universe_source(self) -> "RunStrategyRequest":
@@ -49,6 +52,7 @@ def run_strategy(request: RunStrategyRequest) -> RunStrategyResponse:
             request.end,
             universe_index=request.universe_index,
             lookback_days=request.lookback_days,
+            enforce_membership_eligibility=request.enforce_membership_eligibility,
         )
     except StrategyRunError as exc:
         return RunStrategyResponse(ok=False, error=str(exc))

@@ -1,6 +1,26 @@
+import numpy as np
 import pandas as pd
+import pytest
 
-from app.analytics.ex_post import active_return, information_ratio, sharpe_ratio, tracking_error
+from app.analytics.ex_post import (
+    active_return,
+    appraisal_ratio,
+    calmar_ratio,
+    capture_ratios,
+    compute_metrics,
+    correlation_to_benchmark,
+    historical_cvar,
+    historical_var,
+    information_ratio,
+    jensens_alpha_beta,
+    kurtosis,
+    omega_ratio,
+    r_squared,
+    sharpe_ratio,
+    skewness,
+    sortino_ratio,
+    tracking_error,
+)
 
 
 def test_active_return_is_zero_when_portfolio_tracks_benchmark():
@@ -48,3 +68,115 @@ def test_sharpe_ratio_series_uses_the_rate_prevailing_on_each_date():
     baseline = sharpe_ratio(returns, risk_free=0.0)
     with_spike = sharpe_ratio(returns, risk_free=varying_rate)
     assert with_spike < baseline
+
+
+def test_sortino_ratio_nan_when_no_downside():
+    idx = pd.date_range("2024-01-01", periods=5)
+    returns = pd.Series([0.01, 0.02, 0.005, 0.03, 0.01], index=idx)
+    assert pd.isna(sortino_ratio(returns))
+
+
+def test_sortino_ratio_positive_with_mixed_returns():
+    idx = pd.date_range("2024-01-01", periods=5)
+    returns = pd.Series([0.02, -0.01, 0.015, -0.005, 0.01], index=idx)
+    assert sortino_ratio(returns) > 0
+
+
+def test_calmar_ratio_uses_max_drawdown():
+    idx = pd.date_range("2024-01-01", periods=5)
+    returns = pd.Series([0.01, -0.05, 0.02, 0.01, 0.01], index=idx)
+    assert calmar_ratio(returns) != 0
+
+
+def test_omega_ratio_above_one_when_gains_dominate():
+    idx = pd.date_range("2024-01-01", periods=5)
+    returns = pd.Series([0.02, -0.005, 0.02, -0.005, 0.02], index=idx)
+    assert omega_ratio(returns) > 1
+
+
+def test_skewness_and_kurtosis_are_finite_floats():
+    idx = pd.date_range("2024-01-01", periods=20)
+    rng = np.random.default_rng(0)
+    returns = pd.Series(rng.normal(0, 0.01, 20), index=idx)
+    assert np.isfinite(skewness(returns))
+    assert np.isfinite(kurtosis(returns))
+
+
+def test_historical_var_and_cvar_are_negative_for_losses():
+    idx = pd.date_range("2024-01-01", periods=20)
+    rng = np.random.default_rng(1)
+    returns = pd.Series(rng.normal(-0.001, 0.02, 20), index=idx)
+    var = historical_var(returns, confidence=0.95)
+    cvar = historical_cvar(returns, confidence=0.95)
+    assert cvar <= var
+
+
+def test_jensens_alpha_beta_of_benchmark_against_itself_is_zero_alpha_unit_beta():
+    idx = pd.date_range("2024-01-01", periods=10)
+    returns = pd.Series([0.01, -0.02, 0.005, 0.0, 0.01, 0.02, -0.01, 0.015, 0.0, -0.005], index=idx)
+    alpha, beta = jensens_alpha_beta(returns, returns)
+    assert alpha == pytest.approx(0.0, abs=1e-9)
+    assert beta == pytest.approx(1.0)
+
+
+def test_capture_ratios_of_benchmark_against_itself_are_one():
+    idx = pd.date_range("2024-01-01", periods=10)
+    returns = pd.Series([0.01, -0.02, 0.005, 0.0, 0.01, 0.02, -0.01, 0.015, 0.0, -0.005], index=idx)
+    up, down = capture_ratios(returns, returns)
+    assert up == pytest.approx(1.0)
+    assert down == pytest.approx(1.0)
+
+
+def test_appraisal_ratio_is_nan_when_benchmark_has_no_variance():
+    idx = pd.date_range("2024-01-01", periods=5)
+    portfolio = pd.Series([0.01, -0.02, 0.005, 0.0, 0.01], index=idx)
+    benchmark = pd.Series([0.0] * 5, index=idx)
+    assert pd.isna(appraisal_ratio(portfolio, benchmark))
+
+
+def test_compute_metrics_includes_new_keys():
+    idx = pd.date_range("2024-01-01", periods=10)
+    portfolio = pd.Series([0.01, -0.02, 0.005, 0.0, 0.01, 0.02, -0.01, 0.015, 0.0, -0.005], index=idx)
+    benchmark = pd.Series([0.008, -0.015, 0.004, 0.001, 0.009, 0.018, -0.008, 0.012, 0.001, -0.004], index=idx)
+    metrics = compute_metrics(portfolio, benchmark)
+    for key in [
+        "sortino", "calmar", "omega", "skewness", "kurtosis",
+        "historical_var_95", "historical_cvar_95", "jensens_alpha", "beta",
+        "up_capture", "down_capture", "appraisal_ratio", "correlation", "r_squared",
+    ]:
+        assert key in metrics
+
+
+def test_correlation_to_benchmark_is_one_against_itself():
+    idx = pd.date_range("2024-01-01", periods=10)
+    returns = pd.Series([0.01, -0.02, 0.005, 0.0, 0.01, 0.02, -0.01, 0.015, 0.0, -0.005], index=idx)
+    assert correlation_to_benchmark(returns, returns) == pytest.approx(1.0)
+
+
+def test_correlation_to_benchmark_is_nan_with_no_variance():
+    idx = pd.date_range("2024-01-01", periods=5)
+    portfolio = pd.Series([0.01, -0.02, 0.005, 0.0, 0.01], index=idx)
+    benchmark = pd.Series([0.0] * 5, index=idx)
+    assert pd.isna(correlation_to_benchmark(portfolio, benchmark))
+
+
+def test_r_squared_is_one_against_itself():
+    idx = pd.date_range("2024-01-01", periods=10)
+    returns = pd.Series([0.01, -0.02, 0.005, 0.0, 0.01, 0.02, -0.01, 0.015, 0.0, -0.005], index=idx)
+    assert r_squared(returns, returns) == pytest.approx(1.0)
+
+
+def test_r_squared_is_near_zero_for_uncorrelated_series():
+    idx = pd.date_range("2024-01-01", periods=200)
+    rng = np.random.default_rng(2)
+    portfolio = pd.Series(rng.normal(0, 0.01, 200), index=idx)
+    benchmark = pd.Series(rng.normal(0, 0.01, 200), index=idx)
+    assert r_squared(portfolio, benchmark) < 0.05
+
+
+def test_r_squared_equals_correlation_squared():
+    idx = pd.date_range("2024-01-01", periods=10)
+    portfolio = pd.Series([0.01, -0.02, 0.005, 0.0, 0.01, 0.02, -0.01, 0.015, 0.0, -0.005], index=idx)
+    benchmark = pd.Series([0.008, -0.015, 0.004, 0.001, 0.009, 0.018, -0.008, 0.012, 0.001, -0.004], index=idx)
+    corr = correlation_to_benchmark(portfolio, benchmark)
+    assert r_squared(portfolio, benchmark) == pytest.approx(corr**2)

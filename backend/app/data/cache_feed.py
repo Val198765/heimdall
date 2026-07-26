@@ -15,6 +15,7 @@ enough, since Norgate is EOD-only anyway).
 
 from __future__ import annotations
 
+import json
 from datetime import date
 from pathlib import Path
 
@@ -23,6 +24,11 @@ import pandas as pd
 CACHE_DIR = Path(__file__).resolve().parent.parent.parent / "data" / "cache"
 PRICES_DIR = CACHE_DIR / "prices"
 MEMBERSHIP_DIR = CACHE_DIR / "membership"
+CLASSIFICATIONS_DIR = CACHE_DIR / "classifications"
+# One JSON dict (symbol -> GICS sector name) rather than one file per symbol as originally
+# scoped -- sector classifications change rarely (see sync_norgate_cache.py) and a single file
+# is one read instead of thousands of tiny file opens for the attribution endpoint.
+SECTORS_PATH = CLASSIFICATIONS_DIR / "sectors.json"
 
 
 class CacheMissError(Exception):
@@ -70,3 +76,17 @@ def write_price_cache(symbol: str, bars: pd.DataFrame) -> None:
 def write_membership_cache(index_symbol: str, membership: pd.DataFrame) -> None:
     MEMBERSHIP_DIR.mkdir(parents=True, exist_ok=True)
     membership.to_parquet(MEMBERSHIP_DIR / f"{index_symbol}.parquet")
+
+
+def read_sector_map() -> dict[str, str]:
+    """symbol -> GICS sector name, or `{}` if `--sync-classifications` hasn't been run yet --
+    callers (attribution) should treat that the same way `risk_free_rates.py` treats an unsynced
+    rate series: a graceful fallback, not an error."""
+    if not SECTORS_PATH.exists():
+        return {}
+    return json.loads(SECTORS_PATH.read_text())
+
+
+def write_sector_map(sector_map: dict[str, str]) -> None:
+    CLASSIFICATIONS_DIR.mkdir(parents=True, exist_ok=True)
+    SECTORS_PATH.write_text(json.dumps(sector_map, indent=2, sort_keys=True))

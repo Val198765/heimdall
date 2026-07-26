@@ -32,9 +32,16 @@ class MembershipCoverage(BaseModel):
     synced_at: str | None
 
 
+class ClassificationCoverage(BaseModel):
+    synced: bool
+    symbol_count: int = 0
+    synced_at: str | None = None
+
+
 class DataCoverageResponse(BaseModel):
     prices: PriceCoverage
     membership: list[MembershipCoverage]
+    classifications: ClassificationCoverage = ClassificationCoverage(synced=False)
 
 
 @router.get("", response_model=DataCoverageResponse)
@@ -68,4 +75,11 @@ def get_data_coverage() -> DataCoverageResponse:
         for index, e in manifest.get("membership", {}).items()
     ]
 
-    return DataCoverageResponse(prices=prices, membership=membership)
+    classification_entry = manifest.get("classifications", {})
+    classifications = ClassificationCoverage(
+        synced="synced_at" in classification_entry,
+        symbol_count=classification_entry.get("symbol_count", 0),
+        synced_at=classification_entry.get("synced_at"),
+    )
+
+    return DataCoverageResponse(prices=prices, membership=membership, classifications=classifications)

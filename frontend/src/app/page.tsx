@@ -68,7 +68,9 @@ export default function Home() {
   useEffect(() => {
     apiGet<EngineSettings>("/settings").then(setSettings).catch(() => {});
     apiGet<SavedStrategy[]>("/strategy-library").then(setLibrary).catch(() => setLibrary([]));
-    runBacktest(DEMO_STRATEGY_ID);
+    // Deferred to a microtask so the initial `setLoading(true)` inside `runBacktest` doesn't
+    // fire synchronously within the effect body (react-hooks/set-state-in-effect).
+    void Promise.resolve().then(() => runBacktest(DEMO_STRATEGY_ID));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 

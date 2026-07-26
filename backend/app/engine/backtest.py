@@ -17,8 +17,9 @@ behind its defaults.
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 
 import pandas as pd
 
@@ -46,10 +47,19 @@ class BacktestResult:
     # Populated only when a CostModel is supplied; otherwise empty/NaN placeholders.
     net_returns: pd.Series = field(default_factory=pd.Series)
     nav: pd.Series = field(default_factory=pd.Series)
-    leverage_ratio: pd.Series = field(default_factory=pd.Series)
+    leverage_ratio: pd.Series = field(default_factory=pd.Series)  # long + short gross, as before
+    long_exposure: pd.Series = field(default_factory=pd.Series)  # sum of positive weights only
+    short_exposure: pd.Series = field(default_factory=pd.Series)  # sum of |negative weights| only
     revolver_draw: pd.Series = field(default_factory=pd.Series)
     turnover: pd.Series = field(default_factory=pd.Series)
     cost_totals: dict | None = None
+    # Diagnostics -- see RunDiagnostics in engine/runner.py for the same fields on the
+    # code-string entry point (run_strategy_code). Surfaced so a slow or partially-empty run
+    # (common with a full-universe daily-rebalance signal like 12-1 momentum) is visible and
+    # explainable instead of a silent long wait or a confusing thin result.
+    elapsed_seconds: float = 0.0
+    empty_weight_days: int = 0
+    effective_lookback_days: int = 0
 
 
 def _members_on(membership_frame: pd.DataFrame, as_of: pd.Timestamp) -> list[str]:
@@ -101,6 +111,7 @@ class BacktestEngine:
         min_cash_pct: float = 0.0,
         max_gross_leverage: float = 1.0,
         rebalance_frequency: str = "daily",
+        lookback_days: int = 0,
     ) -> BacktestResult:
         """Runs `strategy` over [start, end], asking it for new weights on each rebalance day
         per `rebalance_frequency` ("daily" | "weekly" | "monthly" -- see
@@ -111,6 +122,13 @@ class BacktestEngine:
         watchlist/index name — the engine loads the full historical roster once, then restricts
         each day's snapshot to that day's actual point-in-time constituents, so the strategy
         never sees a survivorship-biased "today's constituents" list).
+
+        `lookback_days` (calendar days) pre-rolls price data fetched *before* `start` so a
+        strategy needing history to compute a signal (e.g. 273 calendar days for a 12-1
+        momentum signal) has real bars to read on its very first rebalance day, instead of
+        silently seeing an empty/short history. It only widens what `snapshot.bars` can see —
+        the actual signal/execution window (`trading_days`, from `benchmark_bars`) and the
+        returned `weights_history`/`portfolio_returns` are still exactly [start, end].
 
         For each rebalance day N (except the last two trading days, which have no N+2 to
         realize a return on):
@@ -131,6 +149,8 @@ class BacktestEngine:
         if (universe is None) == (universe_index is None):
             raise ValueError("Provide exactly one of `universe` or `universe_index`.")
 
+        run_start_time = time.perf_counter()
+
         if universe_index is not None:
             roster = self.feed.get_universe_symbols(universe_index)
         else:
@@ -138,7 +158,8 @@ class BacktestEngine:
         # Bulk fetch: one call across the whole roster when the feed supports it (DuckDBFeed —
         # one SQL scan) instead of one `get_eod_bars` call (one file open/IPC round-trip) per
         # symbol. See ROADMAP.md section D.
-        bars_by_symbol = get_eod_bars_bulk(self.feed, roster, start, end)
+        fetch_start = start - timedelta(days=lookback_days) if lookback_days > 0 else start
+        bars_by_symbol = get_eod_bars_bulk(self.feed, roster, fetch_start, end)
         benchmark_bars = self.feed.get_eod_bars(benchmark_symbol, start, end)
 
         trading_days = sorted(benchmark_bars.index)
@@ -180,6 +201,8 @@ class BacktestEngine:
         gross_returns: dict[pd.Timestamp, float] = {}
         turnover_by_day: dict[pd.Timestamp, float] = {}
         leverage_by_day: dict[pd.Timestamp, float] = {}
+        long_exposure_by_day: dict[pd.Timestamp, float] = {}
+        short_exposure_by_day: dict[pd.Timestamp, float] = {}
 
         prev_weights: dict[str, float] = {}
         for i, signal_day in enumerate(trading_days[:-2]):
@@ -210,6 +233,8 @@ class BacktestEngine:
                 abs(weights.get(s, 0.0) - prev_weights.get(s, 0.0)) for s in all_symbols
             )
             leverage_by_day[realize_day] = sum(abs(w) for w in weights.values())
+            long_exposure_by_day[realize_day] = sum(w for w in weights.values() if w > 0)
+            short_exposure_by_day[realize_day] = sum(-w for w in weights.values() if w < 0)
             prev_weights = weights
 
             if weights and realize_day in period_returns.index:
@@ -220,6 +245,17 @@ class BacktestEngine:
                 day_return = 0.0
 
             gross_returns[realize_day] = day_return
+
+        empty_weight_days = sum(1 for w in weights_rows.values() if not w)
+        if weights_rows and empty_weight_days == len(weights_rows):
+            raise ValueError(
+                "Strategy returned empty weights on every rebalance day. This usually means "
+                "the strategy needs more history than is available at the start of the "
+                "backtest window (e.g. a 12-month momentum signal run over a 3-month window) — "
+                "try a `lookback_days` buffer, a later `start` date, or declare "
+                "`WARMUP_DAYS = <int>` in the strategy code itself so this is pre-rolled "
+                "automatically next time."
+            )
 
         weights_df = pd.DataFrame(weights_rows).T
 
@@ -237,10 +273,18 @@ class BacktestEngine:
                 min_cash_pct=min_cash_pct,
                 max_gross_leverage=max_gross_leverage,
             )
+            # `run_share_based` doesn't yet track long/short exposure separately (real
+            # short-share mechanics -- borrowed share counts, buy-to-cover -- are a bigger lift
+            # than this pass covers) -- treat all exposure as long, same as before this feature
+            # existed, rather than silently mis-costing short collateral in whole-share mode.
+            long_exposure_series = leverage_series
+            short_exposure_series = pd.Series(0.0, index=leverage_series.index)
         else:
             gross_series = pd.Series(gross_returns).sort_index()
             turnover_series = pd.Series(turnover_by_day).sort_index()
             leverage_series = pd.Series(leverage_by_day).sort_index()
+            long_exposure_series = pd.Series(long_exposure_by_day).sort_index()
+            short_exposure_series = pd.Series(short_exposure_by_day).sort_index()
 
         benchmark_dividend = (
             benchmark_bars["dividend"] if "dividend" in benchmark_bars.columns else 0.0
@@ -251,6 +295,12 @@ class BacktestEngine:
             .sort_index()
         )
 
+        diagnostics_kwargs = dict(
+            elapsed_seconds=time.perf_counter() - run_start_time,
+            empty_weight_days=empty_weight_days,
+            effective_lookback_days=lookback_days,
+        )
+
         if cost_model is None:
             return BacktestResult(
                 weights_history=weights_df,
@@ -258,10 +308,14 @@ class BacktestEngine:
                 benchmark_returns=benchmark_returns,
                 turnover=turnover_series,
                 leverage_ratio=leverage_series,
+                long_exposure=long_exposure_series,
+                short_exposure=short_exposure_series,
+                **diagnostics_kwargs,
             )
 
         net_returns, nav, revolver_draw, cost_totals = apply_cost_model(
-            gross_series, turnover_series, leverage_series, cost_model
+            gross_series, turnover_series, leverage_series, cost_model,
+            long_exposure=long_exposure_series, short_exposure=short_exposure_series,
         )
 
         return BacktestResult(
@@ -271,9 +325,12 @@ class BacktestEngine:
             net_returns=net_returns,
             nav=nav,
             leverage_ratio=leverage_series,
+            long_exposure=long_exposure_series,
+            short_exposure=short_exposure_series,
             revolver_draw=revolver_draw,
             turnover=turnover_series,
             cost_totals=cost_totals,
+            **diagnostics_kwargs,
         )
 
 
@@ -282,13 +339,34 @@ def apply_cost_model(
     turnover: pd.Series,
     leverage: pd.Series,
     cm: CostModel,
+    *,
+    long_exposure: pd.Series | None = None,
+    short_exposure: pd.Series | None = None,
 ) -> tuple[pd.Series, pd.Series, pd.Series, dict]:
     """Walks NAV forward day by day, charging trading costs, financing interest on any
-    leverage beyond 1.0x (collateralized at `collateral_haircut`), and a daily MER accrual.
+    long exposure bought on margin beyond 1.0x, short-sale collateral financing, a stock-borrow
+    fee on short exposure, and a daily MER accrual.
 
     Public (not engine-private) because the portfolio-blend and optimizer endpoints apply
     this same NAV walk to a *blended* multi-sleeve return/turnover/leverage series, not just
     a single BacktestEngine.run() result — see app/engine/sleeves.py.
+
+    `long_exposure`/`short_exposure` (gross weight sums, not dollars) split what `leverage`
+    used to lump together as one blended gross number. When omitted (back-compat for a caller
+    that hasn't been updated, or the whole-share accounting path which doesn't track short
+    exposure separately yet), all of `leverage` is treated as long and short is zero —
+    identical to this function's behavior before short-sale collateral existed.
+
+    Short-sale collateral mechanics (see the CostModel module docstring for the full research
+    citations): a short position requires posting `collateral_haircut` x its market value as
+    collateral. That's funded first from this fund's own *unencumbered* long exposure (the
+    portion actually owned outright, i.e. up to 1.0x NAV — long exposure bought on margin can't
+    also serve as someone else's collateral), itself discounted by the same haircut
+    symmetrically, and only the residual shortfall draws the revolver at the same financing
+    rate as long-side margin — so running short without enough collateral on hand costs exactly
+    as much as running long on margin without enough cash. A separate stock-borrow fee
+    (`short_borrow_bps`) accrues on short exposure regardless of collateral adequacy — that's
+    the lender's fee for the loan of the shares themselves, not a financing cost.
 
     The financing base rate uses the historical daily FRED series (TB3MS/DFF, see
     `app/core/risk_free_rates.py`) when it's been synced, reindexed/forward-filled onto
@@ -297,12 +375,18 @@ def apply_cost_model(
     drawn in 2023's 5%+ regime. Falls back to the flat `cm.financing_base_rate` when unsynced."""
 
     dates = gross_returns.index
+    if long_exposure is None:
+        long_exposure = leverage
+    if short_exposure is None:
+        short_exposure = pd.Series(0.0, index=dates)
+
     net_returns = pd.Series(index=dates, dtype=float)
     nav = pd.Series(index=dates, dtype=float)
     revolver_draw = pd.Series(index=dates, dtype=float)
     commission = pd.Series(index=dates, dtype=float)
     slippage = pd.Series(index=dates, dtype=float)
     financing = pd.Series(index=dates, dtype=float)
+    short_borrow = pd.Series(index=dates, dtype=float)
     mer = pd.Series(index=dates, dtype=float)
 
     if cm.use_historical_financing_rate:
@@ -317,17 +401,24 @@ def apply_cost_model(
     prev_nav = cm.aum
     for d in dates:
         turnover_t = turnover.loc[d]
-        leverage_t = leverage.loc[d]
-        excess_t = max(0.0, leverage_t - 1.0)
+        long_t = long_exposure.loc[d]
+        short_t = short_exposure.loc[d]
+
+        long_excess_t = max(0.0, long_t - 1.0)  # long exposure bought on margin, beyond 1.0x NAV
+        short_required_t = short_t * cm.collateral_haircut  # what the lender requires as collateral
+        owned_long_t = min(long_t, 1.0)  # unencumbered long exposure -- not itself on margin
+        available_collateral_t = owned_long_t / cm.collateral_haircut  # symmetric haircut, posted collateral is worth less than face value
+        short_shortfall_t = max(0.0, short_required_t - available_collateral_t)
 
         commission_d = turnover_t * prev_nav * (cm.commission_bps / 10_000)
         slippage_d = turnover_t * prev_nav * (cm.slippage_bps / 10_000)
-        draw_d = excess_t * prev_nav * cm.collateral_haircut
+        draw_d = (long_excess_t * cm.collateral_haircut + short_shortfall_t) * prev_nav
         financing_rate_t = base_rate_daily.loc[d] + cm.financing_spread
         financing_d = draw_d * financing_rate_t / 252
+        short_borrow_d = short_t * prev_nav * (cm.short_borrow_bps / 10_000) / 252
         mer_d = prev_nav * cm.mer_annual / 252
 
-        total_cost = commission_d + slippage_d + financing_d + mer_d
+        total_cost = commission_d + slippage_d + financing_d + short_borrow_d + mer_d
         net_r = gross_returns.loc[d] - total_cost / prev_nav
         new_nav = prev_nav * (1 + net_r)
 
@@ -337,6 +428,7 @@ def apply_cost_model(
         commission.loc[d] = commission_d
         slippage.loc[d] = slippage_d
         financing.loc[d] = financing_d
+        short_borrow.loc[d] = short_borrow_d
         mer.loc[d] = mer_d
 
         prev_nav = new_nav
@@ -347,22 +439,29 @@ def apply_cost_model(
     total_commission = float(commission.sum())
     total_slippage = float(slippage.sum())
     total_financing = float(financing.sum())
+    total_short_borrow = float(short_borrow.sum())
     total_mer = float(mer.sum())
 
     trading_expense_ratio = (total_commission + total_slippage) / avg_nav / n_years
     financing_expense_ratio = total_financing / avg_nav / n_years
+    short_borrow_expense_ratio = total_short_borrow / avg_nav / n_years
     mer_realized_annualized = total_mer / avg_nav / n_years
 
     cost_totals = {
         "total_commission": total_commission,
         "total_slippage": total_slippage,
         "total_financing": total_financing,
+        "total_short_borrow": total_short_borrow,
         "total_mer": total_mer,
         "trading_expense_ratio_annualized": trading_expense_ratio,
         "financing_expense_ratio_annualized": financing_expense_ratio,
+        "short_borrow_expense_ratio_annualized": short_borrow_expense_ratio,
         "mer_realized_annualized": mer_realized_annualized,
         "total_expense_ratio_annualized": (
-            trading_expense_ratio + financing_expense_ratio + mer_realized_annualized
+            trading_expense_ratio
+            + financing_expense_ratio
+            + short_borrow_expense_ratio
+            + mer_realized_annualized
         ),
     }
 

@@ -105,3 +105,71 @@ def test_zero_cost_model_ignores_historical_rate_even_when_synced(tmp_path, monk
 
     assert net_returns.equals(gross)
     assert cost_totals["total_expense_ratio_annualized"] == 0.0
+
+
+def _make_long_short_series(n: int, long: float, short: float):
+    dates = pd.date_range("2024-01-01", periods=n, freq="B")
+    gross = pd.Series([0.0] * n, index=dates)
+    turnover = pd.Series([0.0] * n, index=dates)
+    leverage = pd.Series([long + short] * n, index=dates)
+    long_exposure = pd.Series([long] * n, index=dates)
+    short_exposure = pd.Series([short] * n, index=dates)
+    return gross, turnover, leverage, long_exposure, short_exposure
+
+
+def test_short_exposure_fully_collateralized_by_matching_long_draws_nothing():
+    # 60% long, 50% short: with a 1.02 collateral_haircut, fully covering 0.5 short exposure
+    # needs long >= 0.5 * 1.02^2 (~0.520) once the haircut is applied symmetrically to both the
+    # requirement and the posted collateral -- 0.6 clears that with room to spare -> no draw.
+    gross, turnover, leverage, long_exp, short_exp = _make_long_short_series(5, long=0.6, short=0.5)
+    cm = CostModel(
+        mer_annual=0.0, commission_bps=0.0, slippage_bps=0.0, short_borrow_bps=0.0,
+        financing_base_rate=0.0, financing_spread=0.0,
+    )
+    net_returns, nav, revolver_draw, cost_totals = apply_cost_model(
+        gross, turnover, leverage, cm, long_exposure=long_exp, short_exposure=short_exp
+    )
+    assert (revolver_draw == 0).all()
+    assert cost_totals["total_financing"] == 0.0
+
+
+def test_short_exposure_beyond_available_collateral_draws_revolver():
+    # 20% long, 100% short: the long book can't cover collateral for that much short exposure
+    # -- the shortfall must draw the revolver, unlike the no-short-exposure baseline.
+    gross, turnover, leverage, long_exp, short_exp = _make_long_short_series(5, long=0.2, short=1.0)
+    cm = CostModel(mer_annual=0.0, commission_bps=0.0, slippage_bps=0.0, short_borrow_bps=0.0)
+    net_returns, nav, revolver_draw, cost_totals = apply_cost_model(
+        gross, turnover, leverage, cm, long_exposure=long_exp, short_exposure=short_exp
+    )
+    # required = 1.0 * 1.02 = 1.02; available = min(0.2, 1.0) / 1.02 = 0.196...; shortfall > 0
+    expected_shortfall = 1.0 * cm.collateral_haircut - (0.2 / cm.collateral_haircut)
+    assert revolver_draw.iloc[0] == pytest.approx(cm.aum * expected_shortfall)
+    assert cost_totals["total_financing"] > 0
+
+
+def test_short_borrow_fee_accrues_on_short_exposure_regardless_of_collateral():
+    # Fully collateralized (no financing draw) but short_borrow_bps should still charge a fee
+    # on the short exposure itself -- it's the stock-loan fee, not a collateral-shortfall cost.
+    gross, turnover, leverage, long_exp, short_exp = _make_long_short_series(252, long=0.6, short=0.5)
+    cm = CostModel(mer_annual=0.0, commission_bps=0.0, slippage_bps=0.0, short_borrow_bps=50.0,
+                    financing_base_rate=0.0, financing_spread=0.0)
+    net_returns, nav, revolver_draw, cost_totals = apply_cost_model(
+        gross, turnover, leverage, cm, long_exposure=long_exp, short_exposure=short_exp
+    )
+    assert cost_totals["total_financing"] == 0.0
+    assert cost_totals["total_short_borrow"] > 0
+    # roughly short_exposure * short_borrow_bps over a year
+    assert cost_totals["short_borrow_expense_ratio_annualized"] == pytest.approx(0.5 * 50.0 / 10_000, abs=0.001)
+
+
+def test_no_short_exposure_matches_pre_short_collateral_behavior():
+    # Omitting long_exposure/short_exposure entirely (back-compat path) must reproduce the
+    # exact pre-feature financing math: leverage treated as all-long.
+    gross, turnover, leverage = _make_series(10, gross_return=0.0, turnover=0.0, leverage=2.0)
+    cm = CostModel(mer_annual=0.0, commission_bps=0.0, slippage_bps=0.0)
+    without_split = apply_cost_model(gross, turnover, leverage, cm)
+    with_split = apply_cost_model(
+        gross, turnover, leverage, cm, long_exposure=leverage, short_exposure=pd.Series(0.0, index=leverage.index)
+    )
+    assert without_split[3]["total_financing"] == pytest.approx(with_split[3]["total_financing"])
+    assert without_split[2].equals(with_split[2])  # revolver_draw series identical

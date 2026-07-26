@@ -5,7 +5,16 @@ from pydantic import BaseModel, model_validator
 
 from app.analytics.costs import CostModel
 from app.analytics.ex_post import compute_metrics
-from app.api.schemas import CostTotals, LeveragePoint, Metrics, build_leverage_series
+from app.api.schemas import (
+    BenchmarkComparison,
+    CostTotals,
+    LeveragePoint,
+    Metrics,
+    SectorAttribution,
+    build_leverage_series,
+    compute_benchmark_comparisons,
+    compute_sector_attribution,
+)
 from app.core.risk_free_rates import effective_risk_free_rate
 from app.core.settings_store import default_cost_model, load_settings
 from app.data.default_feed import default_feed
@@ -26,6 +35,11 @@ class RunBacktestRequest(BaseModel):
     whole_shares: bool = False
     min_cash_pct: float = 0.0
     max_gross_leverage: float = 1.0
+    lookback_days: int = 0
+    # Additional symbols to compare net returns against beyond `benchmark_symbol` (which stays
+    # the alpha-vs-beta anchor for every other metric) -- e.g. compare a strategy against both
+    # SPY and QQQ at once instead of only one benchmark per run.
+    compare_benchmark_symbols: list[str] = []
 
     @model_validator(mode="after")
     def _exactly_one_universe_source(self) -> "RunBacktestRequest":
@@ -41,6 +55,12 @@ class SeriesPoint(BaseModel):
     benchmark_cum_return: float
 
 
+class Diagnostics(BaseModel):
+    elapsed_seconds: float
+    empty_weight_days: int
+    effective_lookback_days: int
+
+
 class RunBacktestResponse(BaseModel):
     ok: bool
     series: list[SeriesPoint] = []
@@ -48,6 +68,9 @@ class RunBacktestResponse(BaseModel):
     net_metrics: Metrics | None = None
     cost_totals: CostTotals | None = None
     leverage_series: list[LeveragePoint] = []
+    additional_benchmarks: list[BenchmarkComparison] = []
+    sector_attribution: dict[str, SectorAttribution] = {}
+    diagnostics: Diagnostics | None = None
     error: str | None = None
 
 
@@ -57,7 +80,8 @@ def run_backtest(request: RunBacktestRequest) -> RunBacktestResponse:
     cost_model = request.cost_model or default_cost_model(settings)
 
     try:
-        strategy = CodeStrategy(compile_on_rebalance(request.code))
+        on_rebalance, code_warmup_days = compile_on_rebalance(request.code)
+        strategy = CodeStrategy(on_rebalance)
         engine = BacktestEngine(default_feed)
         result = engine.run(
             strategy,
@@ -71,6 +95,7 @@ def run_backtest(request: RunBacktestRequest) -> RunBacktestResponse:
             min_cash_pct=request.min_cash_pct,
             max_gross_leverage=request.max_gross_leverage,
             rebalance_frequency=settings.rebalance_frequency,
+            lookback_days=max(request.lookback_days, code_warmup_days),
         )
     except StrategyRunError as exc:
         return RunBacktestResponse(ok=False, error=str(exc))
@@ -96,6 +121,12 @@ def run_backtest(request: RunBacktestRequest) -> RunBacktestResponse:
     net_metrics = Metrics(**compute_metrics(result.net_returns, result.benchmark_returns, risk_free))
     cost_totals = CostTotals(**result.cost_totals) if result.cost_totals else None
     leverage_series = build_leverage_series(result.nav, result.leverage_ratio, result.revolver_draw)
+    additional_benchmarks = compute_benchmark_comparisons(
+        default_feed, request.compare_benchmark_symbols, result.net_returns, risk_free
+    )
+    sector_attribution = compute_sector_attribution(
+        default_feed, request.universe_index, result.weights_history, request.start, request.end
+    )
 
     return RunBacktestResponse(
         ok=True,
@@ -104,4 +135,11 @@ def run_backtest(request: RunBacktestRequest) -> RunBacktestResponse:
         net_metrics=net_metrics,
         cost_totals=cost_totals,
         leverage_series=leverage_series,
+        additional_benchmarks=additional_benchmarks,
+        sector_attribution=sector_attribution,
+        diagnostics=Diagnostics(
+            elapsed_seconds=result.elapsed_seconds,
+            empty_weight_days=result.empty_weight_days,
+            effective_lookback_days=result.effective_lookback_days,
+        ),
     )

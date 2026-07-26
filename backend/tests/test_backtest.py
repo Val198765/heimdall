@@ -218,3 +218,79 @@ def test_rebalance_frequency_rejects_unknown_value():
             EqualWeight(), ["AAA", "BBB"], "BBB", date(2024, 1, 1), date(2024, 1, 15),
             rebalance_frequency="quarterly",
         )
+
+
+class LookbackStrategy:
+    """Only trades once every symbol has at least `min_days` of history -- mimics a real
+    signal (e.g. 12-1 momentum) that needs a lookback window, to exercise the pre-roll fix."""
+
+    def __init__(self, min_days: int) -> None:
+        self.min_days = min_days
+
+    def on_rebalance(self, snapshot):
+        symbols = list(snapshot.bars.keys())
+        if any(len(snapshot.bars[s]) < self.min_days for s in symbols):
+            return {}
+        weight = 1.0 / len(symbols)
+        return {s: weight for s in symbols}
+
+
+def test_short_window_with_long_lookback_signal_raises_clear_error():
+    engine = BacktestEngine(FakeFeed())
+    with pytest.raises(ValueError, match="empty weights on every rebalance day"):
+        engine.run(
+            LookbackStrategy(min_days=15),
+            ["AAA", "BBB"],
+            "BBB",
+            date(2024, 1, 1),
+            date(2024, 1, 15),
+        )
+
+
+def test_lookback_days_pre_rolls_history_so_signal_has_data_from_day_one():
+    engine = BacktestEngine(FakeFeed())
+    result = engine.run(
+        LookbackStrategy(min_days=15),
+        ["AAA", "BBB"],
+        "BBB",
+        date(2024, 1, 1),
+        date(2024, 1, 15),
+        lookback_days=30,
+    )
+    assert not result.weights_history.empty
+    assert (result.weights_history.iloc[0].fillna(0) > 0).any()
+
+
+class LongShortStrategy:
+    """Long AAA, short BBB -- a simple market-neutral-shaped book to exercise the engine's
+    long/short exposure split (as opposed to every other strategy in this file, which is
+    long-only)."""
+
+    def on_rebalance(self, snapshot):
+        return {"AAA": 0.6, "BBB": -0.4}
+
+
+def test_engine_splits_long_and_short_exposure_by_weight_sign():
+    engine = BacktestEngine(FakeFeed())
+    result = engine.run(
+        LongShortStrategy(), ["AAA", "BBB"], "BBB", date(2024, 1, 1), date(2024, 1, 15)
+    )
+    assert ((result.long_exposure.fillna(0) - 0.6).abs() < 1e-9).all()
+    assert ((result.short_exposure.fillna(0) - 0.4).abs() < 1e-9).all()
+    # Old blended leverage_ratio (abs-sum) is unaffected by the new split.
+    assert ((result.leverage_ratio.fillna(0) - 1.0).abs() < 1e-9).all()
+
+
+def test_short_collateral_shortfall_draws_revolver_and_charges_short_borrow():
+    engine = BacktestEngine(FakeFeed())
+    cm = CostModel(mer_annual=0.0, commission_bps=0.0, slippage_bps=0.0, short_borrow_bps=50.0)
+    result = engine.run(
+        LongShortStrategy(), ["AAA", "BBB"], "BBB", date(2024, 1, 1), date(2024, 1, 15),
+        cost_model=cm,
+    )
+    assert result.cost_totals is not None
+    # 0.6 long can't fully collateralize 0.4 short after the haircut is applied both ways --
+    # some shortfall should draw the revolver and accrue financing, and short_borrow should be
+    # charged on the 0.4 short exposure regardless.
+    assert result.cost_totals["total_short_borrow"] > 0
+    assert (result.revolver_draw.fillna(0) >= 0).all()

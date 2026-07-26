@@ -1,9 +1,9 @@
 "use client";
 
-/** A plain, easy-to-drag range slider for per-sleeve capital allocation. Replaced a hand-rolled
- * radial drag control that mapped vertical mouse movement to value — fiddly to grab and move
- * precisely. A native `<input type="range">` gets click-to-position, drag, and keyboard-arrow
- * support for free. */
+/** Per-sleeve capital allocation: a directly-editable number input (type the exact weight,
+ * e.g. 37%, instead of only dragging to an approximate stop) alongside a range slider for
+ * quick coarse adjustment. Neither is exclusive — typing updates the slider position and vice
+ * versa, both driving the same `value`. */
 export function AllocationDial({
   label,
   value,
@@ -25,9 +25,19 @@ export function AllocationDial({
     <div className="flex flex-col gap-1.5">
       <div className="flex items-center justify-between gap-2">
         <span className="panel-label truncate">{label}</span>
-        <span className="tabular text-[13px] font-semibold whitespace-nowrap" style={{ color }}>
-          {(value * 100).toFixed(0)}%
-        </span>
+        <div className="flex items-center gap-1">
+          <input
+            type="number"
+            className="input w-16 px-1 py-0.5 text-right tabular text-[13px] font-semibold"
+            style={{ color }}
+            value={Math.round(value * 1000) / 10}
+            min={min * 100}
+            max={max * 100}
+            step={step * 100}
+            onChange={(e) => onChange((parseFloat(e.target.value) || 0) / 100)}
+          />
+          <span className="text-[11px]" style={{ color }}>%</span>
+        </div>
       </div>
       <input
         type="range"

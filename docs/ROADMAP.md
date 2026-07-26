@@ -125,30 +125,47 @@ this isn't re-investigated as a false opportunity later.
 
 ---
 
+### F–I, L. Quick-win tier from docs/FUTURE_IDEAS.md — done (2026-07-26)
+- **F. Universe-picker / Settings consistency**: Settings' watchlist field now defaults to the
+  bare index name (`"S&P 500"`) and uses `UniversePicker` itself instead of free text —
+  `universe_watchlist` was never actually read by any backtest path (a pure orphaned UI field),
+  so this was a display-only fix, not a behavior change.
+- **G. Deeper ex-post metrics**: `ex_post.py` grew from 7 to 18 metrics — Sortino, Calmar,
+  Omega, skew/kurtosis, historical VaR/CVaR (95%), Jensen's alpha/beta (CAPM regression),
+  up/down-capture, and appraisal ratio (alpha / residual risk). All wired through
+  `compute_metrics`, the `Metrics` API schema, and a new stat-tile block in
+  `BacktestResultPanel`.
+- **H. Test coverage for the API layer + CI**: `TestClient`-based tests now exercise
+  `api/backtest.py`, `api/portfolio.py`, `api/risk.py`, `api/universes.py`,
+  `api/data_coverage.py`, and the new `api/symbols.py` (24 new tests, hermetic — a synthetic
+  `FakeFeed` fixture in `tests/conftest.py` means none of them touch live Norgate or the local
+  DuckDB cache). `.github/workflows/tests.yml` runs backend pytest (windows-latest, since
+  `norgatedata` is Windows-only) and frontend typecheck+lint (ubuntu-latest) on push/PR.
+- **I. Effective breadth**: `fundamental_law.py::effective_breadth` discounts the naive
+  per-rebalance active-position count by each symbol's lag-1 weight autocorrelation (Bartlett/
+  Quenouille AR(1) effective-sample-size correction) — a position held unchanged for weeks now
+  scores far below its naive bet count. Surfaced alongside naive breadth in `/risk/optimize`'s
+  Fundamental Law table.
+- **L. Strategy lookback pre-roll**: `BacktestEngine.run`/`run_strategy_code` accept a
+  `lookback_days` (calendar days) parameter that pre-rolls price history fetched before
+  `start`, so a signal needing e.g. 273 days of lookback has real data on day one instead of
+  empty weights. Also added a hard error ("empty weights on every rebalance day") instead of
+  silently returning a no-op backtest when a strategy's lookback genuinely exceeds the window.
+  Exposed in the Strategy Console UI and threaded through the portfolio-blend/optimizer sleeve
+  specs too.
+
+### Multi-benchmark comparison + symbol typeahead — done (2026-07-26)
+- `/backtest/run`, `/portfolio/backtest`, and `/risk/optimize` all accept an optional
+  `compare_benchmark_symbols: list[str]` — computes net-return cumulative series + the full
+  ex-post metrics package against each extra symbol, without disturbing the single required
+  `benchmark_symbol` every other metric (IR, TE, alpha) is still anchored to. Rendered as an
+  "Additional Benchmark Comparisons" table in `BacktestResultPanel`.
+- New `GET /symbols?q=&limit=` endpoint (reads the same sync manifest `data_coverage.py`
+  already surfaces) backs a new `SymbolTypeahead` component — debounced per-token autocomplete
+  plus a "no cached symbol matches" warning, wired into the Strategy Console, Portfolio
+  Builder, and Risk & Optimization sleeve symbol fields in place of unchecked free text.
+
 ## Next up
-
-### F. Universe-picker / Settings consistency
-Settings' "Universe watchlist" field predates `UniversePicker` and still stores the full
-watchlist name (`"S&P 500 Current & Past"`) rather than the bare index-name convention used
-everywhere else now — worth reconciling.
-
-### G. Deeper ex-post metrics
-Still only 7 metrics in `ex_post.py` (IR, tracking error, active return, hit rate, max
-drawdown, Sharpe, benchmark Sharpe). Sortino, Calmar, Omega, skew/kurtosis, downside deviation,
-historical VaR/CVaR, Jensen's alpha/beta, up/down-capture, and the appraisal ratio (alpha /
-residual risk — the direct empirical grounding for a Treynor-Black style active/passive
-combination) are the natural next additions.
-
-### H. Test coverage for the API layer
-Still no tests exercising `api/backtest.py`, `api/portfolio.py`, `api/risk.py`,
-`api/universes.py`, or `api/data_coverage.py` directly (or `timeseries_db.py`) — only the
-engine/analytics modules underneath them are tested. No CI (`.github/workflows`) either.
-
-### I. Effective breadth (Clarke/de Silva/Thorley)
-The current breadth estimator (non-zero positions per rebalance, annualized) explicitly
-overstates breadth under daily rebalancing of the same names — the autocorrelation-adjusted
-effective-breadth estimator is the documented refinement once the simple version is validated
-against realized numbers.
 
 ### J. Sector/factor data + attribution
 `norgatedata.classification` (GICS sector/industry) isn't synced at all yet — needed for
@@ -159,13 +176,10 @@ weights) and for a real factor risk model (the natural v2 beyond Ledoit-Wolf shr
 `live/execution.py` remains an unimplemented stub (`ExecutionAdapter` protocol only) — no
 broker/API has been chosen yet.
 
-### L. Strategy lookback pre-roll
-`run_strategy_code`/`BacktestEngine.run` fetch price data starting exactly at the requested
-`start` date, with no buffer before it — a strategy needing e.g. 273 days of history (a 12-1
-momentum signal) silently returns empty weights for its entire window if the window is shorter
-than its lookback, with no error or warning. Found while validating the new momentum strategy.
-Needs either an explicit lookback-buffer parameter or a warning when a strategy returns empty
-weights on every rebalance day.
+### M. Stress testing & scenario analysis, Black-Litterman, Michaud resampling
+The larger-build tier from `docs/FUTURE_IDEAS.md` (#1, #2, #3) — not started. Each needs either
+a materially new analytics module or (for #1's literal historical-scenario mode) deeper price
+history than the current ~2024-07-25-onward Norgate cache provides.
 
-See the in-progress companion research doc (new ideas + a plan per part, requested
-2026-07-26) for a broader look at what an institutional client would expect beyond this list.
+See [FUTURE_IDEAS.md](FUTURE_IDEAS.md) for the full research behind this list, including what's
+intentionally deferred and why.

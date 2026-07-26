@@ -65,6 +65,50 @@ def breadth(weights_history: pd.DataFrame, periods_per_year: int = 252) -> float
     return float(active_counts.mean() * periods_per_year)
 
 
+def effective_breadth(weights_history: pd.DataFrame, periods_per_year: int = 252) -> float | None:
+    """Clarke/de Silva/Thorley-style correction to `breadth()`: discounts the naive per-
+    rebalance active-position count by how serially correlated each name's own weight series
+    is across consecutive rebalances. `breadth()` treats a position held unchanged for 10
+    straight days as 10 independent bets; if that position never actually changes (lag-1
+    autocorrelation rho=1), those are really one bet held 10 days, not ten -- effective breadth
+    should discount toward that. Conversely, a name whose weight is uncorrelated day to day
+    (rho=0) really is contributing independent bets each rebalance, matching the naive count.
+
+    Implementation: `rho` is the average lag-1 autocorrelation across all symbol weight
+    series (0 where undefined -- e.g. a symbol that's never held), then the naive breadth is
+    scaled by the standard AR(1) effective-sample-size correction `(1 - rho) / (1 + rho)`
+    (Bartlett/Quenouille) -- rho near 1 (sticky positions) drives effective breadth toward 0;
+    rho near 0 (genuinely fresh bets each rebalance) leaves it near the naive count unchanged.
+
+    Per the module docstring: use once the simple v1 `breadth()` has been validated against a
+    few real strategies' realized IR, as the natural refinement for daily-rebalanced signals
+    that hold the same names for many consecutive days."""
+    naive = breadth(weights_history, periods_per_year)
+    if naive is None:
+        return None
+    filled = weights_history.fillna(0)
+    autocorrs: list[float] = []
+    for col in filled.columns:
+        series = filled[col]
+        if len(series) < 3 or (series == 0).all():
+            continue  # never held at all -- not a bet, not a persistence signal either way
+        if series.std() == 0:
+            # Held at one unchanged nonzero weight for the entire window: maximal persistence
+            # (rho=1), not "undefined" -- `.autocorr()` returns NaN here (zero variance), which
+            # would otherwise silently skip exactly the pathological case this function exists
+            # to catch.
+            autocorrs.append(1.0)
+            continue
+        rho = series.autocorr(lag=1)
+        if rho == rho:  # not NaN
+            autocorrs.append(float(rho))
+    if not autocorrs:
+        return naive
+    rho_avg = float(np.mean(autocorrs))
+    rho_avg = max(-0.999, min(0.999, rho_avg))  # guard the (1 + rho) denominator near rho=-1
+    return max(0.0, naive * (1 - rho_avg) / (1 + rho_avg))
+
+
 def transfer_coefficient(
     unconstrained_weights: pd.Series, constrained_weights: pd.Series
 ) -> float | None:

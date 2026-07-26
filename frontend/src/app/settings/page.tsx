@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { apiGet, apiPut } from "@/lib/api";
+import { UniversePicker } from "../components/UniversePicker";
 
 type EngineSettings = {
   data_source: string;
@@ -19,11 +20,13 @@ type EngineSettings = {
   financing_base_rate: number;
   financing_spread: number;
   collateral_haircut: number;
+  short_borrow_bps: number;
 };
 
 type DataCoverage = {
   prices: { symbol_count: number; earliest_first_date: string | null; latest_last_date: string | null; symbols_with_errors: string[] };
   membership: { index: string; symbol_count: number; first_date: string | null; last_date: string | null; synced_at: string | null }[];
+  classifications: { synced: boolean; symbol_count: number; synced_at: string | null };
 };
 
 type RiskFreeRateStatus = {
@@ -85,10 +88,9 @@ export default function SettingsPage() {
           </Field>
 
           <Field label="Universe watchlist">
-            <input
-              className="input"
+            <UniversePicker
               value={settings.universe_watchlist}
-              onChange={(e) => update("universe_watchlist", e.target.value)}
+              onChange={(index) => update("universe_watchlist", index)}
             />
           </Field>
           <p className="-mt-3 text-[11px]" style={{ color: "var(--text-muted)" }}>
@@ -209,6 +211,21 @@ export default function SettingsPage() {
             />
           </Field>
 
+          <Field label="Short borrow fee (bps/yr — stock-loan fee on short exposure)">
+            <input
+              type="number"
+              step="1"
+              className="input"
+              value={settings.short_borrow_bps}
+              onChange={(e) => update("short_borrow_bps", parseFloat(e.target.value) || 0)}
+            />
+          </Field>
+          <p className="-mt-3 text-[11px]" style={{ color: "var(--text-muted)" }}>
+            Short collateral is funded first from this fund&apos;s own unencumbered long
+            exposure (haircut-adjusted), then the revolver for any shortfall — see{" "}
+            <code className="tabular">app/analytics/costs.py</code>.
+          </p>
+
           <Field label="Max gross leverage">
             <input
               type="number"
@@ -255,6 +272,24 @@ export default function SettingsPage() {
                 value={String(coverage.prices.symbols_with_errors.length)}
                 tone={coverage.prices.symbols_with_errors.length > 0 ? "bad" : "neutral"}
               />
+            </div>
+
+            <div>
+              <CoverageTile
+                label="GICS classifications synced"
+                value={
+                  coverage.classifications.synced
+                    ? `${coverage.classifications.symbol_count.toLocaleString()} symbols`
+                    : "Not synced"
+                }
+                tone={coverage.classifications.synced ? "good" : "neutral"}
+              />
+              {!coverage.classifications.synced && (
+                <p className="mt-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                  Sector attribution (Strategy Console) needs this — run{" "}
+                  <code className="tabular">scripts/sync_norgate_cache.py --sync-classifications</code>.
+                </p>
+              )}
             </div>
 
             {coverage.membership.length > 0 && (

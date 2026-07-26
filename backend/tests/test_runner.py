@@ -3,7 +3,7 @@ from datetime import date
 import pandas as pd
 import pytest
 
-from app.engine.runner import StrategyRunError, run_strategy_code
+from app.engine.runner import StrategyRunError, compile_on_rebalance, run_strategy_code
 
 
 class FakeFeed:
@@ -27,11 +27,14 @@ def on_rebalance(snapshot):
     weight = 1.0 / len(symbols)
     return {s: weight for s in symbols}
 """
-    results = run_strategy_code(code, FakeFeed(), ["AAA", "BBB"], date(2024, 1, 1), date(2024, 1, 5))
+    results, diag = run_strategy_code(code, FakeFeed(), ["AAA", "BBB"], date(2024, 1, 1), date(2024, 1, 5))
 
     assert len(results) > 0
     for r in results:
         assert r["weights"] == {"AAA": 0.5, "BBB": 0.5}
+    assert diag.total_rebalance_days == len(results)
+    assert diag.empty_weight_days == 0
+    assert diag.elapsed_seconds >= 0
 
 
 def test_missing_on_rebalance_raises():
@@ -55,3 +58,83 @@ def on_rebalance(snapshot):
 """
     with pytest.raises(StrategyRunError, match="dict"):
         run_strategy_code(code, FakeFeed(), ["AAA"], date(2024, 1, 1), date(2024, 1, 3))
+
+
+_LOOKBACK_CODE = """
+def on_rebalance(snapshot):
+    symbols = list(snapshot.bars.keys())
+    if any(len(snapshot.bars[s]) < 15 for s in symbols):
+        return {}
+    weight = 1.0 / len(symbols)
+    return {s: weight for s in symbols}
+"""
+
+
+def test_short_window_with_long_lookback_signal_raises_clear_error():
+    with pytest.raises(StrategyRunError, match="empty weights on every rebalance day"):
+        run_strategy_code(
+            _LOOKBACK_CODE, FakeFeed(), ["AAA", "BBB"], date(2024, 1, 1), date(2024, 1, 15)
+        )
+
+
+def test_lookback_days_pre_rolls_history_so_signal_has_data_from_day_one():
+    results, diag = run_strategy_code(
+        _LOOKBACK_CODE,
+        FakeFeed(),
+        ["AAA", "BBB"],
+        date(2024, 1, 1),
+        date(2024, 1, 15),
+        lookback_days=30,
+    )
+    assert results
+    assert results[0]["weights"] == {"AAA": 0.5, "BBB": 0.5}
+    # Only trading days within [start, end] are returned, even though bars were fetched earlier.
+    assert all(date(2024, 1, 1) <= date.fromisoformat(r["date"]) <= date(2024, 1, 15) for r in results)
+    assert diag.effective_lookback_days == 30
+    assert diag.empty_weight_days == 0
+
+
+_WARMUP_CODE = """
+WARMUP_DAYS = 30
+
+def on_rebalance(snapshot):
+    symbols = list(snapshot.bars.keys())
+    if any(len(snapshot.bars[s]) < 15 for s in symbols):
+        return {}
+    weight = 1.0 / len(symbols)
+    return {s: weight for s in symbols}
+"""
+
+
+def test_warmup_days_declared_in_code_is_used_without_an_explicit_lookback_param():
+    results, diag = run_strategy_code(
+        _WARMUP_CODE, FakeFeed(), ["AAA", "BBB"], date(2024, 1, 1), date(2024, 1, 15)
+    )
+    assert results
+    assert results[0]["weights"] == {"AAA": 0.5, "BBB": 0.5}
+    assert diag.effective_lookback_days == 30
+
+
+def test_explicit_lookback_days_widens_but_never_shrinks_code_declared_warmup():
+    results, diag = run_strategy_code(
+        _WARMUP_CODE, FakeFeed(), ["AAA", "BBB"], date(2024, 1, 1), date(2024, 1, 15),
+        lookback_days=60,
+    )
+    assert results
+    assert diag.effective_lookback_days == 60
+
+
+def test_compile_on_rebalance_defaults_warmup_to_zero_when_undeclared():
+    _, warmup = compile_on_rebalance("def on_rebalance(snapshot):\n    return {}\n")
+    assert warmup == 0
+
+
+def test_compile_on_rebalance_ignores_non_int_or_negative_warmup():
+    _, warmup = compile_on_rebalance(
+        "WARMUP_DAYS = 'soon'\ndef on_rebalance(snapshot):\n    return {}\n"
+    )
+    assert warmup == 0
+    _, warmup_negative = compile_on_rebalance(
+        "WARMUP_DAYS = -5\ndef on_rebalance(snapshot):\n    return {}\n"
+    )
+    assert warmup_negative == 0

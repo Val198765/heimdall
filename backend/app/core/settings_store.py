@@ -16,7 +16,10 @@ SETTINGS_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "settin
 class EngineSettings(BaseModel):
     data_source: str = "norgate"
     benchmark_symbol: str = "SPY"
-    universe_watchlist: str = "S&P 500 Current & Past"
+    # Bare index name (the `UniversePicker`/`universe_index` convention used everywhere else —
+    # see app/api/universes.py) not the full Norgate watchlist name (e.g. not
+    # "S&P 500 Current & Past" — that suffix is appended internally when fetching membership).
+    universe_watchlist: str = "S&P 500"
     rebalance_frequency: str = "daily"  # daily | weekly | monthly
     execution_timing: str = "next_close"  # signal on close N -> execute on close N+1
     max_gross_leverage: float = 1.0
@@ -32,6 +35,7 @@ class EngineSettings(BaseModel):
     financing_base_rate: float = 0.045
     financing_spread: float = 0.01
     collateral_haircut: float = 1.02
+    short_borrow_bps: float = 30.0
 
 
 def load_settings() -> EngineSettings:
@@ -54,4 +58,5 @@ def default_cost_model(settings: EngineSettings) -> CostModel:
         financing_base_rate=settings.financing_base_rate,
         financing_spread=settings.financing_spread,
         collateral_haircut=settings.collateral_haircut,
+        short_borrow_bps=settings.short_borrow_bps,
     )

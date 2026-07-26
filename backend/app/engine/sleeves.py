@@ -23,11 +23,13 @@ class SleeveSpec:
         code: str,
         symbols: list[str] | None = None,
         universe_index: str | None = None,
+        lookback_days: int = 0,
     ) -> None:
         self.name = name
         self.code = code
         self.symbols = symbols
         self.universe_index = universe_index
+        self.lookback_days = lookback_days
 
 
 def compute_sleeve_returns(
@@ -50,7 +52,8 @@ def compute_sleeve_returns(
 
     for sleeve in sleeves:
         try:
-            strategy = CodeStrategy(compile_on_rebalance(sleeve.code))
+            on_rebalance, code_warmup_days = compile_on_rebalance(sleeve.code)
+            strategy = CodeStrategy(on_rebalance)
             result = engine.run(
                 strategy,
                 universe=sleeve.symbols,
@@ -59,6 +62,7 @@ def compute_sleeve_returns(
                 end=end,
                 universe_index=sleeve.universe_index,
                 rebalance_frequency=rebalance_frequency,
+                lookback_days=max(sleeve.lookback_days, code_warmup_days),
             )
         except StrategyRunError as exc:
             raise StrategyRunError(f"[{sleeve.name}] {exc}") from exc
@@ -80,19 +84,36 @@ def sleeve_returns_frame(sleeve_results: dict[str, BacktestResult]) -> pd.DataFr
 
 def blend_sleeves(
     sleeve_results: dict[str, BacktestResult], weights: pd.Series
-) -> tuple[pd.Series, pd.Series, pd.Series]:
-    """Combines each sleeve's gross returns, turnover, and leverage into one blended series,
-    weighted by capital allocation. Turnover/leverage use `abs(weight)` — a short allocation
-    to a sleeve still consumes capital and trades, so it still contributes to the fund's
-    overall turnover and gross exposure. The blended series are what the cost model (MER,
-    financing, trading costs) is applied to — once, at the fund level, not per sleeve."""
+) -> tuple[pd.Series, pd.Series, pd.Series, pd.Series, pd.Series]:
+    """Combines each sleeve's gross returns, turnover, leverage, and long/short exposure into
+    one blended series, weighted by capital allocation. Turnover/leverage use `abs(weight)` —
+    a short allocation to a sleeve still consumes capital and trades, so it still contributes
+    to the fund's overall turnover and gross exposure.
+
+    Long/short exposure needs the *sign* of the sleeve weight, not just its magnitude: a
+    negative weight (shorting an entire sleeve) flips that sleeve's own longs into fund-level
+    shorts and vice versa -- e.g. weight -0.2 on a sleeve that's 100% long AAPL contributes a
+    0.2x *short* AAPL position to the fund, not a long one. Returns
+    `(returns, turnover, leverage, long_exposure, short_exposure)`; the last two are what
+    `apply_cost_model` needs for short-sale collateral financing (see its docstring).
+
+    The blended series are what the cost model (MER, financing, short borrow, trading costs)
+    is applied to — once, at the fund level, not per sleeve."""
 
     returns_frame = sleeve_returns_frame(sleeve_results)
     turnover_frame = pd.DataFrame({name: r.turnover for name, r in sleeve_results.items()}).fillna(0)
     leverage_frame = pd.DataFrame({name: r.leverage_ratio for name, r in sleeve_results.items()}).fillna(0)
+    long_frame = pd.DataFrame({name: r.long_exposure for name, r in sleeve_results.items()}).fillna(0)
+    short_frame = pd.DataFrame({name: r.short_exposure for name, r in sleeve_results.items()}).fillna(0)
 
     w = weights.reindex(returns_frame.columns).fillna(0)
     blended_returns = (returns_frame * w).sum(axis=1)
     blended_turnover = (turnover_frame * w.abs()).sum(axis=1)
     blended_leverage = (leverage_frame * w.abs()).sum(axis=1)
-    return blended_returns, blended_turnover, blended_leverage
+
+    pos_w = w.clip(lower=0)
+    neg_w = (-w).clip(lower=0)
+    blended_long = (long_frame * pos_w).sum(axis=1) + (short_frame * neg_w).sum(axis=1)
+    blended_short = (short_frame * pos_w).sum(axis=1) + (long_frame * neg_w).sum(axis=1)
+
+    return blended_returns, blended_turnover, blended_leverage, blended_long, blended_short

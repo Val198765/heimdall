@@ -14,10 +14,27 @@ Defaults are grounded in real market convention, not invented:
 - `commission_bps`/`slippage_bps`: commissions are the small, roughly-fixed part of
   transaction costs; slippage is the larger, liquidity-dependent part — both modeled as a
   simple bps-of-turnover charge (BSIC "Transaction Cost Modelling"; QuantStart).
+- `short_borrow_bps` (30bps/year): the stock-loan fee a short seller pays to borrow shares to
+  sell short -- 30bps is a typical "general collateral" easy-to-borrow rate for liquid large-cap
+  names (hard-to-borrow names run far higher, but this codebase has no per-symbol borrow-rate
+  data, so one flat rate is the documented simplification, same spirit as the flat
+  `commission_bps`/`slippage_bps`).
+
+Short-selling collateral (see `engine/backtest.py::apply_cost_model`): a short position
+requires posting `collateral_haircut` x its market value as collateral to the stock lender,
+funded first from this fund's own long exposure (up to 1.0x NAV -- the portion actually owned
+outright, not itself bought on margin) discounted by the same `collateral_haircut` symmetrically
+(assets posted as collateral aren't worth their full face value to a lender either), and only
+the residual shortfall draws the revolver -- same financing rate as long-side margin, so
+running short without enough collateral on hand costs exactly as much as running long on margin
+without enough cash. This is deliberately a *pooled* collateral model (all of the fund's own
+long exposure counts as one pool, no priority order between individual positions) rather than a
+per-position waterfall, since financing cost only depends on the net shortfall either way.
 
 TER (total expense ratio) is genuinely inconsistently defined across the industry — this
 project defines it explicitly as MER + realized trading expense ratio + realized financing
-expense ratio, all annualized as a % of average NAV. Documented rather than assumed.
+expense ratio + realized short-borrow expense ratio, all annualized as a % of average NAV.
+Documented rather than assumed.
 """
 
 from __future__ import annotations
@@ -37,6 +54,7 @@ class CostModel(BaseModel):
     financing_base_rate: float = 0.045
     financing_spread: float = 0.01
     collateral_haircut: float = 1.02
+    short_borrow_bps: float = 30.0
     use_historical_financing_rate: bool = True
     """When True (the default), `apply_cost_model` charges each day's actual historical
     FRED short rate instead of the flat `financing_base_rate` -- see the module docstring.
@@ -55,5 +73,6 @@ ZERO_COST = CostModel(
     financing_base_rate=0.0,
     financing_spread=0.0,
     collateral_haircut=1.0,
+    short_borrow_bps=0.0,
     use_historical_financing_rate=False,
 )

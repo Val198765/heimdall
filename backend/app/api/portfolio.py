@@ -11,7 +11,14 @@ from pydantic import BaseModel, model_validator
 
 from app.analytics.costs import CostModel
 from app.analytics.ex_post import compute_metrics
-from app.api.schemas import CostTotals, LeveragePoint, Metrics, build_leverage_series
+from app.api.schemas import (
+    BenchmarkComparison,
+    CostTotals,
+    LeveragePoint,
+    Metrics,
+    build_leverage_series,
+    compute_benchmark_comparisons,
+)
 from app.core.risk_free_rates import effective_risk_free_rate
 from app.core.settings_store import default_cost_model, load_settings
 from app.data.default_feed import default_feed
@@ -28,6 +35,7 @@ class SleeveInput(BaseModel):
     symbols: list[str] | None = None
     universe_index: str | None = None
     weight: float  # capital allocation to this sleeve; sleeves need not sum to 1 (gross leverage)
+    lookback_days: int = 0
 
     @model_validator(mode="after")
     def _exactly_one_universe_source(self) -> "SleeveInput":
@@ -42,6 +50,7 @@ class BlendRequest(BaseModel):
     start: date
     end: date
     cost_model: CostModel | None = None
+    compare_benchmark_symbols: list[str] = []
 
 
 class BlendSeriesPoint(BaseModel):
@@ -56,6 +65,12 @@ class SleevePoint(BaseModel):
     cum_return: float
 
 
+class BlendDiagnostics(BaseModel):
+    elapsed_seconds: float
+    empty_weight_days: int
+    effective_lookback_days: int
+
+
 class BlendResponse(BaseModel):
     ok: bool
     capital_allocation_leverage: float = 0.0  # sum(|sleeve weight|) — capital allocated, not trading exposure
@@ -65,6 +80,8 @@ class BlendResponse(BaseModel):
     net_metrics: Metrics | None = None
     cost_totals: CostTotals | None = None
     leverage_series: list[LeveragePoint] = []
+    additional_benchmarks: list[BenchmarkComparison] = []
+    diagnostics: BlendDiagnostics | None = None
     error: str | None = None
 
 
@@ -78,7 +95,7 @@ def run_portfolio_backtest(request: BlendRequest) -> BlendResponse:
     try:
         sleeve_results, benchmark_returns = compute_sleeve_returns(
             [
-                SleeveSpec(s.name, s.code, s.symbols, s.universe_index)
+                SleeveSpec(s.name, s.code, s.symbols, s.universe_index, s.lookback_days)
                 for s in request.sleeves
             ],
             request.benchmark_symbol,
@@ -95,12 +112,15 @@ def run_portfolio_backtest(request: BlendRequest) -> BlendResponse:
     weights = pd.Series({s.name: s.weight for s in request.sleeves})
     capital_allocation_leverage = float(weights.abs().sum())
 
-    blended_gross, blended_turnover, blended_leverage = blend_sleeves(sleeve_results, weights)
+    blended_gross, blended_turnover, blended_leverage, blended_long, blended_short = blend_sleeves(
+        sleeve_results, weights
+    )
     benchmark_returns = benchmark_returns.reindex(blended_gross.index).fillna(0)
 
     cost_model = request.cost_model or default_cost_model(settings)
     net_returns, nav, revolver_draw, cost_totals = apply_cost_model(
-        blended_gross, blended_turnover, blended_leverage, cost_model
+        blended_gross, blended_turnover, blended_leverage, cost_model,
+        long_exposure=blended_long, short_exposure=blended_short,
     )
 
     gross_cum = (1 + blended_gross).cumprod() - 1
@@ -128,6 +148,16 @@ def run_portfolio_backtest(request: BlendRequest) -> BlendResponse:
     gross_metrics = Metrics(**compute_metrics(blended_gross, benchmark_returns, risk_free))
     net_metrics = Metrics(**compute_metrics(net_returns, benchmark_returns, risk_free))
 
+    additional_benchmarks = compute_benchmark_comparisons(
+        default_feed, request.compare_benchmark_symbols, net_returns, risk_free
+    )
+
+    diagnostics = BlendDiagnostics(
+        elapsed_seconds=sum(r.elapsed_seconds for r in sleeve_results.values()),
+        empty_weight_days=sum(r.empty_weight_days for r in sleeve_results.values()),
+        effective_lookback_days=max((r.effective_lookback_days for r in sleeve_results.values()), default=0),
+    )
+
     return BlendResponse(
         ok=True,
         capital_allocation_leverage=capital_allocation_leverage,
@@ -137,4 +167,6 @@ def run_portfolio_backtest(request: BlendRequest) -> BlendResponse:
         net_metrics=net_metrics,
         cost_totals=CostTotals(**cost_totals),
         leverage_series=build_leverage_series(nav, blended_leverage, revolver_draw),
+        additional_benchmarks=additional_benchmarks,
+        diagnostics=diagnostics,
     )

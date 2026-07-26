@@ -6,6 +6,7 @@ import { FrontierChart, type FrontierPoint } from "../components/FrontierChart";
 import { MultiSeriesChart, type NamedSeries } from "../components/MultiSeriesChart";
 import { StatTile } from "../components/StatTile";
 import { StrategyPicker, type SavedStrategy } from "../components/StrategyPicker";
+import { SymbolTypeahead } from "../components/SymbolTypeahead";
 import { UniversePicker } from "../components/UniversePicker";
 import { WaterfallChart, type WaterfallItem } from "../components/WaterfallChart";
 
@@ -82,6 +83,7 @@ type LeveragePoint = { date: string; nav: number; leverage_ratio: number; revolv
 type SleeveFundamentalLaw = {
   information_coefficient: number | null;
   breadth: number | null;
+  effective_breadth: number | null;
   implied_information_ratio: number | null;
 };
 
@@ -286,11 +288,9 @@ export default function RiskPage() {
                     {sleeve.name}
                   </div>
                   {sleeve.mode === "symbols" ? (
-                    <input
-                      className="input"
+                    <SymbolTypeahead
                       value={sleeve.symbols}
-                      onChange={(e) => updateSleeve(sleeve.id, { symbols: e.target.value })}
-                      placeholder="Symbols, comma separated"
+                      onChange={(v) => updateSleeve(sleeve.id, { symbols: v })}
                     />
                   ) : (
                     <UniversePicker
@@ -531,6 +531,7 @@ export default function RiskPage() {
                     <th className="pb-1.5 pr-4">Sleeve</th>
                     <th className="pb-1.5 pr-4">Information Coefficient</th>
                     <th className="pb-1.5 pr-4">Breadth (bets/yr)</th>
+                    <th className="pb-1.5 pr-4">Effective Breadth</th>
                     <th className="pb-1.5">Implied IR (IC × √BR)</th>
                   </tr>
                 </thead>
@@ -544,6 +545,9 @@ export default function RiskPage() {
                       <td className="tabular py-1 pr-4" style={{ color: "var(--text-secondary)" }}>
                         {fl.breadth === null ? "—" : fl.breadth.toFixed(0)}
                       </td>
+                      <td className="tabular py-1 pr-4" style={{ color: "var(--text-secondary)" }}>
+                        {fl.effective_breadth === null ? "—" : fl.effective_breadth.toFixed(0)}
+                      </td>
                       <td className="tabular py-1" style={{ color: "var(--text-secondary)" }}>
                         {num(fl.implied_information_ratio)}
                       </td>
@@ -553,7 +557,10 @@ export default function RiskPage() {
               </table>
               <p className="mt-2 text-[11px]" style={{ color: "var(--text-muted)" }}>
                 IC is null for equal-weight in/out strategies — it needs differentiated conviction across
-                names, not just a binary decision, to correlate against subsequent returns.
+                names, not just a binary decision, to correlate against subsequent returns. Effective
+                breadth (Clarke/de Silva/Thorley) discounts the naive bet count for how serially
+                correlated each name&apos;s weight is across rebalances — a position held unchanged for
+                weeks counts as far fewer independent bets than the naive count assumes.
               </p>
             </div>
           )}

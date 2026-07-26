@@ -30,7 +30,15 @@ from datetime import date, datetime, timezone
 import norgatedata
 import pandas as pd
 
-from app.data.cache_feed import CACHE_DIR, MEMBERSHIP_DIR, PRICES_DIR, write_membership_cache, write_price_cache
+from app.data.cache_feed import (
+    CACHE_DIR,
+    MEMBERSHIP_DIR,
+    PRICES_DIR,
+    read_sector_map,
+    write_membership_cache,
+    write_price_cache,
+    write_sector_map,
+)
 from app.data.norgate_feed import NorgateFeed
 
 DEFAULT_START = "1970-01-01"
@@ -157,6 +165,40 @@ def sync_membership_incremental(index_symbol: str, watchlist: str, manifest: dic
     return merged
 
 
+def sync_classifications(symbols: list[str], manifest: dict, progress_every: int) -> None:
+    """GICS sector name per symbol (`norgatedata.classification_at_level`, scheme "GICS",
+    level 1 = Sector -- see docs/DATA.md) -- confirmed available per Norgate's API but not
+    synced anywhere until now. Refreshed rarely: sector membership changes are infrequent
+    (an occasional GICS reclassification), so this always does a full re-fetch for the given
+    symbols rather than an incremental/lookback window like prices. One bad symbol (delisted,
+    no classification on file, transient API error) is recorded and skipped, same as
+    `sync_symbol_price` -- never aborts the whole run."""
+    sector_map = read_sector_map()
+    errors = 0
+    for i, symbol in enumerate(symbols, start=1):
+        try:
+            sector = norgatedata.classification_at_level(symbol, "GICS", "Name", 1)
+        except Exception as exc:  # noqa: BLE001 - one bad symbol shouldn't abort the run
+            manifest.setdefault("classifications", {}).setdefault("errors", {})[symbol] = str(exc)
+            errors += 1
+            continue
+        if sector:
+            sector_map[symbol] = sector
+        if progress_every and i % progress_every == 0:
+            print(f"  ...{i}/{len(symbols)} ({len(sector_map)} classified, {errors} errors)")
+            write_sector_map(sector_map)
+
+    write_sector_map(sector_map)
+    manifest["classifications"] = manifest.get("classifications", {})
+    manifest["classifications"].update(
+        {
+            "symbol_count": len(sector_map),
+            "synced_at": datetime.now(timezone.utc).isoformat(),
+        }
+    )
+    print(f"  done: {len(sector_map)} symbols classified, {errors} errors")
+
+
 def sync_prices(
     symbols: list[str],
     end: date,
@@ -200,6 +242,14 @@ def main() -> None:
         help="Re-fetch this many days before a symbol's cached last date, to catch late corrections",
     )
     parser.add_argument("--full", action="store_true", help="Force full re-fetch, ignoring what's already cached")
+    parser.add_argument(
+        "--sync-classifications",
+        action="store_true",
+        help=(
+            "Sync GICS sector names (via norgatedata.classification_at_level) for --symbols, "
+            "or for every symbol currently in the price cache if --symbols isn't given"
+        ),
+    )
     parser.add_argument("--progress-every", type=int, default=200)
     args = parser.parse_args()
 
@@ -229,6 +279,14 @@ def main() -> None:
             frame = sync_membership_incremental(index_symbol, f"{index_symbol} Current & Past", manifest)
             print(f"  {index_symbol}: {len(frame.columns)} historical constituents cached")
             save_manifest(manifest)
+
+    if args.sync_classifications:
+        classification_symbols = list(args.symbols) if args.symbols else [
+            p.stem for p in PRICES_DIR.glob("*.parquet")
+        ]
+        print(f"Syncing GICS sector classifications for {len(classification_symbols)} symbols...")
+        sync_classifications(classification_symbols, manifest, args.progress_every)
+        save_manifest(manifest)
 
     save_manifest(manifest)
 

@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { apiDelete, apiGet, apiPost } from "@/lib/api";
 import { BacktestResultPanel, type BacktestResultShape } from "../components/BacktestResultPanel";
 import type { SavedStrategy } from "../components/StrategyPicker";
+import { SymbolTypeahead } from "../components/SymbolTypeahead";
 import { UniversePicker } from "../components/UniversePicker";
 
 const DEFAULT_CODE = `# on_rebalance receives a MarketSnapshot (as_of date, bars per symbol
@@ -31,6 +32,7 @@ export default function StrategiesPage() {
   const [symbols, setSymbols] = useState("AAPL,MSFT");
   const [universeIndex, setUniverseIndex] = useState("Dow Jones Industrial Average");
   const [benchmark, setBenchmark] = useState("SPY");
+  const [compareBenchmarks, setCompareBenchmarks] = useState("");
   const [start, setStart] = useState("2024-08-01");
   const [end, setEnd] = useState("2024-08-15");
   const [running, setRunning] = useState(false);
@@ -42,6 +44,7 @@ export default function StrategiesPage() {
   const [wholeShares, setWholeShares] = useState(false);
   const [minCashPct, setMinCashPct] = useState(0);
   const [maxGrossLeverage, setMaxGrossLeverage] = useState(1.0);
+  const [lookbackDays, setLookbackDays] = useState(0);
 
   const [strategyName, setStrategyName] = useState("");
   const [library, setLibrary] = useState<SavedStrategy[]>([]);
@@ -66,6 +69,7 @@ export default function StrategiesPage() {
         universe_index: universeMode === "index" ? universeIndex : null,
         start,
         end,
+        lookback_days: lookbackDays,
       });
       setResult(res);
     } catch (e) {
@@ -90,6 +94,8 @@ export default function StrategiesPage() {
         whole_shares: wholeShares,
         min_cash_pct: minCashPct / 100,
         max_gross_leverage: maxGrossLeverage,
+        lookback_days: lookbackDays,
+        compare_benchmark_symbols: compareBenchmarks.split(",").map((s) => s.trim()).filter(Boolean),
       });
       setBacktestResult(res);
     } catch (e) {
@@ -179,7 +185,7 @@ export default function StrategiesPage() {
             </div>
 
             {universeMode === "symbols" ? (
-              <input className="input" value={symbols} onChange={(e) => setSymbols(e.target.value)} placeholder="Symbols, comma separated" />
+              <SymbolTypeahead value={symbols} onChange={setSymbols} />
             ) : (
               <UniversePicker value={universeIndex} onChange={setUniverseIndex} />
             )}
@@ -190,6 +196,18 @@ export default function StrategiesPage() {
               <span className="panel-label mb-1 block">Benchmark</span>
               <input className="input" value={benchmark} onChange={(e) => setBenchmark(e.target.value)} />
             </label>
+            <label className="col-span-2 block">
+              <span className="panel-label mb-1 block">Compare against (optional, comma separated)</span>
+              <input
+                className="input"
+                placeholder="e.g. QQQ, IWM"
+                value={compareBenchmarks}
+                onChange={(e) => setCompareBenchmarks(e.target.value)}
+              />
+            </label>
+          </div>
+
+          <div className="mt-3 grid grid-cols-3 gap-2">
             <label className="block">
               <span className="panel-label mb-1 block">Start</span>
               <input type="date" className="input" value={start} onChange={(e) => setStart(e.target.value)} />
@@ -199,6 +217,19 @@ export default function StrategiesPage() {
               <input type="date" className="input" value={end} onChange={(e) => setEnd(e.target.value)} />
             </label>
           </div>
+
+          <label className="mt-2 block">
+            <span className="panel-label mb-1 block">Lookback buffer (calendar days)</span>
+            <input
+              type="number"
+              step="1"
+              min="0"
+              className="input"
+              value={lookbackDays}
+              onChange={(e) => setLookbackDays(parseInt(e.target.value, 10) || 0)}
+              title="Fetches extra price history before Start so a signal needing e.g. 273 days of lookback (a 12-1 momentum signal) has real data on day one instead of returning empty weights."
+            />
+          </label>
 
           <div className="mt-3 border-t pt-3" style={{ borderColor: "var(--border)" }}>
             <label className="flex items-center gap-2 text-[12px]" style={{ color: "var(--text-secondary)" }}>

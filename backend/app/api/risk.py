@@ -14,14 +14,27 @@ from pydantic import BaseModel, model_validator
 from app.analytics.costs import CostModel
 from app.analytics.ex_ante import forecast_tracking_error, forecast_var, shrinkage_covariance
 from app.analytics.ex_post import compute_metrics
-from app.analytics.fundamental_law import breadth, fundamental_law_ir, information_coefficient, transfer_coefficient
+from app.analytics.fundamental_law import (
+    breadth,
+    effective_breadth,
+    fundamental_law_ir,
+    information_coefficient,
+    transfer_coefficient,
+)
 from app.analytics.optimizer import (
     efficient_frontier,
     mean_variance_weights,
     portfolio_stats,
     risk_budgeted_weights,
 )
-from app.api.schemas import CostTotals, LeveragePoint, Metrics, build_leverage_series
+from app.api.schemas import (
+    BenchmarkComparison,
+    CostTotals,
+    LeveragePoint,
+    Metrics,
+    build_leverage_series,
+    compute_benchmark_comparisons,
+)
 from app.core.risk_free_rates import effective_risk_free_rate
 from app.core.settings_store import default_cost_model, load_settings
 from app.data.default_feed import default_feed
@@ -40,6 +53,7 @@ class SleeveBoundsInput(BaseModel):
     universe_index: str | None = None
     min_weight: float = 0.0
     max_weight: float = 1.0
+    lookback_days: int = 0
 
     @model_validator(mode="after")
     def _exactly_one_universe_source(self) -> "SleeveBoundsInput":
@@ -61,6 +75,7 @@ class OptimizeRequest(BaseModel):
     # aversion scalar.
     target_tracking_error: float | None = None
     cost_model: CostModel | None = None
+    compare_benchmark_symbols: list[str] = []
 
 
 class OptimizeSeriesPoint(BaseModel):
@@ -84,6 +99,7 @@ class SleeveFundamentalLaw(BaseModel):
 
     information_coefficient: float | None = None
     breadth: float | None = None
+    effective_breadth: float | None = None
     implied_information_ratio: float | None = None
 
 
@@ -103,6 +119,7 @@ class OptimizeResponse(BaseModel):
     cost_totals: CostTotals | None = None
     leverage_series: list[LeveragePoint] = []
     frontier: list[FrontierPoint] = []
+    additional_benchmarks: list[BenchmarkComparison] = []
     error: str | None = None
 
 
@@ -137,6 +154,7 @@ def _sleeve_fundamental_law(
         out[name] = SleeveFundamentalLaw(
             information_coefficient=ic,
             breadth=br,
+            effective_breadth=effective_breadth(result.weights_history),
             implied_information_ratio=fundamental_law_ir(ic, br, tc=1.0),
         )
     return out
@@ -152,7 +170,7 @@ def optimize_portfolio(request: OptimizeRequest) -> OptimizeResponse:
     try:
         sleeve_results, benchmark_returns = compute_sleeve_returns(
             [
-                SleeveSpec(s.name, s.code, s.symbols, s.universe_index)
+                SleeveSpec(s.name, s.code, s.symbols, s.universe_index, s.lookback_days)
                 for s in request.sleeves
             ],
             request.benchmark_symbol,
@@ -202,12 +220,15 @@ def optimize_portfolio(request: OptimizeRequest) -> OptimizeResponse:
     ex_ante_var95 = forecast_var(weights, ex_ante_cov, confidence=0.95)
     sleeve_fundamental_law = _sleeve_fundamental_law(sleeve_results, request.start, request.end)
 
-    blended_gross, blended_turnover, blended_leverage = blend_sleeves(sleeve_results, weights)
+    blended_gross, blended_turnover, blended_leverage, blended_long, blended_short = blend_sleeves(
+        sleeve_results, weights
+    )
     benchmark_returns = benchmark_returns.reindex(blended_gross.index).fillna(0)
 
     cost_model = request.cost_model or default_cost_model(settings)
     net_returns, nav, revolver_draw, cost_totals = apply_cost_model(
-        blended_gross, blended_turnover, blended_leverage, cost_model
+        blended_gross, blended_turnover, blended_leverage, cost_model,
+        long_exposure=blended_long, short_exposure=blended_short,
     )
 
     gross_cum = (1 + blended_gross).cumprod() - 1
@@ -228,6 +249,9 @@ def optimize_portfolio(request: OptimizeRequest) -> OptimizeResponse:
     gross_metrics = Metrics(**compute_metrics(blended_gross, benchmark_returns, risk_free))
     net_metrics = Metrics(**compute_metrics(net_returns, benchmark_returns, risk_free))
     frontier = efficient_frontier(mu, sample_cov, bounds, request.max_gross_leverage, n_points=12)
+    additional_benchmarks = compute_benchmark_comparisons(
+        default_feed, request.compare_benchmark_symbols, net_returns, risk_free
+    )
 
     return OptimizeResponse(
         ok=True,
@@ -252,4 +276,5 @@ def optimize_portfolio(request: OptimizeRequest) -> OptimizeResponse:
             )
             for p in frontier
         ],
+        additional_benchmarks=additional_benchmarks,
     )

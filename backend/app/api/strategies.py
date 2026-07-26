@@ -15,6 +15,7 @@ class RunStrategyRequest(BaseModel):
     universe_index: str | None = None
     start: date
     end: date
+    lookback_days: int = 0
 
     @model_validator(mode="after")
     def _exactly_one_universe_source(self) -> "RunStrategyRequest":
@@ -23,23 +24,41 @@ class RunStrategyRequest(BaseModel):
         return self
 
 
+class Diagnostics(BaseModel):
+    elapsed_seconds: float
+    total_rebalance_days: int
+    empty_weight_days: int
+    effective_lookback_days: int
+
+
 class RunStrategyResponse(BaseModel):
     ok: bool
     results: list[dict] = []
+    diagnostics: Diagnostics | None = None
     error: str | None = None
 
 
 @router.post("/run", response_model=RunStrategyResponse)
 def run_strategy(request: RunStrategyRequest) -> RunStrategyResponse:
     try:
-        results = run_strategy_code(
+        results, diag = run_strategy_code(
             request.code,
             default_feed,
             request.symbols,
             request.start,
             request.end,
             universe_index=request.universe_index,
+            lookback_days=request.lookback_days,
         )
     except StrategyRunError as exc:
         return RunStrategyResponse(ok=False, error=str(exc))
-    return RunStrategyResponse(ok=True, results=results)
+    return RunStrategyResponse(
+        ok=True,
+        results=results,
+        diagnostics=Diagnostics(
+            elapsed_seconds=diag.elapsed_seconds,
+            total_rebalance_days=diag.total_rebalance_days,
+            empty_weight_days=diag.empty_weight_days,
+            effective_lookback_days=diag.effective_lookback_days,
+        ),
+    )

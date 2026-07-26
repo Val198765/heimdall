@@ -1,13 +1,21 @@
 "use client";
 
-import { useState } from "react";
-import { apiPost } from "@/lib/api";
+import { useEffect, useState } from "react";
+import { apiDelete, apiGet, apiPost } from "@/lib/api";
 import { AllocationDial } from "../components/AllocationDial";
+import {
+  BacktestResultPanel,
+  type BacktestResultShape,
+  type BenchmarkComparison,
+  type CostTotals,
+  type Diagnostics,
+  type LeveragePoint,
+  type Metrics,
+} from "../components/BacktestResultPanel";
 import { MultiSeriesChart, type NamedSeries } from "../components/MultiSeriesChart";
-import { StatTile } from "../components/StatTile";
 import { StrategyPicker, type SavedStrategy } from "../components/StrategyPicker";
+import { SymbolTypeahead } from "../components/SymbolTypeahead";
 import { UniversePicker } from "../components/UniversePicker";
-import { WaterfallChart, type WaterfallItem } from "../components/WaterfallChart";
 
 const SLEEVE_COLORS = ["#3987e5", "#199e70", "#c98500", "#d55181", "#9085e9", "#e66767"];
 
@@ -48,27 +56,21 @@ const DEFAULT_SLEEVES: Sleeve[] = [
   },
 ];
 
-type Metrics = {
-  information_ratio: number | null;
-  tracking_error: number | null;
-  active_return_annualized: number | null;
-  hit_rate: number | null;
-  max_drawdown: number | null;
-  sharpe: number | null;
+type SavedPortfolioSleeve = {
+  name: string;
+  code: string;
+  symbols: string[] | null;
+  universe_index: string | null;
+  weight: number;
 };
 
-type CostTotals = {
-  total_commission: number;
-  total_slippage: number;
-  total_financing: number;
-  total_mer: number;
-  trading_expense_ratio_annualized: number;
-  financing_expense_ratio_annualized: number;
-  mer_realized_annualized: number;
-  total_expense_ratio_annualized: number;
+type SavedPortfolio = {
+  id: string;
+  name: string;
+  benchmark_symbol: string;
+  compare_benchmark_symbols: string[];
+  sleeves: SavedPortfolioSleeve[];
 };
-
-type LeveragePoint = { date: string; nav: number; leverage_ratio: number; revolver_draw: number };
 
 type BlendResponse = {
   ok: boolean;
@@ -79,29 +81,99 @@ type BlendResponse = {
   net_metrics: Metrics | null;
   cost_totals: CostTotals | null;
   leverage_series: LeveragePoint[];
+  additional_benchmarks?: BenchmarkComparison[];
+  diagnostics?: Diagnostics | null;
   error: string | null;
 };
 
-function pct(v: number | null | undefined, digits = 1): string {
-  if (v === null || v === undefined) return "—";
-  return `${(v * 100).toFixed(digits)}%`;
-}
-function num(v: number | null | undefined, digits = 2): string {
-  if (v === null || v === undefined) return "—";
-  return v.toFixed(digits);
-}
-function annualize(cumReturn: number, nDays: number): number {
-  const years = Math.max(nDays / 252, 1 / 252);
-  return Math.pow(1 + cumReturn, 1 / years) - 1;
+/** BacktestResultPanel expects `gross_cum_return`/`net_cum_return` (the single-strategy field
+ * names); a blend's series carries the same numbers under `blended_*` names since it's also
+ * tracking sleeve-count and per-sleeve series alongside. Remapped here rather than renaming
+ * either side, so each response shape stays named for what it actually is. */
+function toBacktestResultShape(result: BlendResponse): BacktestResultShape {
+  return {
+    ok: result.ok,
+    series: result.series.map((p) => ({
+      date: p.date,
+      gross_cum_return: p.blended_gross_cum_return,
+      net_cum_return: p.blended_net_cum_return,
+      benchmark_cum_return: p.benchmark_cum_return,
+    })),
+    gross_metrics: result.gross_metrics,
+    net_metrics: result.net_metrics,
+    cost_totals: result.cost_totals,
+    leverage_series: result.leverage_series,
+    additional_benchmarks: result.additional_benchmarks,
+    diagnostics: result.diagnostics,
+    error: result.error,
+  };
 }
 
 export default function PortfolioPage() {
   const [sleeves, setSleeves] = useState<Sleeve[]>(DEFAULT_SLEEVES);
   const [benchmark, setBenchmark] = useState("SPY");
+  const [compareBenchmarks, setCompareBenchmarks] = useState("");
   const [start, setStart] = useState("2024-08-01");
   const [end, setEnd] = useState("2024-09-15");
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<BlendResponse | null>(null);
+
+  const [portfolioName, setPortfolioName] = useState("");
+  const [portfolioLibrary, setPortfolioLibrary] = useState<SavedPortfolio[]>([]);
+  const [saveStatus, setSaveStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
+
+  const loadPortfolioLibrary = () => {
+    apiGet<SavedPortfolio[]>("/portfolio-library").then(setPortfolioLibrary).catch(() => setPortfolioLibrary([]));
+  };
+
+  useEffect(() => {
+    loadPortfolioLibrary();
+  }, []);
+
+  const savePortfolio = async () => {
+    if (!portfolioName.trim()) return;
+    setSaveStatus("saving");
+    try {
+      await apiPost("/portfolio-library", {
+        name: portfolioName.trim(),
+        benchmark_symbol: benchmark,
+        compare_benchmark_symbols: compareBenchmarks.split(",").map((s) => s.trim()).filter(Boolean),
+        sleeves: sleeves.map((s) => ({
+          name: s.name,
+          code: s.code,
+          symbols: s.mode === "symbols" ? s.symbols.split(",").map((x) => x.trim()).filter(Boolean) : null,
+          universe_index: s.mode === "index" ? s.universeIndex : null,
+          weight: s.weight,
+        })),
+      });
+      setSaveStatus("saved");
+      setPortfolioName("");
+      loadPortfolioLibrary();
+    } catch {
+      setSaveStatus("error");
+    }
+  };
+
+  const loadPortfolio = (p: SavedPortfolio) => {
+    setSleeves(
+      p.sleeves.map((s) => ({
+        id: crypto.randomUUID(),
+        name: s.name,
+        mode: s.universe_index ? "index" : "symbols",
+        symbols: (s.symbols ?? []).join(","),
+        universeIndex: s.universe_index ?? "",
+        code: s.code,
+        weight: s.weight,
+      }))
+    );
+    setBenchmark(p.benchmark_symbol);
+    setCompareBenchmarks(p.compare_benchmark_symbols.join(","));
+  };
+
+  const removePortfolio = async (id: string) => {
+    await apiDelete(`/portfolio-library/${id}`);
+    loadPortfolioLibrary();
+  };
 
   const updateSleeve = (id: string, patch: Partial<Sleeve>) => {
     setSleeves((prev) => prev.map((s) => (s.id === id ? { ...s, ...patch } : s)));
@@ -159,6 +231,7 @@ export default function PortfolioPage() {
         benchmark_symbol: benchmark,
         start,
         end,
+        compare_benchmark_symbols: compareBenchmarks.split(",").map((s) => s.trim()).filter(Boolean),
       });
       setResult(res);
     } catch (e) {
@@ -180,63 +253,14 @@ export default function PortfolioPage() {
 
   const capitalAllocationLeverage = sleeves.reduce((sum, s) => sum + Math.abs(s.weight), 0);
 
-  const chartSeries: NamedSeries[] = [];
-  if (result?.ok) {
-    chartSeries.push({
-      name: "Net (after costs)",
-      color: "#ffffff",
-      points: result.series.map((p) => ({ date: p.date, value: p.blended_net_cum_return })),
-    });
-    chartSeries.push({
-      name: "Gross",
-      color: "#3987e5",
-      points: result.series.map((p) => ({ date: p.date, value: p.blended_gross_cum_return })),
-    });
-    chartSeries.push({
-      name: `Benchmark (${benchmark})`,
-      color: "#d95926",
-      points: result.series.map((p) => ({ date: p.date, value: p.benchmark_cum_return })),
-    });
-  }
-
-  const waterfallItems: WaterfallItem[] =
-    result?.ok && result.cost_totals && result.series.length > 0
-      ? (() => {
-          const n = result.series.length;
-          const grossAnn = annualize(result.series[n - 1].blended_gross_cum_return, n);
-          const netAnn = annualize(result.series[n - 1].blended_net_cum_return, n);
-          const ct = result.cost_totals;
-          const items: WaterfallItem[] = [
-            { label: "Gross return (ann.)", value: grossAnn, tone: grossAnn >= 0 ? "good" : "bad" },
-            { label: "Trading costs", value: -ct.trading_expense_ratio_annualized, tone: "bad" },
-            { label: "Financing", value: -ct.financing_expense_ratio_annualized, tone: "bad" },
-            { label: "MER", value: -ct.mer_realized_annualized, tone: "bad" },
-            { label: "Net return (ann.)", value: netAnn, tone: netAnn >= 0 ? "good" : "bad" },
-          ];
-          return items;
-        })()
+  const sleeveComparisonSeries: NamedSeries[] =
+    result?.ok
+      ? Object.entries(result.sleeve_series).map(([name, points], i) => ({
+          name,
+          color: SLEEVE_COLORS[i % SLEEVE_COLORS.length],
+          points: points.map((p) => ({ date: p.date, value: p.cum_return })),
+        }))
       : [];
-
-  const leverageSeries: NamedSeries[] = result?.ok
-    ? [
-        {
-          name: "Leverage ratio",
-          color: "#c98500",
-          points: result.leverage_series.map((p) => ({ date: p.date, value: p.leverage_ratio })),
-        },
-      ]
-    : [];
-
-  const navDollarSeries: NamedSeries[] = result?.ok
-    ? [
-        { name: "NAV", color: "#3987e5", points: result.leverage_series.map((p) => ({ date: p.date, value: p.nav })) },
-        {
-          name: "Revolver drawn",
-          color: "#e66767",
-          points: result.leverage_series.map((p) => ({ date: p.date, value: p.revolver_draw })),
-        },
-      ]
-    : [];
 
   return (
     <div>
@@ -279,11 +303,9 @@ export default function PortfolioPage() {
                     onChange={(e) => updateSleeve(sleeve.id, { name: e.target.value })}
                   />
                   {sleeve.mode === "symbols" ? (
-                    <input
-                      className="input"
+                    <SymbolTypeahead
                       value={sleeve.symbols}
-                      onChange={(e) => updateSleeve(sleeve.id, { symbols: e.target.value })}
-                      placeholder="Symbols, comma separated"
+                      onChange={(v) => updateSleeve(sleeve.id, { symbols: v })}
                     />
                   ) : (
                     <UniversePicker
@@ -337,50 +359,77 @@ export default function PortfolioPage() {
               <input type="date" className="input" value={end} onChange={(e) => setEnd(e.target.value)} />
             </label>
           </div>
+          <label className="mt-2 block">
+            <span className="panel-label mb-1 block">Compare against (optional, comma separated)</span>
+            <input
+              className="input"
+              placeholder="e.g. QQQ, IWM"
+              value={compareBenchmarks}
+              onChange={(e) => setCompareBenchmarks(e.target.value)}
+            />
+          </label>
 
           <button onClick={run} disabled={running} className="btn-primary mt-3">
             {running ? "Running…" : "Run blend"}
           </button>
+
+          <div className="mt-4 border-t pt-3" style={{ borderColor: "var(--border)" }}>
+            <div className="panel-label mb-2">Save this blend</div>
+            <div className="flex gap-2">
+              <input
+                className="input flex-1"
+                placeholder="Portfolio name"
+                value={portfolioName}
+                onChange={(e) => setPortfolioName(e.target.value)}
+              />
+              <button onClick={savePortfolio} className="btn-primary" disabled={saveStatus === "saving"}>
+                Save
+              </button>
+            </div>
+            {saveStatus === "saved" && <p className="mt-1 text-[11px]" style={{ color: "var(--status-good)" }}>Saved</p>}
+            {saveStatus === "error" && <p className="mt-1 text-[11px]" style={{ color: "var(--status-critical)" }}>Failed to save</p>}
+
+            {portfolioLibrary.length > 0 && (
+              <div className="mt-3 grid gap-1">
+                {portfolioLibrary.map((p) => (
+                  <div
+                    key={p.id}
+                    className="flex items-center justify-between gap-2 rounded px-2 py-1.5 text-[12px]"
+                    style={{ background: "var(--panel-raised)" }}
+                  >
+                    <button onClick={() => loadPortfolio(p)} className="flex-1 text-left" style={{ color: "var(--text-primary)" }}>
+                      {p.name}
+                      <span className="tabular ml-2 text-[10.5px]" style={{ color: "var(--text-muted)" }}>
+                        {p.sleeves.length} sleeve{p.sleeves.length === 1 ? "" : "s"} · {p.benchmark_symbol}
+                      </span>
+                    </button>
+                    <button onClick={() => removePortfolio(p.id)} className="text-[11px]" style={{ color: "var(--status-critical)" }}>
+                      Delete
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
 
         <div className="panel p-4">
-          <div className="panel-label mb-3">Blended vs Benchmark</div>
+          <div className="panel-label mb-3">Sleeves vs Blended vs Benchmark</div>
           {!result && <p className="text-[12px]" style={{ color: "var(--text-muted)" }}>No run yet.</p>}
           {result && !result.ok && (
             <p className="whitespace-pre-wrap text-[12px]" style={{ color: "var(--status-critical)" }}>
               {result.error}
             </p>
           )}
-          {result && result.ok && <MultiSeriesChart series={chartSeries} height={220} />}
+          {result && result.ok && sleeveComparisonSeries.length > 0 && (
+            <MultiSeriesChart series={sleeveComparisonSeries} height={220} />
+          )}
         </div>
       </div>
 
       {result?.ok && (
-        <div className="mt-4 grid gap-4 lg:grid-cols-2">
-          <div className="panel p-4">
-            <div className="panel-label mb-4">Cost Waterfall (annualized)</div>
-            <WaterfallChart items={waterfallItems} />
-          </div>
-          <div className="panel p-4">
-            <div className="panel-label mb-3">NAV &amp; Revolver Draw</div>
-            <MultiSeriesChart series={navDollarSeries} height={140} valueFormat="dollar" />
-            <div className="panel-label mb-3 mt-4">Leverage Ratio</div>
-            <MultiSeriesChart series={leverageSeries} height={100} valueFormat="number" />
-          </div>
-        </div>
-      )}
-
-      {result?.ok && result.gross_metrics && result.net_metrics && (
         <div className="panel mt-4 p-4">
-          <div className="panel-label mb-4">Ex Post Analytics — Net of Costs</div>
-          <div className="grid grid-cols-3 gap-6 sm:grid-cols-6">
-            <StatTile label="Information Ratio" value={num(result.net_metrics.information_ratio)} />
-            <StatTile label="Tracking Error" value={pct(result.net_metrics.tracking_error)} />
-            <StatTile label="Active Return (ann.)" value={pct(result.net_metrics.active_return_annualized)} />
-            <StatTile label="Hit Rate" value={pct(result.net_metrics.hit_rate)} />
-            <StatTile label="Max Drawdown" value={pct(result.net_metrics.max_drawdown)} tone="bad" />
-            <StatTile label="Sharpe" value={num(result.net_metrics.sharpe)} />
-          </div>
+          <BacktestResultPanel result={toBacktestResultShape(result)} benchmarkLabel={`Benchmark (${benchmark})`} />
         </div>
       )}
     </div>

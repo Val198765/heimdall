@@ -27,6 +27,16 @@ type RunResult = {
 type UniverseMode = "symbols" | "index";
 type OutputMode = "weights" | "backtest";
 
+type BacktestJobStatus = {
+  status: "running" | "done" | "error";
+  completed: number;
+  total: number;
+  result: BacktestResultShape | null;
+  error: string | null;
+};
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 export default function StrategiesPage() {
   const [code, setCode] = useState(DEFAULT_CODE);
   const [universeMode, setUniverseMode] = useState<UniverseMode>("symbols");
@@ -41,6 +51,7 @@ export default function StrategiesPage() {
 
   const [backtestRunning, setBacktestRunning] = useState(false);
   const [backtestResult, setBacktestResult] = useState<BacktestResultShape | null>(null);
+  const [backtestProgress, setBacktestProgress] = useState<{ completed: number; total: number } | null>(null);
   const [outputMode, setOutputMode] = useState<OutputMode>("weights");
   const [wholeShares, setWholeShares] = useState(false);
   const [minCashPct, setMinCashPct] = useState(0);
@@ -85,9 +96,10 @@ export default function StrategiesPage() {
   const runBacktest = async () => {
     setBacktestRunning(true);
     setBacktestResult(null);
+    setBacktestProgress(null);
     setOutputMode("backtest");
     try {
-      const res = await apiPost<BacktestResultShape>("/backtest/run", {
+      const { job_id } = await apiPost<{ job_id: string }>("/backtest/run/start", {
         code,
         symbols: universeMode === "symbols" ? symbols.split(",").map((s) => s.trim()).filter(Boolean) : null,
         universe_index: universeMode === "index" ? universeIndex : null,
@@ -101,11 +113,36 @@ export default function StrategiesPage() {
         compare_benchmark_symbols: compareBenchmarks.split(",").map((s) => s.trim()).filter(Boolean),
         enforce_membership_eligibility: universeMode === "index" ? enforceMembershipEligibility : false,
       });
-      setBacktestResult(res);
+
+      // Poll the job instead of holding one long request open -- a full S&P 500 daily-rebalance
+      // run can take a while, and this way the UI can show real per-day progress.
+      for (;;) {
+        const status = await apiGet<BacktestJobStatus>(`/backtest/run/${job_id}`);
+        if (status.status === "running") {
+          setBacktestProgress({ completed: status.completed, total: status.total });
+          await sleep(400);
+          continue;
+        }
+        if (status.status === "done" && status.result) {
+          setBacktestResult(status.result);
+        } else {
+          setBacktestResult({
+            ok: false,
+            series: [],
+            gross_metrics: null,
+            net_metrics: null,
+            cost_totals: null,
+            leverage_series: [],
+            error: status.error ?? "Backtest failed.",
+          });
+        }
+        break;
+      }
     } catch (e) {
       setBacktestResult({ ok: false, series: [], gross_metrics: null, net_metrics: null, cost_totals: null, leverage_series: [], error: String(e) });
     } finally {
       setBacktestRunning(false);
+      setBacktestProgress(null);
     }
   };
 
@@ -286,6 +323,27 @@ export default function StrategiesPage() {
               {backtestRunning ? "Backtesting…" : "Run backtest"}
             </button>
           </div>
+          {backtestRunning && (
+            <div className="mt-2">
+              <div className="h-1.5 w-full overflow-hidden rounded-full" style={{ background: "var(--panel-raised)" }}>
+                <div
+                  className="h-full rounded-full transition-all"
+                  style={{
+                    background: "var(--series-1)",
+                    width:
+                      backtestProgress && backtestProgress.total > 0
+                        ? `${Math.min(100, (backtestProgress.completed / backtestProgress.total) * 100)}%`
+                        : "8%",
+                  }}
+                />
+              </div>
+              <p className="mt-1 text-[11px] tabular" style={{ color: "var(--text-muted)" }}>
+                {backtestProgress && backtestProgress.total > 0
+                  ? `${backtestProgress.completed.toLocaleString()} / ${backtestProgress.total.toLocaleString()} rebalance days (${Math.round((backtestProgress.completed / backtestProgress.total) * 100)}%)`
+                  : "Starting…"}
+              </p>
+            </div>
+          )}
 
           <div className="mt-3 flex items-center gap-2 border-t pt-3" style={{ borderColor: "var(--border)" }}>
             <input

@@ -18,6 +18,7 @@ behind its defaults.
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 
@@ -114,6 +115,7 @@ class BacktestEngine:
         lookback_days: int = 0,
         data_cache: dict | None = None,
         enforce_membership_eligibility: bool = False,
+        progress_cb: Callable[[int, int], None] | None = None,
     ) -> BacktestResult:
         """Runs `strategy` over [start, end], asking it for new weights on each rebalance day
         per `rebalance_frequency` ("daily" | "weekly" | "monthly" -- see
@@ -248,7 +250,10 @@ class BacktestEngine:
         # calculation (turnover, leverage, exposure, gross returns) is done afterward as
         # vectorized pandas ops over the full weights matrix, instead of a Python dict-diff
         # and dot-product per trading day (see below).
+        total_signal_days = len(trading_days) - 2
         for i, signal_day in enumerate(trading_days[:-2]):
+            if progress_cb is not None:
+                progress_cb(i, total_signal_days)
             if signal_day in rebalance_days:
                 if universe_index is not None:
                     if membership_frame is not None:
@@ -289,6 +294,9 @@ class BacktestEngine:
                     prev_weights = weights
 
                 weights_rows[signal_day] = weights
+
+        if progress_cb is not None:
+            progress_cb(total_signal_days, total_signal_days)
 
         empty_weight_days = sum(1 for w in weights_rows.values() if not w)
         if weights_rows and empty_weight_days == len(weights_rows):

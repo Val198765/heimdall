@@ -1,0 +1,303 @@
+# Engine issues: performance & correctness audit
+
+Working log for a diagnostics pass across backtesting, weights generation, portfolio layering,
+optimization, and charting -- triggered by the L/S momentum strategy feeling slow, then widened
+to "why is everything still kind of slow" and "why is the Walk-Forward efficient frontier always
+a straight line." This is a **findings log to act on later**, not a changelog of finished work --
+see [ROADMAP.md](ROADMAP.md) for what's already shipped.
+
+All findings below were reproduced against the running app (curl against a locally-started
+backend instance), not just read from source -- numbers are real measurements, not estimates,
+except where marked "not yet measured."
+
+---
+
+## 0. Already fixed this session
+
+- **Backtest progress bar**: `POST /backtest/run/start` + `GET /backtest/run/{job_id}` (backend
+  job runner in `backend/app/core/jobs.py`) so the Strategy Console's "Run backtest" shows a real
+  per-day progress bar instead of blocking on one long request with zero feedback. Only wired
+  into the Strategy Console so far -- see §2's punch list item about extending this to Portfolio
+  Builder and Risk & Optimization, which still block silently.
+- **Short-lookback L/S strategy** (§1): added so the sleeve-blending/layering engine can
+  actually be exercised end to end in this environment (see §1 for why the existing L/S 12-1
+  strategies can't produce any weights here at all right now).
+
+## 1. Short-lookback L/S strategy
+
+**Why needed**: this account's cached price history only goes back to ~2024-07-25 (see
+[DATA.md](DATA.md)). The existing L/S 12-1 Momentum strategies (S&P 100/500) need `WARMUP_DAYS =
+400` (~273 trading days) of lookback before they compute a single real score -- confirmed by
+running them here: every rebalance day returns empty weights, and the engine raises "Strategy
+returned empty weights on every rebalance day." Not a bug, a data-window limit -- but it means
+those two strategies are currently useless for testing anything downstream of weights (layering,
+optimization, walk-forward) in this environment.
+
+**What was added**: `L/S 20-1 Momentum (Dow, short lookback)` in the strategy library
+(`backend/data/strategies.json`, id `32919d35f298460aa35c9218561b085c`) -- same dollar-neutral
+long-top-decile/short-bottom-decile construction as the 12-1 strategies, but `LOOKBACK_DAYS = 20,
+SKIP_DAYS = 1, DECILE = 0.20`, `WARMUP_DAYS = 40`, over the Dow (30 names, so a decile is 6
+longs/6 shorts) instead of S&P 100/500. Verified: produces real (non-empty) weights on 210 of 216
+rebalance days over 2024-08-15 -> 2025-06-30, runs in 0.41s standalone, and was confirmed working
+inside `/portfolio/backtest` (blended with the Low-Volatility Anomaly sleeve) too.
+
+## 2. Backtest / weights-generation diagnostics
+
+**Confirmed root cause of "L/S momentum feels slow"** (already fixed with the progress bar, but
+worth restating precisely): `on_rebalance` for L/S 12-1 Momentum is a pure-Python
+`for symbol in snapshot.bars` loop, called once per trading day under the default
+`rebalance_frequency: "daily"`. This is O(days x symbols) interpreted Python and can't be
+vectorized away in general, since strategy code is arbitrary user-supplied Python the engine has
+no way to rewrite. The engine's own data-fetch and post-processing (turnover, leverage, returns)
+are already fully vectorized pandas (`backend/app/engine/backtest.py:214-236`) -- the cost is
+specifically each strategy's own loop body.
+
+**New finding: strategy compute cost varies 15-45x by coding style, independent of universe
+size.** Measured on identical inputs (216 trading days, `/backtest/run`, `elapsed_seconds` from
+the engine's own diagnostics, not wall clock):
+
+| Strategy | Universe | Per-day work | `elapsed_seconds` |
+|---|---|---|---|
+| Equal-weight (`.keys()` only, no bar reads) | S&P 100 (100 syms) | none | 0.16s |
+| L/S 20-1 Momentum | Dow (30 syms) | 2x `.iloc[scalar]` per symbol | 0.41s |
+| Low-Volatility Anomaly | S&P 100 (100 syms) | `.tail().pct_change().dropna().std()` per symbol | **7.32s** |
+
+The Low-Volatility strategy is ~3.3x the universe size of the Dow momentum strategy but ~18x the
+runtime. The difference isn't universe size -- it's that each symbol's per-day scoring chains
+4-5 separate pandas method calls (`tail`, `pct_change`, `dropna`, `std`), each of which pays
+fixed per-call overhead (Series construction, index alignment) regardless of how little data it's
+operating on, versus the momentum strategy's two bare `.iloc[scalar]` lookups. RSI(14) and
+MACD(12,26,9) (both use `.ewm(...).mean()`, chained twice) are very likely in the same expensive
+tier -- not yet measured directly, but same shape of per-symbol code.
+**Practical implication**: a strategy author rewriting a rolling-window calc from chained pandas
+methods to raw numpy (e.g. `np.diff`/manual mean instead of `.pct_change().std()`) would very
+likely see a 5-10x speedup with zero behavior change. Worth adding as guidance in the Strategy
+Console UI (a tip near the code editor) rather than an engine change, since the engine can't
+rewrite arbitrary user code for them.
+
+**New finding: `/backtest/run`'s response-building re-fetches all price data a second time.**
+`compute_sector_attribution` (`backend/app/api/schemas.py:131-175`, called from
+`backend/app/api/backtest.py:138`) calls `get_eod_bars_bulk(feed, symbols, start, end)`
+independently of the engine's own bulk fetch inside `BacktestEngine.run` -- i.e. every
+`/backtest/run` (and now `/backtest/run/start`) request does the full-universe DuckDB bulk scan
+**twice**, once inside the engine and once again to build sector attribution. For a fixed
+`symbols` list backtest this is a wasted second scan; for a `universe_index` backtest it's a
+wasted second scan of however many hundreds of symbols that index has. `BacktestEngine.run`
+already supports a `data_cache` dict specifically to avoid this pattern (used by
+`engine/sleeves.py` for multi-sleeve runs) -- `_run_backtest` in `api/backtest.py` just doesn't
+pass one through to also seed `compute_sector_attribution`.
+**Fix direction**: thread a shared `data_cache` from `engine.run()` through to
+`compute_sector_attribution`, or have `compute_sector_attribution` accept the already-fetched
+`bars_by_symbol` from the `BacktestResult` instead of re-fetching. Moderate effort (touches the
+`BacktestResult` shape or the cache-passing plumbing), clean win (halves the I/O for every
+`universe_index` backtest).
+
+**Smaller finding**: `/backtest/run`'s `series` list comprehension does
+`gross_cum.loc[d]`/`net_cum.loc[d]`/`benchmark_cum.loc[d]` -- three label-based lookups per day
+(`backend/app/api/backtest.py:120-128`) -- the same anti-pattern `precompute_slice_positions`
+was written to eliminate inside the engine itself (see `engine/strategy.py`'s docstring: "profiling
+showed it as the dominant cost... at scale"). Cheap at 216 days (not measurable above noise
+here), but would show up on a multi-year daily backtest. Same fix pattern as before: zip the
+three series' `.to_numpy()` arrays with the shared date index instead of three per-day `.loc`
+calls.
+
+## 3. Portfolio layering / blending engine diagnostics
+
+`engine/sleeves.py::compute_sleeve_returns` runs each sleeve **sequentially** in a plain
+`for sleeve in sleeves` loop (line 59), sharing one `data_cache` for sleeves on the same
+universe/window. Confirmed this is not itself a bug -- the 8.07s wall time measured for a
+2-sleeve `/portfolio/backtest` (Dow L/S momentum + S&P 100 Low-Vol) decomposes almost exactly
+into the sum of each sleeve's own standalone cost (0.41s + 7.32s ~= 7.73s, vs. 8.07s measured
+wall time including HTTP overhead) -- i.e. the blending math itself (`blend_sleeves`, fully
+vectorized pandas) adds negligible cost. **The real cost is just "however slow the slowest
+sleeve's strategy code is," summed across every sleeve, run one at a time.**
+
+**Punch-list item**: sleeves are independent (each has its own universe/benchmark/window) and
+could run in parallel -- e.g. a `ThreadPoolExecutor` per sleeve. Won't help a *single*
+Python-bound sleeve's own loop (GIL-bound pure-Python bytecode doesn't parallelize across
+threads), but would help wall-clock time when N sleeves are blended together, since one slow
+sleeve's engine.run() no longer blocks the others from starting. True parallelism would need
+multiprocessing (process-per-sleeve), which adds serialization overhead for the returned
+DataFrames/Series -- worth prototyping before committing, not a slam-dunk win.
+
+**Bigger, more actionable gap**: unlike `/backtest/run` (now job-polling + progress bar, §0),
+`/portfolio/backtest` and `/risk/optimize` are both still fully synchronous, single-request
+endpoints with **zero progress feedback** -- and per the measurement above, a multi-sleeve blend
+is often *slower* than a single strategy backtest (it's the sum of every sleeve's cost). This is
+very likely what "still pretty slow" refers to now that the Strategy Console has a progress bar.
+**Fix direction**: apply the exact same job/poll pattern (`backend/app/core/jobs.py` already
+built, engine-agnostic) to `POST /portfolio/backtest` and `POST /risk/optimize`, with the
+progress callback reporting "sleeve i of N" instead of "day i of N" (coarser granularity, but
+still real feedback instead of a spinner with no information).
+
+## 4. Optimization engine diagnostics
+
+- `/risk/optimize` internally calls `compute_sleeve_returns` (§3's sequential-sleeve cost
+  applies here too, plus this endpoint always does at least one more `mean_variance_weights`
+  solve for the actual allocation and 12 more for the frontier sweep -- see §6) and, with
+  `run_resampling=True`, `resampled_frontier` (`analytics/optimizer.py:169-208`) does
+  `n_resamples` (default from the request, docstring says designed around ~500) **sequential**
+  `scipy.optimize.minimize` (SLSQP) solves in a plain Python `for i in range(n_resamples)` loop.
+  This is explicitly documented as off-by-default and "not a heavy background job... for the
+  sleeve counts this terminal actually runs with" -- true for a handful of sleeves, but it's
+  still synchronous inside the same request that already pays the §3 sequential-sleeve cost, so
+  the two compound. Not yet measured standalone (needs a real multi-sleeve request with
+  `run_resampling=True` timed in isolation) -- flagged for follow-up rather than guessed at.
+- No redundant re-fetch equivalent to §2's `compute_sector_attribution` finding was found in the
+  risk/optimize path -- `compute_benchmark_comparisons` only fetches `compare_benchmark_symbols`
+  (typically 0-3 extra symbols), not the full sleeve universes again.
+
+## 5. Frontend charting diagnostics
+
+`buildChartSeries(result, benchmarkLabel)` (`frontend/src/app/components/BacktestResultPanel.tsx:235`)
+is called **inline in JSX** (`<MultiSeriesChart series={buildChartSeries(result, benchmarkLabel)} .../>`,
+line 314) on every render of `BacktestResultPanel`, building 3 brand-new arrays (mapping the full
+`result.series` three times) every time, with no memoization. `MultiSeriesChart`'s data-sync
+`useEffect` depends on that `series` prop by reference (`frontend/src/app/components/MultiSeriesChart.tsx:103`),
+so a new array reference -- which this always is -- makes it tear down and rebuild every
+`lightweight-charts` line series (`removeSeries` + `addSeries` + `setData` per series) on every
+parent re-render, even ones with nothing to do with the chart (e.g. typing in the strategy-name
+save field, or the new progress-bar's `setBacktestProgress` ticks while a *different* backtest is
+running elsewhere on the page). Not catastrophic at hundreds of points, but pure waste, and would
+compound on longer multi-year series.
+**Fix**: `const chartSeries = useMemo(() => buildChartSeries(result, benchmarkLabel), [result, benchmarkLabel])`
+in `BacktestResultPanel`, same treatment for the `navDollarSeries` prop passed to the second
+`MultiSeriesChart` a few lines below. Small, low-risk fix.
+
+No other charting bottleneck found -- `MultiSeriesChart` itself delegates to `lightweight-charts`
+(a canvas-based library built for large financial series), and `FrontierChart.tsx` is a plain SVG
+polyline over at most 12 points (see §6 for why those 12 points themselves are the actual
+problem, not how they're drawn).
+
+## 6. Walk-Forward efficient frontier: why it's always a straight line
+
+**Root cause found and confirmed empirically -- this is a real formulation gap, not a display
+bug.** `analytics/optimizer.py::mean_variance_weights` solves
+`maximize mu.w - risk_aversion * w'Sigma w` subject to per-sleeve box bounds and **only an
+inequality** gross-leverage cap (`sum(|w|) <= max_gross_leverage`) -- there is no full-investment
+*equality* constraint (`sum(w) == 1` or similar). For this objective, whenever the box/leverage
+bounds aren't actively binding, the unconstrained-interior optimum is
+`w* = (1 / (2 * risk_aversion)) * Sigma^-1 * mu` -- **always a scalar multiple of the same fixed
+direction vector**, for every value of `risk_aversion`. Since portfolio return and volatility are
+both linear/quadratic-homogeneous in a scalar multiple of a fixed `w`
+(`return(t*w) = t*return(w)`, `vol(t*w) = t*vol(w)`), sweeping `risk_aversion` in
+`efficient_frontier()` (`analytics/optimizer.py:211-233`, 12 points via `np.geomspace(0.1, 50,
+12)`) just traces the *same ray from the origin* at different distances from it -- a straight
+line by construction, for any number of sleeves, regardless of their correlation.
+
+**Confirmed with two independent test cases**, computing `expected_return / volatility` for
+every frontier point (a constant ratio is the exact straight-line-through-origin signature):
+
+- Default demo sleeves (`Mega-cap tech EW` = AAPL+MSFT equal-weight, `AAPL only`) -- these two
+  happen to be highly correlated (AAPL is in both), which was my first hypothesis, but:
+- Two genuinely different, much-less-correlated sleeves (Dow L/S momentum vs. S&P 100 Low-Vol
+  Anomaly, allowing shorting on one side) -- **identical result**: ratio = 0.1391 at every one of
+  the 12 frontier points, from `risk_aversion = 0.1` through `50.0`.
+
+The first four points in both tests are also literally identical to each other (same volatility,
+same return) -- that's the *leverage cap binding*: at low `risk_aversion` the objective wants
+more gross exposure than `max_gross_leverage` allows in the optimal direction, so several
+consecutive `risk_aversion` values all clip to the same leverage-capped point before the
+unconstrained interior solution's magnitude drops back under the cap. So today's frontier is, at
+best, two straight segments (a flat plateau where leverage binds, then a ray through the origin
+once it doesn't) -- never the smooth curve a classical Markowitz frontier is supposed to be.
+
+**Why the classical frontier curves and this one doesn't**: the textbook efficient frontier
+imposes `sum(w) == 1` (fully invested, no cash) as an *equality*, which breaks the
+scale-invariance above -- reallocating between assets at a fixed total investment genuinely
+changes the risk/return trade-off shape (hyperbola in `(vol, return)` space, a straight line only
+in the degenerate case of perfectly correlated assets). This codebase's leverage cap is
+deliberately an inequality (documented rationale: a sleeve mix need not sum to 1, supports
+gross leverage/cash) but that same flexibility is exactly what collapses the frontier to a ray.
+
+**Fix directions** (tradeoffs, not a decision made here):
+1. Add a `sum(w) == max_gross_leverage` equality option to `mean_variance_weights` (mirroring
+   what `min_variance_weights` already does at line 85) specifically for frontier-tracing calls,
+   while leaving the inequality-only version for the actual "solve me one allocation" use case
+   where cash/leverage flexibility is a real, wanted feature. This is the most faithful fix (a
+   real curve) but means the frontier's own constraint set no longer exactly matches what
+   `/risk/optimize` actually solves for -- worth flagging clearly in the UI if done.
+2. Sweep something other than `risk_aversion` that actually breaks the scale-invariance directly
+   -- e.g. trace the frontier by fixing a target volatility and maximizing return subject to that
+   (closer to what `risk_budgeted_weights`/`target_volatility` mode already does) at several
+   volatility levels between 0 and what the leverage cap allows, rather than sweeping
+   `risk_aversion` at all. Reframes `efficient_frontier()` around the risk-budgeted objective
+   instead of the legacy risk-aversion one.
+3. At minimum, label the current chart honestly (e.g. "risk-aversion sweep, not a
+   full-investment Markowitz frontier") so it's not read as showing curvature that isn't there
+   for a fundamental, not incidental, reason.
+
+## 7. Idea: per-strategy-parameter optimization through Walk-Forward
+
+**What**: today Walk-Forward (`analytics/walk_forward.py`) re-solves *sleeve allocation weights*
+on each rolling training window, holding each sleeve's own strategy code fixed throughout. A
+natural extension: let a sleeve's strategy declare tunable parameters (e.g. the L/S momentum
+strategies' `LOOKBACK_DAYS`/`SKIP_DAYS`/`DECILE`, or MACD's `FAST`/`SLOW`/`SIGNAL`) and have
+Walk-Forward search over a parameter grid *within* each training window -- picking the
+best-in-sample parameter set, then scoring that choice out-of-sample on the following test
+window, same no-lookahead discipline the sleeve-weight walk-forward already enforces.
+
+**Why**: this is the standard defense against overfitting a strategy's own parameters (not just
+its capital allocation) -- picking `LOOKBACK_DAYS = 252` once by eyeballing the full backtest
+window is exactly the kind of single-point-estimate decision walk-forward already exists to
+stress-test for sleeve weights. Extending the same discipline to strategy parameters closes an
+obvious gap: right now a strategy's parameters are chosen once, outside the walk-forward loop
+entirely, and never re-validated as the window rolls.
+
+**Sketch of a plan** (not scoped in detail -- this is a "worth doing later" note, not a design):
+- A strategy would need to declare its tunable parameters in a structured way the engine can
+  read and override per-run, rather than as hardcoded constants inside the `on_rebalance` code
+  string (e.g. a `PARAMS = {"LOOKBACK_DAYS": [126, 189, 252], "SKIP_DAYS": [10, 21, 30]}` grid
+  declared alongside `WARMUP_DAYS`, with the engine substituting a value into the executed code
+  namespace before compiling -- similar mechanism to how `WARMUP_DAYS` is already parsed out of
+  the code string today, see `engine/runner.py::compile_on_rebalance`).
+- Per training window: run a small backtest per grid combination (this is the expensive part --
+  a 3x3 grid is 9x the backtest cost per window, which compounds with however many walk-forward
+  windows there are; needs the same job/progress-bar treatment as §3's punch-list item, probably
+  more urgently, since this is a multiplicative cost increase over what's already sometimes
+  slow), pick the best in-sample Sharpe (or whatever objective), lock that parameter set, then
+  score it on the test window exactly as sleeve-weight walk-forward does today.
+- Report both per-segment chosen parameters and per-segment out-of-sample performance, so a user
+  can see whether the "best" parameters are stable across windows (a good sign) or bouncing
+  around every window (a sign the strategy is overfitting its own parameter space, not just its
+  allocation).
+
+**Cost/complexity flag, stated plainly**: this is meaningfully more compute than anything else in
+this document -- grid size x window count x per-window backtest cost -- and probably the
+single best candidate for genuinely needing a background job with real progress reporting rather
+than a "nice to have" one. Worth sequencing *after* the job/progress-bar pattern is extended to
+Portfolio Builder and Risk & Optimization (§3), so this feature can reuse that infrastructure
+instead of needing its own.
+
+---
+
+## Prioritized punch list
+
+Roughly ordered by (impact so far measured) / (effort to fix), not by section order:
+
+1. **Extend the job/progress-bar pattern to `/portfolio/backtest` and `/risk/optimize`** (§3).
+   Reuses `backend/app/core/jobs.py` as-is. Highest-confidence "still feels slow" fix, since
+   multi-sleeve blends are frequently slower than a single strategy backtest and currently give
+   zero feedback.
+2. **Fix the efficient frontier's straight-line-by-construction issue** (§6). Root cause is
+   fully diagnosed and confirmed with two independent test cases; three fix directions sketched,
+   none implemented yet -- needs a product decision on which (a true curve via an equality
+   constraint vs. reframing around `target_volatility` vs. relabeling the current chart honestly)
+   before writing code.
+3. **Stop double-fetching price data in `/backtest/run`'s response building** (§2,
+   `compute_sector_attribution` vs. the engine's own bulk fetch). Concrete, scoped, halves I/O
+   on every `universe_index` backtest.
+4. **Memoize `buildChartSeries`/`navDollarSeries` in `BacktestResultPanel`** (§5). Small,
+   low-risk, eliminates unnecessary chart-series churn on unrelated re-renders.
+5. **Add a "this strategy's per-symbol code will be slow" nudge in the Strategy Console** (§2).
+   Not an engine fix (can't rewrite arbitrary user code), but the 18x-slower chained-pandas-calls
+   finding is concrete enough to turn into actionable UI guidance (e.g. a tip: prefer `.iloc`
+   scalar indexing and raw numpy over chained `.tail()/.pct_change()/.ewm()` inside a per-symbol
+   loop that runs once per rebalance day).
+6. **Prototype parallelizing sleeve execution** (§3) and **measure Michaud resampling's
+   standalone cost** (§4) -- both flagged but not yet measured/prototyped; do after #1-5 land,
+   since #1 (job/progress) makes both less urgent from a UX standpoint even before any actual
+   speedup.
+7. **Per-strategy-parameter optimization in Walk-Forward** (§7) -- a real feature, not a bugfix;
+   sequence after #1 lands since it needs the same background-job infrastructure and would be the
+   single most compute-intensive thing in this document.

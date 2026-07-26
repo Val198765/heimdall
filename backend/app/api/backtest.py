@@ -1,6 +1,7 @@
+from collections.abc import Callable
 from datetime import date
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, model_validator
 
 from app.analytics.costs import CostModel
@@ -15,6 +16,7 @@ from app.api.schemas import (
     compute_benchmark_comparisons,
     compute_sector_attribution,
 )
+from app.core.jobs import create_job, get_job, run_in_background
 from app.core.risk_free_rates import effective_risk_free_rate
 from app.core.settings_store import default_cost_model, load_settings
 from app.data.default_feed import default_feed
@@ -80,8 +82,9 @@ class RunBacktestResponse(BaseModel):
     error: str | None = None
 
 
-@router.post("/run", response_model=RunBacktestResponse)
-def run_backtest(request: RunBacktestRequest) -> RunBacktestResponse:
+def _run_backtest(
+    request: RunBacktestRequest, progress_cb: Callable[[int, int], None] | None = None
+) -> RunBacktestResponse:
     settings = load_settings()
     cost_model = request.cost_model or default_cost_model(settings)
 
@@ -103,6 +106,7 @@ def run_backtest(request: RunBacktestRequest) -> RunBacktestResponse:
             rebalance_frequency=settings.rebalance_frequency,
             lookback_days=max(request.lookback_days, code_warmup_days),
             enforce_membership_eligibility=request.enforce_membership_eligibility,
+            progress_cb=progress_cb,
         )
     except StrategyRunError as exc:
         return RunBacktestResponse(ok=False, error=str(exc))
@@ -149,4 +153,46 @@ def run_backtest(request: RunBacktestRequest) -> RunBacktestResponse:
             empty_weight_days=result.empty_weight_days,
             effective_lookback_days=result.effective_lookback_days,
         ),
+    )
+
+
+@router.post("/run", response_model=RunBacktestResponse)
+def run_backtest(request: RunBacktestRequest) -> RunBacktestResponse:
+    return _run_backtest(request)
+
+
+class StartBacktestResponse(BaseModel):
+    job_id: str
+
+
+class BacktestJobStatus(BaseModel):
+    status: str  # running | done | error
+    completed: int = 0
+    total: int = 0
+    result: RunBacktestResponse | None = None
+    error: str | None = None
+
+
+@router.post("/run/start", response_model=StartBacktestResponse)
+def start_backtest(request: RunBacktestRequest) -> StartBacktestResponse:
+    """Kicks off a backtest on a background thread and returns immediately with a job id --
+    used by the UI for large/slow runs (e.g. a daily-rebalance strategy over the full S&P 500)
+    so it can poll `/run/{job_id}` for per-day progress instead of blocking on one long request.
+    """
+    job = create_job()
+    run_in_background(job, lambda progress_cb: _run_backtest(request, progress_cb))
+    return StartBacktestResponse(job_id=job.id)
+
+
+@router.get("/run/{job_id}", response_model=BacktestJobStatus)
+def get_backtest_status(job_id: str) -> BacktestJobStatus:
+    job = get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found (it may have expired).")
+    return BacktestJobStatus(
+        status=job.status,
+        completed=job.completed,
+        total=job.total,
+        result=job.result,
+        error=job.error,
     )

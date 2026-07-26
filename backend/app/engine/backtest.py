@@ -72,6 +72,20 @@ def _members_on(membership_frame: pd.DataFrame, as_of: pd.Timestamp) -> list[str
     return [symbol for symbol, is_member in row.items() if is_member == 1]
 
 
+def universe_data_key(
+    universe: list[str] | None, universe_index: str | None, start: date, end: date, lookback_days: int
+) -> tuple:
+    """The `data_cache` key `BacktestEngine.run` stores its bulk price fetch under for a given
+    universe/window -- factored out so a caller that shares a `data_cache` with `run()` (e.g.
+    `api/backtest.py` building sector attribution from the same universe right after) can look
+    up the already-fetched `bars_by_symbol` itself instead of re-fetching, without having to
+    know/duplicate the key format inline (see `ENGINE_ISSUES.md` -- this used to be a real
+    redundant full-universe re-fetch)."""
+    fetch_start = start - timedelta(days=lookback_days) if lookback_days > 0 else start
+    universe_key = universe_index if universe_index is not None else tuple(sorted(universe))
+    return ("universe_data", universe_key, fetch_start, end)
+
+
 def _rebalance_signal_days(signal_days: list[pd.Timestamp], frequency: str) -> set[pd.Timestamp]:
     """Which of `signal_days` the strategy is actually asked for new weights on -- the rest
     hold the prior rebalance's target weights unchanged (zero turnover, no new cost) rather
@@ -178,8 +192,7 @@ class BacktestEngine:
         run_start_time = time.perf_counter()
 
         fetch_start = start - timedelta(days=lookback_days) if lookback_days > 0 else start
-        universe_key = universe_index if universe_index is not None else tuple(sorted(universe))
-        data_key = ("universe_data", universe_key, fetch_start, end)
+        data_key = universe_data_key(universe, universe_index, start, end, lookback_days)
         bench_key = ("benchmark", benchmark_symbol, start, end)
 
         if data_cache is not None and data_key in data_cache:

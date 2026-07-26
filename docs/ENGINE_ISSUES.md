@@ -22,6 +22,16 @@ except where marked "not yet measured."
 - **Short-lookback L/S strategy** (§1): added so the sleeve-blending/layering engine can
   actually be exercised end to end in this environment (see §1 for why the existing L/S 12-1
   strategies can't produce any weights here at all right now).
+- **Redundant double-fetch in `/backtest/run` eliminated** (was §2's punch-list item #3, now
+  done): `BacktestEngine.run` and `compute_sector_attribution` each independently bulk-fetched
+  the full universe's price history for a `universe_index` backtest. Factored the internal
+  `data_cache` key derivation into `engine/backtest.py::universe_data_key` (shared, not
+  duplicated), had `api/backtest.py` pass a `data_cache` into `engine.run()` and hand the
+  already-fetched `bars_by_symbol` to `compute_sector_attribution` (new optional parameter,
+  falls back to fetching itself when not supplied, so it's still usable standalone). Verified
+  byte-for-byte identical `sector_attribution` output before/after on a real S&P 500 run (see
+  §2 for the exact numbers) -- this was a pure I/O-elimination change, not a behavior change.
+  All 148 backend tests still pass.
 
 ## 1. Short-lookback L/S strategy
 
@@ -75,22 +85,62 @@ likely see a 5-10x speedup with zero behavior change. Worth adding as guidance i
 Console UI (a tip near the code editor) rather than an engine change, since the engine can't
 rewrite arbitrary user code for them.
 
-**New finding: `/backtest/run`'s response-building re-fetches all price data a second time.**
-`compute_sector_attribution` (`backend/app/api/schemas.py:131-175`, called from
-`backend/app/api/backtest.py:138`) calls `get_eod_bars_bulk(feed, symbols, start, end)`
+**Fixed this session: `/backtest/run`'s response-building was re-fetching all price data a
+second time.** `compute_sector_attribution` (`backend/app/api/schemas.py`, called from
+`backend/app/api/backtest.py`) called `get_eod_bars_bulk(feed, symbols, start, end)`
 independently of the engine's own bulk fetch inside `BacktestEngine.run` -- i.e. every
-`/backtest/run` (and now `/backtest/run/start`) request does the full-universe DuckDB bulk scan
-**twice**, once inside the engine and once again to build sector attribution. For a fixed
-`symbols` list backtest this is a wasted second scan; for a `universe_index` backtest it's a
-wasted second scan of however many hundreds of symbols that index has. `BacktestEngine.run`
-already supports a `data_cache` dict specifically to avoid this pattern (used by
-`engine/sleeves.py` for multi-sleeve runs) -- `_run_backtest` in `api/backtest.py` just doesn't
-pass one through to also seed `compute_sector_attribution`.
-**Fix direction**: thread a shared `data_cache` from `engine.run()` through to
-`compute_sector_attribution`, or have `compute_sector_attribution` accept the already-fetched
-`bars_by_symbol` from the `BacktestResult` instead of re-fetching. Moderate effort (touches the
-`BacktestResult` shape or the cache-passing plumbing), clean win (halves the I/O for every
-`universe_index` backtest).
+`/backtest/run` (and `/backtest/run/start`) request did the full-universe DuckDB bulk scan
+**twice** for any `universe_index` backtest. Fixed by factoring the internal `data_cache` key
+derivation into `engine/backtest.py::universe_data_key` and threading the already-fetched
+`bars_by_symbol` into `compute_sector_attribution` (new optional param, falls back to fetching
+when not supplied). Verified identical `sector_attribution` output before/after.
+
+**Real numbers from reproducing the reported "L/S 20-1 over S&P 500 is much slower" case**
+(`start=2024-08-15, end=2025-06-30`, 216 rebalance days, ~500 symbols): standalone `engine.run`
+(the per-day Python loop) is the dominant cost at **~24-27s cold-cache / ~7.2-7.4s warm-cache**
+(same request, second+ time it's run -- OS/DuckDB file-cache effects are large here, worth
+knowing when comparing "why did this run feel slower than last time" reports). Before the fix,
+`compute_sector_attribution` added **~11.4s cold / ~4.4s warm** on top of that -- of which the
+redundant refetch itself was ~0.35s warm (likely much more cold, not isolated precisely), and
+the rest (**~2.8s, consistent across runs**) was `brinson_fachler_over_time`'s own per-day Python
+loop, a *second*, separate O(days) Python loop this codebase's other performance work never
+touched -- see below.
+
+**New finding, not yet fixed: `analytics/attribution.py::brinson_fachler_over_time` is its own
+O(days x sectors) Python loop.** `brinson_fachler_over_time` (`backend/app/analytics/attribution.py:84-118`)
+iterates `for day in common_days` (216 in the reproduction case), and for each day
+`brinson_fachler` does a `for sector in sectors` loop (~10 GICS sectors) with **four** separate
+`.loc[members]` fancy-index operations per sector (`backend/app/analytics/attribution.py:51-60`)
+-- each a boolean/label selection over up to ~500 symbols. That's ~216 x 10 x 4 = 8,640 fancy-index
+calls, measured at **~2.8s** standalone, consistent across cold/warm runs (unlike the I/O-bound
+redundant fetch, this is pure CPU/pandas-overhead, so caching doesn't help it). This is the same
+shape of problem `precompute_slice_positions`/`LazyBars` were built to fix in the main engine
+loop (see ROADMAP.md section C/D) -- just never applied to the attribution path, which was added
+later. **Not fixed this pass** -- attribution math is easy to get subtly wrong by hand-vectorizing
+under time pressure, so this is flagged with real numbers for a dedicated pass rather than rushed.
+Sketch of a fix: group symbols by sector once (not per day), and replace the per-sector `.loc`
+sums with a `groupby(sector).sum()` on the full `weights_history`/`benchmark_weights_history`/
+`returns_frame` DataFrames per day, or better, vectorize across days too via a
+sector-membership indicator matrix and matrix multiplication instead of a Python day loop at all.
+
+**Also noticed in passing, unrelated to performance**: the `"Unclassified"` sector bucket in the
+attribution output above has `selection: -2594385059703064.5` / `interaction:
+2594385059703064.5` (magnitude ~2.6 quadrillion, canceling out in `total`) -- almost certainly a
+near-zero-denominator division blowing up in `brinson_fachler`'s `rp_s`/`rb_s` calculation
+(`backend/app/analytics/attribution.py:55-56`, dividing by `wp_s`/`wb_s` with no floor) for
+whatever residual sliver of weight lands in "Unclassified" some day. A correctness bug, not a
+performance one -- flagged here since it was found during this audit, not filed as its own item
+since it wasn't the ask, but worth a follow-up before this attribution output is trusted for
+anything real.
+
+**Smaller finding**: `/backtest/run`'s `series` list comprehension does
+`gross_cum.loc[d]`/`net_cum.loc[d]`/`benchmark_cum.loc[d]` -- three label-based lookups per day
+(`backend/app/api/backtest.py`) -- the same anti-pattern `precompute_slice_positions`
+was written to eliminate inside the engine itself (see `engine/strategy.py`'s docstring: "profiling
+showed it as the dominant cost... at scale"). Cheap at 216 days (not measurable above noise
+here), but would show up on a multi-year daily backtest. Same fix pattern as before: zip the
+three series' `.to_numpy()` arrays with the shared date index instead of three per-day `.loc`
+calls.
 
 **Smaller finding**: `/backtest/run`'s `series` list comprehension does
 `gross_cum.loc[d]`/`net_cum.loc[d]`/`benchmark_cum.loc[d]` -- three label-based lookups per day
@@ -273,31 +323,41 @@ instead of needing its own.
 
 ## Prioritized punch list
 
-Roughly ordered by (impact so far measured) / (effort to fix), not by section order:
+Roughly ordered by (impact so far measured) / (effort to fix), not by section order.
+**Done** items are struck through in spirit (kept for context, not deleted) -- three of eight
+landed this session.
 
-1. **Extend the job/progress-bar pattern to `/portfolio/backtest` and `/risk/optimize`** (§3).
-   Reuses `backend/app/core/jobs.py` as-is. Highest-confidence "still feels slow" fix, since
-   multi-sleeve blends are frequently slower than a single strategy backtest and currently give
-   zero feedback.
-2. **Fix the efficient frontier's straight-line-by-construction issue** (§6). Root cause is
+1. ~~**Stop double-fetching price data in `/backtest/run`'s response building**~~ -- **done**
+   (§0/§2). Verified byte-identical output, 148 tests still pass.
+2. **Extend the job/progress-bar pattern to `/portfolio/backtest` and `/risk/optimize`** (§3).
+   Reuses `backend/app/core/jobs.py` as-is. Highest-confidence remaining "still feels slow" fix,
+   since multi-sleeve blends are frequently slower than a single strategy backtest and currently
+   give zero feedback -- and per §2's real numbers, even a single `universe_index` backtest has a
+   multi-second tail (attribution) *after* the per-day progress bar hits 100%, which would read
+   as "stuck at 100%" without this.
+3. **Fix the efficient frontier's straight-line-by-construction issue** (§6). Root cause is
    fully diagnosed and confirmed with two independent test cases; three fix directions sketched,
    none implemented yet -- needs a product decision on which (a true curve via an equality
    constraint vs. reframing around `target_volatility` vs. relabeling the current chart honestly)
    before writing code.
-3. **Stop double-fetching price data in `/backtest/run`'s response building** (§2,
-   `compute_sector_attribution` vs. the engine's own bulk fetch). Concrete, scoped, halves I/O
-   on every `universe_index` backtest.
-4. **Memoize `buildChartSeries`/`navDollarSeries` in `BacktestResultPanel`** (§5). Small,
+4. **Vectorize `brinson_fachler_over_time`'s per-day Python loop** (§2, new finding this pass) --
+   measured at a consistent ~2.8s regardless of cache state (it's CPU-bound, not I/O-bound like
+   the fetch that's now fixed). Deliberately not attempted this session -- attribution math is
+   easy to get subtly wrong hand-vectorizing under time pressure; sketch of the fix is in §2.
+5. **Fix the "Unclassified" sector's near-infinite `selection`/`interaction` values** (§2, new
+   finding this pass) -- a correctness bug (division by a near-zero weight with no floor), found
+   incidentally while profiling, not yet fixed.
+6. **Memoize `buildChartSeries`/`navDollarSeries` in `BacktestResultPanel`** (§5). Small,
    low-risk, eliminates unnecessary chart-series churn on unrelated re-renders.
-5. **Add a "this strategy's per-symbol code will be slow" nudge in the Strategy Console** (§2).
+7. **Add a "this strategy's per-symbol code will be slow" nudge in the Strategy Console** (§2).
    Not an engine fix (can't rewrite arbitrary user code), but the 18x-slower chained-pandas-calls
    finding is concrete enough to turn into actionable UI guidance (e.g. a tip: prefer `.iloc`
    scalar indexing and raw numpy over chained `.tail()/.pct_change()/.ewm()` inside a per-symbol
    loop that runs once per rebalance day).
-6. **Prototype parallelizing sleeve execution** (§3) and **measure Michaud resampling's
-   standalone cost** (§4) -- both flagged but not yet measured/prototyped; do after #1-5 land,
-   since #1 (job/progress) makes both less urgent from a UX standpoint even before any actual
-   speedup.
-7. **Per-strategy-parameter optimization in Walk-Forward** (§7) -- a real feature, not a bugfix;
-   sequence after #1 lands since it needs the same background-job infrastructure and would be the
+8. **Prototype parallelizing sleeve execution** (§3) and **measure Michaud resampling's
+   standalone cost** (§4) -- both flagged but not yet measured/prototyped; do after #2 lands,
+   since the job/progress pattern makes both less urgent from a UX standpoint even before any
+   actual speedup.
+9. **Per-strategy-parameter optimization in Walk-Forward** (§7) -- a real feature, not a bugfix;
+   sequence after #2 lands since it needs the same background-job infrastructure and would be the
    single most compute-intensive thing in this document.

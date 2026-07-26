@@ -134,6 +134,7 @@ def compute_sector_attribution(
     weights_history: pd.DataFrame,
     start,
     end,
+    bars_by_symbol: dict[str, pd.DataFrame] | None = None,
 ) -> dict[str, SectorAttribution]:
     """Brinson-Fachler sector attribution for a dynamic-universe sleeve/portfolio — only
     possible when `universe_index` is set (a fixed symbol list has no natural benchmark basket
@@ -144,7 +145,13 @@ def compute_sector_attribution(
 
     Benchmark weights are an equal weight across the index's point-in-time constituents (the
     real weight disclosure Norgate's membership data license doesn't include) -- see
-    `app/analytics/attribution.py`'s module docstring for why."""
+    `app/analytics/attribution.py`'s module docstring for why.
+
+    `bars_by_symbol` (optional): the caller's already-fetched bulk price data (e.g. what
+    `BacktestEngine.run` fetched via a shared `data_cache`), reused here instead of a second
+    full-universe bulk fetch of the same symbols -- see ENGINE_ISSUES.md for how much this used
+    to cost on a full S&P 500 run. Falls back to fetching it directly (today's behavior) when
+    not supplied, so this stays usable standalone."""
     if not universe_index or weights_history.empty:
         return {}
     sector_map = read_sector_map()
@@ -159,7 +166,10 @@ def compute_sector_attribution(
     benchmark_weights_history = benchmark_weights_history.div(row_sums, axis=0).fillna(0.0)
 
     symbols = list(weights_history.columns)
-    bars = get_eod_bars_bulk(feed, symbols, start, end)
+    if bars_by_symbol is not None:
+        bars = {s: bars_by_symbol[s] for s in symbols if s in bars_by_symbol}
+    else:
+        bars = get_eod_bars_bulk(feed, symbols, start, end)
     close_df = pd.DataFrame(
         {s: df["close"] for s, df in bars.items() if df is not None and not df.empty}
     )

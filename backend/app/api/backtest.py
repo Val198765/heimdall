@@ -20,7 +20,7 @@ from app.core.jobs import create_job, get_job, run_in_background
 from app.core.risk_free_rates import effective_risk_free_rate
 from app.core.settings_store import default_cost_model, load_settings
 from app.data.default_feed import default_feed
-from app.engine.backtest import BacktestEngine
+from app.engine.backtest import BacktestEngine, universe_data_key
 from app.engine.runner import CodeStrategy, StrategyRunError, compile_on_rebalance
 
 router = APIRouter(prefix="/backtest", tags=["backtest"])
@@ -88,10 +88,16 @@ def _run_backtest(
     settings = load_settings()
     cost_model = request.cost_model or default_cost_model(settings)
 
+    lookback_days = 0
     try:
         on_rebalance, code_warmup_days = compile_on_rebalance(request.code)
+        lookback_days = max(request.lookback_days, code_warmup_days)
         strategy = CodeStrategy(on_rebalance)
         engine = BacktestEngine(default_feed)
+        # Shared with `compute_sector_attribution` below so a `universe_index` backtest's price
+        # data is fetched once, not twice -- see ENGINE_ISSUES.md for how much a redundant
+        # second full-universe fetch used to cost on a real S&P 500 run.
+        data_cache: dict = {}
         result = engine.run(
             strategy,
             universe=request.symbols,
@@ -104,7 +110,8 @@ def _run_backtest(
             min_cash_pct=request.min_cash_pct,
             max_gross_leverage=request.max_gross_leverage,
             rebalance_frequency=settings.rebalance_frequency,
-            lookback_days=max(request.lookback_days, code_warmup_days),
+            lookback_days=lookback_days,
+            data_cache=data_cache,
             enforce_membership_eligibility=request.enforce_membership_eligibility,
             progress_cb=progress_cb,
         )
@@ -135,8 +142,10 @@ def _run_backtest(
     additional_benchmarks = compute_benchmark_comparisons(
         default_feed, request.compare_benchmark_symbols, result.net_returns, risk_free
     )
+    cached = data_cache.get(universe_data_key(request.symbols, request.universe_index, request.start, request.end, lookback_days))
+    bars_by_symbol = cached[0] if cached is not None else None
     sector_attribution = compute_sector_attribution(
-        default_feed, request.universe_index, result.weights_history, request.start, request.end
+        default_feed, request.universe_index, result.weights_history, request.start, request.end, bars_by_symbol
     )
 
     return RunBacktestResponse(

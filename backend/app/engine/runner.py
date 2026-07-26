@@ -17,8 +17,8 @@ from typing import Any
 
 import pandas as pd
 
-from app.data.feed import DataFeed
-from app.engine.strategy import MarketSnapshot
+from app.data.feed import DataFeed, get_constituents_frame, get_eod_bars_bulk
+from app.engine.strategy import LazyBars, MarketSnapshot, precompute_slice_positions
 
 _SAFE_BUILTIN_NAMES = [
     # types / constructors
@@ -96,23 +96,39 @@ def run_strategy_code(
 
     on_rebalance = compile_on_rebalance(code)
     roster = feed.get_universe_symbols(universe_index) if universe_index else symbols
-    bars_by_symbol = {s: feed.get_eod_bars(s, start, end) for s in roster}
+    bars_by_symbol = get_eod_bars_bulk(feed, roster, start, end)
 
     all_dates: set[pd.Timestamp] = set()
     for bars in bars_by_symbol.values():
-        all_dates.update(bars.index)
+        if bars is not None and not bars.empty:
+            all_dates.update(bars.index)
     trading_days = sorted(all_dates)
 
+    # Loaded once (when the feed supports it) instead of once per trading day — see
+    # BacktestEngine.run / ROADMAP.md section D for why the per-day version is slow.
+    membership_frame = get_constituents_frame(feed, universe_index) if universe_index else None
+
+    # One vectorized searchsorted per symbol instead of one `.loc[:day]` label lookup per
+    # symbol per day -- this used to dominate runtime on a full-index universe (profiled at
+    # ~80% of total time on an S&P 500 run). See `precompute_slice_positions`.
+    slice_positions = precompute_slice_positions(bars_by_symbol, trading_days)
+
     results: list[dict[str, Any]] = []
-    for as_of in trading_days:
+    for i, as_of in enumerate(trading_days):
         as_of_date = as_of.date() if hasattr(as_of, "date") else as_of
         if universe_index:
-            active_symbols = feed.get_index_constituents(universe_index, as_of_date)
-            snapshot_bars = {
-                s: bars_by_symbol[s].loc[:as_of] for s in active_symbols if s in bars_by_symbol
-            }
+            if membership_frame is not None:
+                active_symbols = (
+                    [s for s, v in membership_frame.loc[as_of].items() if v == 1]
+                    if as_of in membership_frame.index
+                    else []
+                )
+            else:
+                active_symbols = feed.get_index_constituents(universe_index, as_of_date)
+            active_symbols = [s for s in active_symbols if s in bars_by_symbol]
         else:
-            snapshot_bars = {s: df.loc[:as_of] for s, df in bars_by_symbol.items()}
+            active_symbols = list(bars_by_symbol)
+        snapshot_bars = LazyBars(active_symbols, bars_by_symbol, slice_positions, i)
 
         snapshot = MarketSnapshot(as_of=as_of_date, bars=snapshot_bars)
         try:

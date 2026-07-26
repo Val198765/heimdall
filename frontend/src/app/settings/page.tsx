@@ -21,12 +21,19 @@ type EngineSettings = {
   collateral_haircut: number;
 };
 
+type DataCoverage = {
+  prices: { symbol_count: number; earliest_first_date: string | null; latest_last_date: string | null; symbols_with_errors: string[] };
+  membership: { index: string; symbol_count: number; first_date: string | null; last_date: string | null; synced_at: string | null }[];
+};
+
 export default function SettingsPage() {
   const [settings, setSettings] = useState<EngineSettings | null>(null);
   const [status, setStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
+  const [coverage, setCoverage] = useState<DataCoverage | null>(null);
 
   useEffect(() => {
     apiGet<EngineSettings>("/settings").then(setSettings).catch(() => setStatus("error"));
+    apiGet<DataCoverage>("/data-coverage").then(setCoverage).catch(() => {});
   }, []);
 
   if (!settings) {
@@ -222,6 +229,70 @@ export default function SettingsPage() {
         {status === "saved" && <span className="text-[12px]" style={{ color: "var(--status-good)" }}>Saved</span>}
         {status === "error" && <span className="text-[12px]" style={{ color: "var(--status-critical)" }}>Failed to save</span>}
       </div>
+
+      <div className="panel mt-4 p-5">
+        <div className="panel-label mb-3">Data Cache Coverage</div>
+        {!coverage && <p className="text-[12px]" style={{ color: "var(--text-muted)" }}>Loading…</p>}
+        {coverage && (
+          <div className="grid gap-4">
+            <div className="grid grid-cols-3 gap-4 sm:grid-cols-4">
+              <CoverageTile label="Symbols cached" value={coverage.prices.symbol_count.toLocaleString()} />
+              <CoverageTile label="Earliest bar" value={coverage.prices.earliest_first_date ?? "—"} />
+              <CoverageTile label="Latest bar" value={coverage.prices.latest_last_date ?? "—"} />
+              <CoverageTile
+                label="Symbols with errors"
+                value={String(coverage.prices.symbols_with_errors.length)}
+                tone={coverage.prices.symbols_with_errors.length > 0 ? "bad" : "neutral"}
+              />
+            </div>
+
+            {coverage.membership.length > 0 && (
+              <div className="max-h-64 overflow-auto text-[12px]">
+                <table className="w-full text-left">
+                  <thead>
+                    <tr className="panel-label">
+                      <th className="pb-1.5 pr-4">Index</th>
+                      <th className="pb-1.5 pr-4">Constituents (historical)</th>
+                      <th className="pb-1.5 pr-4">Coverage</th>
+                      <th className="pb-1.5">Last synced</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {coverage.membership.map((m) => (
+                      <tr key={m.index} className="border-t" style={{ borderColor: "var(--gridline)" }}>
+                        <td className="py-1 pr-4" style={{ color: "var(--text-primary)" }}>{m.index}</td>
+                        <td className="tabular py-1 pr-4" style={{ color: "var(--text-secondary)" }}>{m.symbol_count}</td>
+                        <td className="tabular py-1 pr-4" style={{ color: "var(--text-secondary)" }}>
+                          {m.first_date} → {m.last_date}
+                        </td>
+                        <td className="tabular py-1" style={{ color: "var(--text-muted)" }}>
+                          {m.synced_at ? new Date(m.synced_at).toLocaleString() : "—"}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+              Refreshed by <code className="tabular">scripts/sync_norgate_cache.py</code>, which is incremental
+              by default — only pulls what&apos;s missing or stale, never deletes cached history Norgate no
+              longer serves.
+            </p>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function CoverageTile({ label, value, tone = "neutral" }: { label: string; value: string; tone?: "good" | "bad" | "neutral" }) {
+  const color =
+    tone === "good" ? "var(--status-good)" : tone === "bad" ? "var(--status-critical)" : "var(--text-primary)";
+  return (
+    <div>
+      <div className="panel-label mb-1">{label}</div>
+      <div className="tabular text-[15px] font-semibold" style={{ color }}>{value}</div>
     </div>
   );
 }

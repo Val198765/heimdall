@@ -72,12 +72,12 @@ The fix is a strict acquisition/consumption split:
 
 ```
 NorgateFeed (Windows, live IPC)
-       │  sync_norgate_cache.py (ETL, run once per close)
+       │  sync_norgate_cache.py (ETL, incremental, run once per close)
        ▼
 Parquet cache (backend/data/cache/) — portable, fast
        │
        ▼
-CachedFeed  ──┐
+DuckDBFeed  ──┐
               ├──► CompositeFeed  ◄── what every API route actually uses
 NorgateFeed ──┘     (cache first, live fallback on a miss)
 ```
@@ -88,11 +88,12 @@ point-in-time / survivorship-bias-free membership — checks each symbol that wa
 index against its membership flag on that date, not today's constituent list), and
 `get_universe_symbols(index)` (the full historical roster — every symbol ever in the index,
 used to bulk-load bars once before filtering to each day's actual membership; see
-[Dynamic universe](#dynamic-point-in-time-universe) below).
-
-`JMTLBlendedFeed` ([`data/jmtl_feed.py`](../backend/app/data/jmtl_feed.py)) is a stub adapter
-meant to re-point the JMTL index-series engine's leverage/roll logic at Norgate-sourced bars.
-Not wired up yet.
+[Dynamic universe](#dynamic-point-in-time-universe) below). Two optional bulk extensions —
+`get_eod_bars_bulk` and `get_constituents_frame` — let a feed serve a whole roster or a full
+membership matrix in one call instead of one per symbol/day; `DuckDBFeed`
+([`data/timeseries_db.py`](../backend/app/data/timeseries_db.py)) implements both by querying
+the Parquet cache directly via DuckDB (one SQL scan across many files), and is the `primary`
+leg of `CompositeFeed` in `default_feed`. See [DATA.md](DATA.md) for what's synced and how.
 
 ## Dynamic (point-in-time) universe
 

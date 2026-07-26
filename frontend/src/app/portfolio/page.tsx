@@ -6,6 +6,7 @@ import { AllocationDial } from "../components/AllocationDial";
 import { MultiSeriesChart, type NamedSeries } from "../components/MultiSeriesChart";
 import { StatTile } from "../components/StatTile";
 import { StrategyPicker, type SavedStrategy } from "../components/StrategyPicker";
+import { UniversePicker } from "../components/UniversePicker";
 import { WaterfallChart, type WaterfallItem } from "../components/WaterfallChart";
 
 const SLEEVE_COLORS = ["#3987e5", "#199e70", "#c98500", "#d55181", "#9085e9", "#e66767"];
@@ -259,7 +260,7 @@ export default function PortfolioPage() {
             {sleeves.map((sleeve, i) => (
               <div
                 key={sleeve.id}
-                className="grid grid-cols-[64px_1fr_auto] items-start gap-3 border-t pt-3 first:border-t-0 first:pt-0"
+                className="grid grid-cols-[160px_1fr_auto] items-center gap-3 border-t pt-3 first:border-t-0 first:pt-0"
                 style={{ borderColor: "var(--gridline)" }}
               >
                 <AllocationDial
@@ -285,11 +286,9 @@ export default function PortfolioPage() {
                       placeholder="Symbols, comma separated"
                     />
                   ) : (
-                    <input
-                      className="input"
+                    <UniversePicker
                       value={sleeve.universeIndex}
-                      onChange={(e) => updateSleeve(sleeve.id, { universeIndex: e.target.value })}
-                      placeholder="Index universe"
+                      onChange={(index) => updateSleeve(sleeve.id, { universeIndex: index })}
                     />
                   )}
                   <textarea

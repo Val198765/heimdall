@@ -7,16 +7,26 @@ whole fund, not per sleeve."""
 
 from datetime import date
 
+import pandas as pd
 from fastapi import APIRouter
 from pydantic import BaseModel, model_validator
 
 from app.analytics.costs import CostModel
+from app.analytics.ex_ante import forecast_tracking_error, forecast_var, shrinkage_covariance
 from app.analytics.ex_post import compute_metrics
-from app.analytics.optimizer import efficient_frontier, mean_variance_weights, portfolio_stats
+from app.analytics.fundamental_law import breadth, fundamental_law_ir, information_coefficient, transfer_coefficient
+from app.analytics.optimizer import (
+    efficient_frontier,
+    mean_variance_weights,
+    portfolio_stats,
+    risk_budgeted_weights,
+)
 from app.api.schemas import CostTotals, LeveragePoint, Metrics, build_leverage_series
+from app.core.risk_free_rates import effective_risk_free_rate
 from app.core.settings_store import default_cost_model, load_settings
 from app.data.default_feed import default_feed
-from app.engine.backtest import apply_cost_model
+from app.data.feed import get_eod_bars_bulk
+from app.engine.backtest import BacktestResult, apply_cost_model
 from app.engine.runner import StrategyRunError
 from app.engine.sleeves import SleeveSpec, blend_sleeves, compute_sleeve_returns, sleeve_returns_frame
 
@@ -45,6 +55,11 @@ class OptimizeRequest(BaseModel):
     end: date
     max_gross_leverage: float = 1.0
     risk_aversion: float = 3.0
+    # When set, switches from the `risk_aversion` mean-variance mode to risk-budgeted mode:
+    # maximize expected return subject to forecasted (ex ante, shrinkage-covariance) tracking
+    # error <= this value (annualized), instead of trading return against variance via a bare
+    # aversion scalar.
+    target_tracking_error: float | None = None
     cost_model: CostModel | None = None
 
 
@@ -61,11 +76,27 @@ class FrontierPoint(BaseModel):
     volatility_annualized: float
 
 
+class SleeveFundamentalLaw(BaseModel):
+    """Grinold-Kahn diagnostics for one sleeve's own stock-picking (IC, breadth) -- see
+    analytics/fundamental_law.py. `implied_information_ratio` uses transfer_coefficient=1.0
+    (this is the sleeve's *own* skill, before any constraint drag from the cross-sleeve
+    allocation decision -- see the top-level `transfer_coefficient` for that)."""
+
+    information_coefficient: float | None = None
+    breadth: float | None = None
+    implied_information_ratio: float | None = None
+
+
 class OptimizeResponse(BaseModel):
     ok: bool
+    mode: str = "mean_variance"
     weights: dict[str, float] = {}
     expected_return_annualized: float = 0.0
     volatility_annualized: float = 0.0
+    ex_ante_tracking_error_annualized: float | None = None
+    ex_ante_var_95: float | None = None
+    transfer_coefficient: float | None = None
+    sleeve_fundamental_law: dict[str, SleeveFundamentalLaw] = {}
     series: list[OptimizeSeriesPoint] = []
     gross_metrics: Metrics | None = None
     net_metrics: Metrics | None = None
@@ -73,6 +104,42 @@ class OptimizeResponse(BaseModel):
     leverage_series: list[LeveragePoint] = []
     frontier: list[FrontierPoint] = []
     error: str | None = None
+
+
+def _sleeve_forward_returns(
+    weights_history: pd.DataFrame, start: date, end: date
+) -> pd.DataFrame:
+    """Next-period return per symbol, aligned to `weights_history`'s signal-day index -- a
+    diagnostic-level forward return for the information-coefficient calculation. Deliberately
+    simpler than the engine's own N -> N+1 -> N+2 execution lag (this is scoring a signal's
+    skill, not accruing P&L), documented rather than silently approximated."""
+    symbols = list(weights_history.columns)
+    if not symbols:
+        return pd.DataFrame(index=weights_history.index)
+    bars = get_eod_bars_bulk(default_feed, symbols, start, end)
+    close_df = pd.DataFrame(
+        {s: df["close"] for s, df in bars.items() if df is not None and not df.empty}
+    )
+    if close_df.empty:
+        return pd.DataFrame(index=weights_history.index)
+    forward = close_df.pct_change(fill_method=None).shift(-1)
+    return forward.reindex(weights_history.index)
+
+
+def _sleeve_fundamental_law(
+    sleeve_results: dict[str, BacktestResult], start: date, end: date
+) -> dict[str, SleeveFundamentalLaw]:
+    out: dict[str, SleeveFundamentalLaw] = {}
+    for name, result in sleeve_results.items():
+        forward_returns = _sleeve_forward_returns(result.weights_history, start, end)
+        ic = information_coefficient(result.weights_history, forward_returns)
+        br = breadth(result.weights_history)
+        out[name] = SleeveFundamentalLaw(
+            information_coefficient=ic,
+            breadth=br,
+            implied_information_ratio=fundamental_law_ir(ic, br, tc=1.0),
+        )
+    return out
 
 
 @router.post("/optimize", response_model=OptimizeResponse)
@@ -98,16 +165,45 @@ def optimize_portfolio(request: OptimizeRequest) -> OptimizeResponse:
 
     returns_frame = sleeve_returns_frame(sleeve_results)
     mu = returns_frame.mean()
-    cov = returns_frame.cov()
+    sample_cov = returns_frame.cov()
     bounds = {s.name: (s.min_weight, s.max_weight) for s in request.sleeves}
 
-    weights = mean_variance_weights(mu, cov, bounds, request.max_gross_leverage, request.risk_aversion)
-    expected_return, volatility = portfolio_stats(weights, mu, cov)
+    # Ledoit-Wolf shrinkage covariance: the forecasted (ex ante) risk model used for the
+    # risk-budgeted mode and for the ex-ante TE/VaR reported below, as distinct from the raw
+    # sample covariance mean-variance mode still uses (see analytics/ex_ante.py).
+    ex_ante_cov = shrinkage_covariance(returns_frame) if len(returns_frame) >= 2 else sample_cov
+
+    mode = "risk_budgeted" if request.target_tracking_error is not None else "mean_variance"
+    if mode == "risk_budgeted":
+        weights = risk_budgeted_weights(
+            mu, ex_ante_cov, bounds, request.max_gross_leverage, request.target_tracking_error
+        )
+    else:
+        weights = mean_variance_weights(mu, sample_cov, bounds, request.max_gross_leverage, request.risk_aversion)
+    expected_return, volatility = portfolio_stats(weights, mu, sample_cov)
+
+    # Constraint-drag diagnostic: solve the same objective with per-sleeve bounds/leverage
+    # relaxed (not the risk budget/aversion itself -- that's a preference, not an operator
+    # constraint) and compare to what was actually chosen. 1.0 means the bounds/leverage cap
+    # cost nothing; lower means real constraint drag.
+    wide_bounds = {name: (-10.0, 10.0) for name in bounds}
+    if mode == "risk_budgeted":
+        unconstrained_weights = risk_budgeted_weights(
+            mu, ex_ante_cov, wide_bounds, 1000.0, request.target_tracking_error
+        )
+    else:
+        unconstrained_weights = mean_variance_weights(mu, sample_cov, wide_bounds, 1000.0, request.risk_aversion)
+    tc = transfer_coefficient(unconstrained_weights, weights)
+
+    ex_ante_te = forecast_tracking_error(weights, ex_ante_cov)
+    ex_ante_var95 = forecast_var(weights, ex_ante_cov, confidence=0.95)
+    sleeve_fundamental_law = _sleeve_fundamental_law(sleeve_results, request.start, request.end)
 
     blended_gross, blended_turnover, blended_leverage = blend_sleeves(sleeve_results, weights)
     benchmark_returns = benchmark_returns.reindex(blended_gross.index).fillna(0)
 
-    cost_model = request.cost_model or default_cost_model(load_settings())
+    settings = load_settings()
+    cost_model = request.cost_model or default_cost_model(settings)
     net_returns, nav, revolver_draw, cost_totals = apply_cost_model(
         blended_gross, blended_turnover, blended_leverage, cost_model
     )
@@ -126,15 +222,21 @@ def optimize_portfolio(request: OptimizeRequest) -> OptimizeResponse:
         for d in gross_cum.index
     ]
 
-    gross_metrics = Metrics(**compute_metrics(blended_gross, benchmark_returns))
-    net_metrics = Metrics(**compute_metrics(net_returns, benchmark_returns))
-    frontier = efficient_frontier(mu, cov, bounds, request.max_gross_leverage, n_points=12)
+    risk_free = effective_risk_free_rate(settings.risk_free_rate)
+    gross_metrics = Metrics(**compute_metrics(blended_gross, benchmark_returns, risk_free))
+    net_metrics = Metrics(**compute_metrics(net_returns, benchmark_returns, risk_free))
+    frontier = efficient_frontier(mu, sample_cov, bounds, request.max_gross_leverage, n_points=12)
 
     return OptimizeResponse(
         ok=True,
+        mode=mode,
         weights=weights.to_dict(),
         expected_return_annualized=expected_return * 252,
         volatility_annualized=volatility * (252**0.5),
+        ex_ante_tracking_error_annualized=ex_ante_te,
+        ex_ante_var_95=ex_ante_var95,
+        transfer_coefficient=tc,
+        sleeve_fundamental_law=sleeve_fundamental_law,
         series=series,
         gross_metrics=gross_metrics,
         net_metrics=net_metrics,

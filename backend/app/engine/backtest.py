@@ -23,8 +23,9 @@ from datetime import date
 import pandas as pd
 
 from app.analytics.costs import CostModel
-from app.data.feed import DataFeed
-from app.engine.strategy import MarketSnapshot, Strategy
+from app.data.feed import DataFeed, get_constituents_frame, get_eod_bars_bulk
+from app.engine.share_accounting import run_share_based
+from app.engine.strategy import LazyBars, MarketSnapshot, Strategy, precompute_slice_positions
 
 
 @dataclass
@@ -50,6 +51,15 @@ class BacktestResult:
     cost_totals: dict | None = None
 
 
+def _members_on(membership_frame: pd.DataFrame, as_of: pd.Timestamp) -> list[str]:
+    """Point-in-time constituents from a pre-loaded date x symbol membership matrix (see
+    `get_constituents_frame`) — avoids re-hitting the feed once per trading day."""
+    if as_of not in membership_frame.index:
+        return []
+    row = membership_frame.loc[as_of]
+    return [symbol for symbol, is_member in row.items() if is_member == 1]
+
+
 class BacktestEngine:
     def __init__(self, feed: DataFeed) -> None:
         self.feed = feed
@@ -64,6 +74,9 @@ class BacktestEngine:
         *,
         universe_index: str | None = None,
         cost_model: CostModel | None = None,
+        whole_shares: bool = False,
+        min_cash_pct: float = 0.0,
+        max_gross_leverage: float = 1.0,
     ) -> BacktestResult:
         """Runs `strategy` over [start, end] with daily rebalancing.
 
@@ -77,6 +90,14 @@ class BacktestEngine:
           2. Ask the strategy for target weights.
           3. Those weights are treated as executed at the close of N+1, so they earn the
              return from N+1's close to N+2's close.
+
+        `whole_shares=True` switches the return calculation from the default continuous-weight
+        multiplier to `share_accounting.run_share_based` — real integer share positions, splits
+        adjusting share counts, and dividends collected as cash and redeployed at the *next*
+        rebalance rather than reinvested the instant they're paid. `min_cash_pct` (floor
+        fraction of NAV held as cash) and `max_gross_leverage` (cap on gross dollar exposure as
+        a multiple of NAV, funded by negative/borrowed cash beyond that) only apply in this
+        mode — the default mode has no cash account to hold a floor or draw margin against.
         """
         if (universe is None) == (universe_index is None):
             raise ValueError("Provide exactly one of `universe` or `universe_index`.")
@@ -85,12 +106,44 @@ class BacktestEngine:
             roster = self.feed.get_universe_symbols(universe_index)
         else:
             roster = universe
-        bars_by_symbol = {s: self.feed.get_eod_bars(s, start, end) for s in roster}
+        # Bulk fetch: one call across the whole roster when the feed supports it (DuckDBFeed —
+        # one SQL scan) instead of one `get_eod_bars` call (one file open/IPC round-trip) per
+        # symbol. See ROADMAP.md section D.
+        bars_by_symbol = get_eod_bars_bulk(self.feed, roster, start, end)
         benchmark_bars = self.feed.get_eod_bars(benchmark_symbol, start, end)
 
         trading_days = sorted(benchmark_bars.index)
         if len(trading_days) < 3:
             raise ValueError("Not enough trading days in range to run a backtest.")
+
+        # Precompute a wide close-price frame once, so the day-return accrual below is a
+        # vectorized pandas op per day instead of a Python-level scalar `.loc` lookup per
+        # symbol per day (O(days x symbols) Python -> O(days) pandas).
+        close_df = pd.DataFrame(
+            {s: df["close"] for s, df in bars_by_symbol.items() if df is not None and not df.empty}
+        ).reindex(trading_days)
+        dividend_df = pd.DataFrame(
+            {
+                s: (df["dividend"] if "dividend" in df.columns else pd.Series(0.0, index=df.index))
+                for s, df in bars_by_symbol.items()
+                if df is not None and not df.empty
+            }
+        ).reindex(trading_days).fillna(0.0)
+        # `close` is CAPITAL-adjusted (splits folded in, dividends NOT reinvested into it — see
+        # app/data/norgate_feed.py) so a plain pct_change would silently drop dividend income.
+        # Total return per day = (price change + any cash dividend paid that day) / prior close.
+        period_returns = (close_df.diff() + dividend_df) / close_df.shift(1)
+
+        # Load the full point-in-time membership matrix once (when the feed supports it —
+        # DuckDBFeed/CachedFeed) instead of hitting the feed once per trading day, which used
+        # to mean re-reading the membership Parquet file from disk on every single signal day.
+        membership_frame = (
+            get_constituents_frame(self.feed, universe_index) if universe_index is not None else None
+        )
+
+        # One vectorized searchsorted per symbol instead of one `.loc[:day]` label lookup per
+        # symbol per day -- see `precompute_slice_positions` for why this matters at scale.
+        slice_positions = precompute_slice_positions(bars_by_symbol, trading_days)
 
         weights_rows: dict[pd.Timestamp, dict[str, float]] = {}
         gross_returns: dict[pd.Timestamp, float] = {}
@@ -99,18 +152,20 @@ class BacktestEngine:
 
         prev_weights: dict[str, float] = {}
         for i, signal_day in enumerate(trading_days[:-2]):
-            execute_day = trading_days[i + 1]
+            # realize_day's row in `period_returns` (a pct_change over the sequential
+            # `trading_days` index) is already the execute_day -> realize_day return —
+            # trading_days[i + 1] (execute_day) is realize_day's immediate predecessor.
             realize_day = trading_days[i + 2]
 
             if universe_index is not None:
-                active_symbols = self.feed.get_index_constituents(universe_index, signal_day.date())
-                snapshot_bars = {
-                    s: bars_by_symbol[s].loc[:signal_day]
-                    for s in active_symbols
-                    if s in bars_by_symbol
-                }
+                if membership_frame is not None:
+                    active_symbols = _members_on(membership_frame, signal_day)
+                else:
+                    active_symbols = self.feed.get_index_constituents(universe_index, signal_day.date())
+                active_symbols = [s for s in active_symbols if s in bars_by_symbol]
             else:
-                snapshot_bars = {s: df.loc[:signal_day] for s, df in bars_by_symbol.items()}
+                active_symbols = list(bars_by_symbol)
+            snapshot_bars = LazyBars(active_symbols, bars_by_symbol, slice_positions, i)
 
             snapshot = MarketSnapshot(as_of=signal_day.date(), bars=snapshot_bars)
             weights = strategy.on_rebalance(snapshot)
@@ -123,24 +178,48 @@ class BacktestEngine:
             leverage_by_day[realize_day] = sum(abs(w) for w in weights.values())
             prev_weights = weights
 
-            day_return = 0.0
-            for symbol, weight in weights.items():
-                prices = bars_by_symbol.get(symbol)
-                if prices is None or execute_day not in prices.index or realize_day not in prices.index:
-                    continue
-                symbol_return = prices.loc[realize_day, "close"] / prices.loc[execute_day, "close"] - 1
-                day_return += weight * symbol_return
+            if weights and realize_day in period_returns.index:
+                weight_series = pd.Series(weights, dtype=float)
+                symbol_returns = period_returns.loc[realize_day].reindex(weight_series.index)
+                day_return = float((weight_series * symbol_returns).fillna(0.0).sum())
+            else:
+                day_return = 0.0
 
             gross_returns[realize_day] = day_return
 
-        gross_series = pd.Series(gross_returns).sort_index()
-        turnover_series = pd.Series(turnover_by_day).sort_index()
-        leverage_series = pd.Series(leverage_by_day).sort_index()
-        benchmark_returns = benchmark_bars["close"].pct_change().reindex(gross_series.index).sort_index()
+        weights_df = pd.DataFrame(weights_rows).T
+
+        if whole_shares:
+            execute_day_of = {
+                trading_days[i]: trading_days[i + 1] for i in range(len(trading_days) - 2)
+            }
+            share_aum = cost_model.aum if cost_model is not None else CostModel().aum
+            gross_series, turnover_series, leverage_series = run_share_based(
+                weights_df,
+                bars_by_symbol,
+                trading_days,
+                execute_day_of,
+                aum=share_aum,
+                min_cash_pct=min_cash_pct,
+                max_gross_leverage=max_gross_leverage,
+            )
+        else:
+            gross_series = pd.Series(gross_returns).sort_index()
+            turnover_series = pd.Series(turnover_by_day).sort_index()
+            leverage_series = pd.Series(leverage_by_day).sort_index()
+
+        benchmark_dividend = (
+            benchmark_bars["dividend"] if "dividend" in benchmark_bars.columns else 0.0
+        )
+        benchmark_returns = (
+            ((benchmark_bars["close"].diff() + benchmark_dividend) / benchmark_bars["close"].shift(1))
+            .reindex(gross_series.index)
+            .sort_index()
+        )
 
         if cost_model is None:
             return BacktestResult(
-                weights_history=pd.DataFrame(weights_rows).T,
+                weights_history=weights_df,
                 portfolio_returns=gross_series,
                 benchmark_returns=benchmark_returns,
                 turnover=turnover_series,
@@ -152,7 +231,7 @@ class BacktestEngine:
         )
 
         return BacktestResult(
-            weights_history=pd.DataFrame(weights_rows).T,
+            weights_history=weights_df,
             portfolio_returns=gross_series,
             benchmark_returns=benchmark_returns,
             net_returns=net_returns,

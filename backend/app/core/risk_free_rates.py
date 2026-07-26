@@ -1,0 +1,33 @@
+"""Loads the historical daily US risk-free-rate series built by
+`scripts/sync_risk_free_rates.py` (FRED TB3MS/DFF/SOFR, spliced back to 1950 -- see that
+script's docstring and docs/ROADMAP.md).
+
+Returns `None` when the sync hasn't been run yet, so every caller has an explicit, cheap
+fallback to the flat `EngineSettings.risk_free_rate` scalar rather than erroring — this is an
+enhancement, not a new required setup step.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pandas as pd
+
+RATE_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "cache" / "rates" / "risk_free_rate_daily.parquet"
+
+
+def load_daily_risk_free_rate() -> pd.Series | None:
+    """Annual decimal rate (0.03 = 3%), one value per calendar day, or `None` if
+    `scripts/sync_risk_free_rates.py` hasn't been run yet."""
+    if not RATE_PATH.exists():
+        return None
+    frame = pd.read_parquet(RATE_PATH)
+    return frame["rate_pct"] / 100.0
+
+
+def effective_risk_free_rate(settings_flat_rate: float) -> float | pd.Series:
+    """The historical daily series when it's been synced, else `settings_flat_rate`
+    (`EngineSettings.risk_free_rate`) unchanged — the fallback every API route should use so
+    this feature is additive (works better once synced, never breaks before that)."""
+    daily = load_daily_risk_free_rate()
+    return daily if daily is not None else settings_flat_rate

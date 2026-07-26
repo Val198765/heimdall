@@ -6,6 +6,7 @@ import { FrontierChart, type FrontierPoint } from "../components/FrontierChart";
 import { MultiSeriesChart, type NamedSeries } from "../components/MultiSeriesChart";
 import { StatTile } from "../components/StatTile";
 import { StrategyPicker, type SavedStrategy } from "../components/StrategyPicker";
+import { UniversePicker } from "../components/UniversePicker";
 import { WaterfallChart, type WaterfallItem } from "../components/WaterfallChart";
 
 const SLEEVE_COLORS = ["#3987e5", "#199e70", "#c98500", "#d55181", "#9085e9", "#e66767"];
@@ -78,11 +79,22 @@ type CostTotals = {
 
 type LeveragePoint = { date: string; nav: number; leverage_ratio: number; revolver_draw: number };
 
+type SleeveFundamentalLaw = {
+  information_coefficient: number | null;
+  breadth: number | null;
+  implied_information_ratio: number | null;
+};
+
 type OptimizeResponse = {
   ok: boolean;
+  mode: string;
   weights: Record<string, number>;
   expected_return_annualized: number;
   volatility_annualized: number;
+  ex_ante_tracking_error_annualized: number | null;
+  ex_ante_var_95: number | null;
+  transfer_coefficient: number | null;
+  sleeve_fundamental_law: Record<string, SleeveFundamentalLaw>;
   series: { date: string; blended_gross_cum_return: number; blended_net_cum_return: number; benchmark_cum_return: number }[];
   gross_metrics: Metrics | null;
   net_metrics: Metrics | null;
@@ -91,6 +103,8 @@ type OptimizeResponse = {
   frontier: FrontierPoint[];
   error: string | null;
 };
+
+type OptimizeMode = "risk_aversion" | "risk_budget";
 
 function pct(v: number | null | undefined, digits = 1): string {
   if (v === null || v === undefined) return "—";
@@ -112,6 +126,8 @@ export default function RiskPage() {
   const [end, setEnd] = useState("2024-09-15");
   const [maxGross, setMaxGross] = useState(1.0);
   const [riskAversion, setRiskAversion] = useState(5);
+  const [optimizeMode, setOptimizeMode] = useState<OptimizeMode>("risk_aversion");
+  const [targetTrackingError, setTargetTrackingError] = useState(0.1);
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<OptimizeResponse | null>(null);
 
@@ -160,14 +176,20 @@ export default function RiskPage() {
         end,
         max_gross_leverage: maxGross,
         risk_aversion: riskAversion,
+        target_tracking_error: optimizeMode === "risk_budget" ? targetTrackingError : null,
       });
       setResult(res);
     } catch (e) {
       setResult({
         ok: false,
+        mode: "mean_variance",
         weights: {},
         expected_return_annualized: 0,
         volatility_annualized: 0,
+        ex_ante_tracking_error_annualized: null,
+        ex_ante_var_95: null,
+        transfer_coefficient: null,
+        sleeve_fundamental_law: {},
         series: [],
         gross_metrics: null,
         net_metrics: null,
@@ -271,11 +293,9 @@ export default function RiskPage() {
                       placeholder="Symbols, comma separated"
                     />
                   ) : (
-                    <input
-                      className="input"
+                    <UniversePicker
                       value={sleeve.universeIndex}
-                      onChange={(e) => updateSleeve(sleeve.id, { universeIndex: e.target.value })}
-                      placeholder="Index universe"
+                      onChange={(index) => updateSleeve(sleeve.id, { universeIndex: index })}
                     />
                   )}
                   {result?.ok && (
@@ -320,47 +340,108 @@ export default function RiskPage() {
 
           <div className="mt-4 border-t pt-3" style={{ borderColor: "var(--border)" }}>
             <div className="panel-label mb-2">Risk Profile</div>
-            <div className="flex gap-2">
-              {RISK_PROFILES.map((p) => (
-                <button
-                  key={p.label}
-                  onClick={() => setRiskAversion(p.risk_aversion)}
-                  className="rounded px-2.5 py-1 text-[11px] font-medium"
-                  style={{
-                    background: riskAversion === p.risk_aversion ? "var(--series-1)" : "var(--panel-raised)",
-                    color: riskAversion === p.risk_aversion ? "var(--plane)" : "var(--text-secondary)",
-                  }}
-                >
-                  {p.label}
-                </button>
-              ))}
+            <div className="mb-2 flex gap-2">
+              <button
+                onClick={() => setOptimizeMode("risk_aversion")}
+                className="rounded px-2.5 py-1 text-[11px] font-medium"
+                style={{
+                  background: optimizeMode === "risk_aversion" ? "var(--series-1)" : "var(--panel-raised)",
+                  color: optimizeMode === "risk_aversion" ? "var(--plane)" : "var(--text-secondary)",
+                }}
+              >
+                Risk aversion (mean-variance)
+              </button>
+              <button
+                onClick={() => setOptimizeMode("risk_budget")}
+                className="rounded px-2.5 py-1 text-[11px] font-medium"
+                style={{
+                  background: optimizeMode === "risk_budget" ? "var(--series-1)" : "var(--panel-raised)",
+                  color: optimizeMode === "risk_budget" ? "var(--plane)" : "var(--text-secondary)",
+                }}
+              >
+                Risk budget (target tracking error)
+              </button>
             </div>
-            <div className="mt-3 grid grid-cols-3 gap-2">
-              <label className="block">
-                <span className="panel-label mb-1 block">Risk aversion</span>
-                <input
-                  type="number"
-                  step="0.5"
-                  className="input"
-                  value={riskAversion}
-                  onChange={(e) => setRiskAversion(parseFloat(e.target.value) || 0)}
-                />
-              </label>
-              <label className="block">
-                <span className="panel-label mb-1 block">Max gross leverage</span>
-                <input
-                  type="number"
-                  step="0.1"
-                  className="input"
-                  value={maxGross}
-                  onChange={(e) => setMaxGross(parseFloat(e.target.value) || 0)}
-                />
-              </label>
-              <label className="block">
-                <span className="panel-label mb-1 block">Benchmark</span>
-                <input className="input" value={benchmark} onChange={(e) => setBenchmark(e.target.value)} />
-              </label>
-            </div>
+
+            {optimizeMode === "risk_aversion" ? (
+              <>
+                <div className="flex gap-2">
+                  {RISK_PROFILES.map((p) => (
+                    <button
+                      key={p.label}
+                      onClick={() => setRiskAversion(p.risk_aversion)}
+                      className="rounded px-2.5 py-1 text-[11px] font-medium"
+                      style={{
+                        background: riskAversion === p.risk_aversion ? "var(--series-1)" : "var(--panel-raised)",
+                        color: riskAversion === p.risk_aversion ? "var(--plane)" : "var(--text-secondary)",
+                      }}
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="mt-3 grid grid-cols-3 gap-2">
+                  <label className="block">
+                    <span className="panel-label mb-1 block">Risk aversion</span>
+                    <input
+                      type="number"
+                      step="0.5"
+                      className="input"
+                      value={riskAversion}
+                      onChange={(e) => setRiskAversion(parseFloat(e.target.value) || 0)}
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="panel-label mb-1 block">Max gross leverage</span>
+                    <input
+                      type="number"
+                      step="0.1"
+                      className="input"
+                      value={maxGross}
+                      onChange={(e) => setMaxGross(parseFloat(e.target.value) || 0)}
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="panel-label mb-1 block">Benchmark</span>
+                    <input className="input" value={benchmark} onChange={(e) => setBenchmark(e.target.value)} />
+                  </label>
+                </div>
+              </>
+            ) : (
+              <>
+                <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                  Maximizes expected return subject to forecasted (ex-ante, shrinkage-covariance) tracking error
+                  staying under this budget — a risk figure a PM actually sets, instead of an abstract aversion score.
+                </p>
+                <div className="mt-2 grid grid-cols-3 gap-2">
+                  <label className="block">
+                    <span className="panel-label mb-1 block">Target tracking error (ann. %)</span>
+                    <input
+                      type="number"
+                      step="1"
+                      min="0"
+                      className="input"
+                      value={targetTrackingError * 100}
+                      onChange={(e) => setTargetTrackingError((parseFloat(e.target.value) || 0) / 100)}
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="panel-label mb-1 block">Max gross leverage</span>
+                    <input
+                      type="number"
+                      step="0.1"
+                      className="input"
+                      value={maxGross}
+                      onChange={(e) => setMaxGross(parseFloat(e.target.value) || 0)}
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="panel-label mb-1 block">Benchmark</span>
+                    <input className="input" value={benchmark} onChange={(e) => setBenchmark(e.target.value)} />
+                  </label>
+                </div>
+              </>
+            )}
             <div className="mt-2 grid grid-cols-2 gap-2">
               <label className="block">
                 <span className="panel-label mb-1 block">Start</span>
@@ -424,6 +505,58 @@ export default function RiskPage() {
             <StatTile label="Max Drawdown" value={pct(result.net_metrics.max_drawdown)} tone="bad" />
             <StatTile label="Sharpe" value={num(result.net_metrics.sharpe)} />
           </div>
+        </div>
+      )}
+
+      {result?.ok && (
+        <div className="panel mt-4 p-4">
+          <div className="mb-4 flex items-baseline justify-between">
+            <div className="panel-label">Ex Ante Risk &amp; Fundamental Law</div>
+            <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+              Forecasted (before-the-fact) risk, and each sleeve&apos;s Grinold-Kahn skill diagnostics.
+            </p>
+          </div>
+          <div className="grid grid-cols-3 gap-6 sm:grid-cols-4">
+            <StatTile label="Ex Ante Tracking Error" value={pct(result.ex_ante_tracking_error_annualized)} />
+            <StatTile label="Ex Ante VaR 95% (daily)" value={pct(result.ex_ante_var_95, 2)} tone="bad" />
+            <StatTile label="Transfer Coefficient" value={num(result.transfer_coefficient)} />
+            <StatTile label="Mode" value={result.mode === "risk_budgeted" ? "Risk budget" : "Risk aversion"} />
+          </div>
+
+          {Object.keys(result.sleeve_fundamental_law).length > 0 && (
+            <div className="mt-4 overflow-auto text-[12px]">
+              <table className="w-full text-left">
+                <thead>
+                  <tr className="panel-label">
+                    <th className="pb-1.5 pr-4">Sleeve</th>
+                    <th className="pb-1.5 pr-4">Information Coefficient</th>
+                    <th className="pb-1.5 pr-4">Breadth (bets/yr)</th>
+                    <th className="pb-1.5">Implied IR (IC × √BR)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {Object.entries(result.sleeve_fundamental_law).map(([name, fl]) => (
+                    <tr key={name} className="border-t" style={{ borderColor: "var(--gridline)" }}>
+                      <td className="py-1 pr-4" style={{ color: "var(--text-primary)" }}>{name}</td>
+                      <td className="tabular py-1 pr-4" style={{ color: "var(--text-secondary)" }}>
+                        {num(fl.information_coefficient, 4)}
+                      </td>
+                      <td className="tabular py-1 pr-4" style={{ color: "var(--text-secondary)" }}>
+                        {fl.breadth === null ? "—" : fl.breadth.toFixed(0)}
+                      </td>
+                      <td className="tabular py-1" style={{ color: "var(--text-secondary)" }}>
+                        {num(fl.implied_information_ratio)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <p className="mt-2 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                IC is null for equal-weight in/out strategies — it needs differentiated conviction across
+                names, not just a binary decision, to correlate against subsequent returns.
+              </p>
+            </div>
+          )}
         </div>
       )}
     </div>

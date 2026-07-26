@@ -23,7 +23,7 @@ else (the API server, the engine, the cache) runs anywhere Python 3.12 runs.
 ```
 app/
   data/       # DataFeed protocol + adapters (see docs/ARCHITECTURE.md for the acquisition/
-              #   consumption split): NorgateFeed, CachedFeed, CompositeFeed, JMTLBlendedFeed
+              #   consumption split): NorgateFeed, DuckDBFeed, CompositeFeed
   engine/     # Strategy protocol, BacktestEngine (timing + cost/NAV walk), strategy code
               #   runner, sleeves.py (multi-sleeve blending)
   analytics/  # ex_post (realized metrics), ex_ante (stub), optimizer (mean-variance),

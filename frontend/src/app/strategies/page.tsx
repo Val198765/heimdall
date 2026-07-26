@@ -2,7 +2,9 @@
 
 import { useEffect, useState } from "react";
 import { apiDelete, apiGet, apiPost } from "@/lib/api";
+import { BacktestResultPanel, type BacktestResultShape } from "../components/BacktestResultPanel";
 import type { SavedStrategy } from "../components/StrategyPicker";
+import { UniversePicker } from "../components/UniversePicker";
 
 const DEFAULT_CODE = `# on_rebalance receives a MarketSnapshot (as_of date, bars per symbol
 # with all history up to and including that date) and returns target weights.
@@ -21,16 +23,25 @@ type RunResult = {
 };
 
 type UniverseMode = "symbols" | "index";
+type OutputMode = "weights" | "backtest";
 
 export default function StrategiesPage() {
   const [code, setCode] = useState(DEFAULT_CODE);
   const [universeMode, setUniverseMode] = useState<UniverseMode>("symbols");
   const [symbols, setSymbols] = useState("AAPL,MSFT");
   const [universeIndex, setUniverseIndex] = useState("Dow Jones Industrial Average");
+  const [benchmark, setBenchmark] = useState("SPY");
   const [start, setStart] = useState("2024-08-01");
   const [end, setEnd] = useState("2024-08-15");
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<RunResult | null>(null);
+
+  const [backtestRunning, setBacktestRunning] = useState(false);
+  const [backtestResult, setBacktestResult] = useState<BacktestResultShape | null>(null);
+  const [outputMode, setOutputMode] = useState<OutputMode>("weights");
+  const [wholeShares, setWholeShares] = useState(false);
+  const [minCashPct, setMinCashPct] = useState(0);
+  const [maxGrossLeverage, setMaxGrossLeverage] = useState(1.0);
 
   const [strategyName, setStrategyName] = useState("");
   const [library, setLibrary] = useState<SavedStrategy[]>([]);
@@ -47,6 +58,7 @@ export default function StrategiesPage() {
   const run = async () => {
     setRunning(true);
     setResult(null);
+    setOutputMode("weights");
     try {
       const res = await apiPost<RunResult>("/strategies/run", {
         code,
@@ -60,6 +72,30 @@ export default function StrategiesPage() {
       setResult({ ok: false, results: [], error: String(e) });
     } finally {
       setRunning(false);
+    }
+  };
+
+  const runBacktest = async () => {
+    setBacktestRunning(true);
+    setBacktestResult(null);
+    setOutputMode("backtest");
+    try {
+      const res = await apiPost<BacktestResultShape>("/backtest/run", {
+        code,
+        symbols: universeMode === "symbols" ? symbols.split(",").map((s) => s.trim()).filter(Boolean) : null,
+        universe_index: universeMode === "index" ? universeIndex : null,
+        benchmark_symbol: benchmark,
+        start,
+        end,
+        whole_shares: wholeShares,
+        min_cash_pct: minCashPct / 100,
+        max_gross_leverage: maxGrossLeverage,
+      });
+      setBacktestResult(res);
+    } catch (e) {
+      setBacktestResult({ ok: false, series: [], gross_metrics: null, net_metrics: null, cost_totals: null, leverage_series: [], error: String(e) });
+    } finally {
+      setBacktestRunning(false);
     }
   };
 
@@ -145,16 +181,15 @@ export default function StrategiesPage() {
             {universeMode === "symbols" ? (
               <input className="input" value={symbols} onChange={(e) => setSymbols(e.target.value)} placeholder="Symbols, comma separated" />
             ) : (
-              <input
-                className="input"
-                value={universeIndex}
-                onChange={(e) => setUniverseIndex(e.target.value)}
-                placeholder="e.g. Dow Jones Industrial Average"
-              />
+              <UniversePicker value={universeIndex} onChange={setUniverseIndex} />
             )}
           </div>
 
-          <div className="mt-3 grid grid-cols-2 gap-2">
+          <div className="mt-3 grid grid-cols-3 gap-2">
+            <label className="block">
+              <span className="panel-label mb-1 block">Benchmark</span>
+              <input className="input" value={benchmark} onChange={(e) => setBenchmark(e.target.value)} />
+            </label>
             <label className="block">
               <span className="panel-label mb-1 block">Start</span>
               <input type="date" className="input" value={start} onChange={(e) => setStart(e.target.value)} />
@@ -165,9 +200,48 @@ export default function StrategiesPage() {
             </label>
           </div>
 
-          <button onClick={run} disabled={running} className="btn-primary mt-3">
-            {running ? "Running…" : "Run strategy"}
-          </button>
+          <div className="mt-3 border-t pt-3" style={{ borderColor: "var(--border)" }}>
+            <label className="flex items-center gap-2 text-[12px]" style={{ color: "var(--text-secondary)" }}>
+              <input type="checkbox" checked={wholeShares} onChange={(e) => setWholeShares(e.target.checked)} />
+              Whole shares (real dividend cash + splits, reinvested at next rebalance)
+            </label>
+            {wholeShares && (
+              <div className="mt-2 grid grid-cols-2 gap-2">
+                <label className="block">
+                  <span className="panel-label mb-1 block">Min cash on hand (%)</span>
+                  <input
+                    type="number"
+                    step="1"
+                    min="0"
+                    max="100"
+                    className="input"
+                    value={minCashPct}
+                    onChange={(e) => setMinCashPct(parseFloat(e.target.value) || 0)}
+                  />
+                </label>
+                <label className="block">
+                  <span className="panel-label mb-1 block">Max gross leverage</span>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min="0"
+                    className="input"
+                    value={maxGrossLeverage}
+                    onChange={(e) => setMaxGrossLeverage(parseFloat(e.target.value) || 0)}
+                  />
+                </label>
+              </div>
+            )}
+          </div>
+
+          <div className="mt-3 flex gap-2">
+            <button onClick={run} disabled={running} className="btn-primary flex-1">
+              {running ? "Running…" : "Run weights"}
+            </button>
+            <button onClick={runBacktest} disabled={backtestRunning} className="btn-primary flex-1">
+              {backtestRunning ? "Backtesting…" : "Run backtest"}
+            </button>
+          </div>
 
           <div className="mt-3 flex items-center gap-2 border-t pt-3" style={{ borderColor: "var(--border)" }}>
             <input
@@ -185,35 +259,70 @@ export default function StrategiesPage() {
         </div>
 
         <div className="panel p-3">
-          <div className="panel-label mb-2">Output</div>
-          {!result && <p className="text-[12px]" style={{ color: "var(--text-muted)" }}>No run yet.</p>}
-          {result && !result.ok && (
-            <p className="whitespace-pre-wrap text-[12px]" style={{ color: "var(--status-critical)" }}>
-              {result.error}
-            </p>
+          <div className="mb-2 flex items-center justify-between">
+            <div className="panel-label">Output</div>
+            <div className="flex gap-1">
+              <button
+                onClick={() => setOutputMode("weights")}
+                className="rounded px-2 py-0.5 text-[11px] font-medium"
+                style={{
+                  background: outputMode === "weights" ? "var(--series-1)" : "var(--panel-raised)",
+                  color: outputMode === "weights" ? "var(--plane)" : "var(--text-secondary)",
+                }}
+              >
+                Weights
+              </button>
+              <button
+                onClick={() => setOutputMode("backtest")}
+                className="rounded px-2 py-0.5 text-[11px] font-medium"
+                style={{
+                  background: outputMode === "backtest" ? "var(--series-1)" : "var(--panel-raised)",
+                  color: outputMode === "backtest" ? "var(--plane)" : "var(--text-secondary)",
+                }}
+              >
+                Backtest
+              </button>
+            </div>
+          </div>
+
+          {outputMode === "weights" && (
+            <>
+              {!result && <p className="text-[12px]" style={{ color: "var(--text-muted)" }}>No run yet.</p>}
+              {result && !result.ok && (
+                <p className="whitespace-pre-wrap text-[12px]" style={{ color: "var(--status-critical)" }}>
+                  {result.error}
+                </p>
+              )}
+              {result && result.ok && (
+                <div className="max-h-96 overflow-auto text-[12px]">
+                  <table className="w-full text-left">
+                    <thead>
+                      <tr className="panel-label">
+                        <th className="pb-1.5 pr-4">Date</th>
+                        <th className="pb-1.5">Weights</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {result.results.map((r) => (
+                        <tr key={r.date} className="border-t" style={{ borderColor: "var(--gridline)" }}>
+                          <td className="tabular py-1 pr-4" style={{ color: "var(--text-secondary)" }}>{r.date}</td>
+                          <td className="tabular py-1" style={{ color: "var(--text-primary)" }}>
+                            {Object.entries(r.weights)
+                              .map(([s, w]) => `${s}: ${w.toFixed(4)}`)
+                              .join("  ")}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </>
           )}
-          {result && result.ok && (
-            <div className="max-h-96 overflow-auto text-[12px]">
-              <table className="w-full text-left">
-                <thead>
-                  <tr className="panel-label">
-                    <th className="pb-1.5 pr-4">Date</th>
-                    <th className="pb-1.5">Weights</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {result.results.map((r) => (
-                    <tr key={r.date} className="border-t" style={{ borderColor: "var(--gridline)" }}>
-                      <td className="tabular py-1 pr-4" style={{ color: "var(--text-secondary)" }}>{r.date}</td>
-                      <td className="tabular py-1" style={{ color: "var(--text-primary)" }}>
-                        {Object.entries(r.weights)
-                          .map(([s, w]) => `${s}: ${w.toFixed(4)}`)
-                          .join("  ")}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+
+          {outputMode === "backtest" && (
+            <div className="max-h-[36rem] overflow-auto">
+              <BacktestResultPanel result={backtestResult} benchmarkLabel={`Benchmark (${benchmark})`} />
             </div>
           )}
         </div>

@@ -12,6 +12,7 @@ from pydantic import BaseModel, model_validator
 from app.analytics.costs import CostModel
 from app.analytics.ex_post import compute_metrics
 from app.api.schemas import CostTotals, LeveragePoint, Metrics, build_leverage_series
+from app.core.risk_free_rates import effective_risk_free_rate
 from app.core.settings_store import default_cost_model, load_settings
 from app.data.default_feed import default_feed
 from app.engine.backtest import apply_cost_model
@@ -94,7 +95,8 @@ def run_portfolio_backtest(request: BlendRequest) -> BlendResponse:
     blended_gross, blended_turnover, blended_leverage = blend_sleeves(sleeve_results, weights)
     benchmark_returns = benchmark_returns.reindex(blended_gross.index).fillna(0)
 
-    cost_model = request.cost_model or default_cost_model(load_settings())
+    settings = load_settings()
+    cost_model = request.cost_model or default_cost_model(settings)
     net_returns, nav, revolver_draw, cost_totals = apply_cost_model(
         blended_gross, blended_turnover, blended_leverage, cost_model
     )
@@ -120,8 +122,9 @@ def run_portfolio_backtest(request: BlendRequest) -> BlendResponse:
             SleevePoint(date=str(d.date()), cum_return=float(cum.loc[d])) for d in cum.index
         ]
 
-    gross_metrics = Metrics(**compute_metrics(blended_gross, benchmark_returns))
-    net_metrics = Metrics(**compute_metrics(net_returns, benchmark_returns))
+    risk_free = effective_risk_free_rate(settings.risk_free_rate)
+    gross_metrics = Metrics(**compute_metrics(blended_gross, benchmark_returns, risk_free))
+    net_metrics = Metrics(**compute_metrics(net_returns, benchmark_returns, risk_free))
 
     return BlendResponse(
         ok=True,

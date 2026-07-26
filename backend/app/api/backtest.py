@@ -6,6 +6,7 @@ from pydantic import BaseModel, model_validator
 from app.analytics.costs import CostModel
 from app.analytics.ex_post import compute_metrics
 from app.api.schemas import CostTotals, LeveragePoint, Metrics, build_leverage_series
+from app.core.risk_free_rates import effective_risk_free_rate
 from app.core.settings_store import default_cost_model, load_settings
 from app.data.default_feed import default_feed
 from app.engine.backtest import BacktestEngine
@@ -22,6 +23,9 @@ class RunBacktestRequest(BaseModel):
     start: date
     end: date
     cost_model: CostModel | None = None
+    whole_shares: bool = False
+    min_cash_pct: float = 0.0
+    max_gross_leverage: float = 1.0
 
     @model_validator(mode="after")
     def _exactly_one_universe_source(self) -> "RunBacktestRequest":
@@ -49,7 +53,8 @@ class RunBacktestResponse(BaseModel):
 
 @router.post("/run", response_model=RunBacktestResponse)
 def run_backtest(request: RunBacktestRequest) -> RunBacktestResponse:
-    cost_model = request.cost_model or default_cost_model(load_settings())
+    settings = load_settings()
+    cost_model = request.cost_model or default_cost_model(settings)
 
     try:
         strategy = CodeStrategy(compile_on_rebalance(request.code))
@@ -62,6 +67,9 @@ def run_backtest(request: RunBacktestRequest) -> RunBacktestResponse:
             end=request.end,
             universe_index=request.universe_index,
             cost_model=cost_model,
+            whole_shares=request.whole_shares,
+            min_cash_pct=request.min_cash_pct,
+            max_gross_leverage=request.max_gross_leverage,
         )
     except StrategyRunError as exc:
         return RunBacktestResponse(ok=False, error=str(exc))
@@ -82,8 +90,9 @@ def run_backtest(request: RunBacktestRequest) -> RunBacktestResponse:
         for d in gross_cum.index
     ]
 
-    gross_metrics = Metrics(**compute_metrics(result.portfolio_returns, result.benchmark_returns))
-    net_metrics = Metrics(**compute_metrics(result.net_returns, result.benchmark_returns))
+    risk_free = effective_risk_free_rate(settings.risk_free_rate)
+    gross_metrics = Metrics(**compute_metrics(result.portfolio_returns, result.benchmark_returns, risk_free))
+    net_metrics = Metrics(**compute_metrics(result.net_returns, result.benchmark_returns, risk_free))
     cost_totals = CostTotals(**result.cost_totals) if result.cost_totals else None
     leverage_series = build_leverage_series(result.nav, result.leverage_ratio, result.revolver_draw)
 

@@ -3,6 +3,16 @@
 Requires the Norgate Data Updater running locally and the `norgatedata` package.
 This is the canonical EOD source: prices, index constituents, and corporate-action-adjusted
 history all come from here.
+
+Adjustment convention: bars are fetched with `StockPriceAdjustmentType.CAPITAL` (splits/capital
+changes folded into `close` so it's comparable across a split boundary; ordinary dividends are
+*not* reinvested into `close`) rather than `TOTALRETURN` (which reinvests dividends directly
+into the price series, the norgatedata default). CAPITAL is what makes real per-share dividend
+cash amounts and split events visible as discrete facts (`dividend`, `split_ratio` below)
+instead of smearing them permanently into every downstream close price — required for the
+whole-share/cash-ledger accounting in `engine/share_accounting.py`, and also why the ordinary
+fractional-weight `BacktestEngine` adds dividend income back into its own return calculation
+explicitly (see `engine/backtest.py`) rather than getting it "for free" from the adjusted price.
 """
 
 from __future__ import annotations
@@ -12,19 +22,45 @@ from datetime import date
 import pandas as pd
 
 
+def _infer_split_ratios(bars: pd.DataFrame, tolerance: float = 0.01) -> pd.Series:
+    """CAPITAL-adjusted `close` folds splits in (continuous across a split boundary), while
+    `unadjusted_close` is the literal traded price -- so their ratio (the cumulative
+    back-adjustment factor) is constant between splits and jumps by exactly the split multiple
+    on a split's effective date. This recovers that multiple without a separate corporate
+    actions feed. Small (`tolerance`) float noise is treated as "no split," not a fractional one.
+    """
+    if bars.empty or "unadjusted_close" not in bars.columns:
+        return pd.Series(1.0, index=bars.index)
+    adjustment_factor = bars["unadjusted_close"] / bars["close"].replace(0, pd.NA)
+    ratio = (adjustment_factor.shift(1) / adjustment_factor).fillna(1.0)
+    return ratio.where((ratio - 1).abs() > tolerance, 1.0)
+
+
 class NorgateFeed:
     def get_eod_bars(self, symbol: str, start: date, end: date) -> pd.DataFrame:
         import norgatedata
 
         prices = norgatedata.price_timeseries(
             symbol,
+            stock_price_adjustment_setting=norgatedata.StockPriceAdjustmentType.CAPITAL,
             start_date=start.isoformat(),
             end_date=end.isoformat(),
             format="pandas-dataframe",
         )
-        return prices.rename(
-            columns={"Open": "open", "High": "high", "Low": "low", "Close": "close", "Volume": "volume"}
+        bars = prices.rename(
+            columns={
+                "Open": "open",
+                "High": "high",
+                "Low": "low",
+                "Close": "close",
+                "Volume": "volume",
+                "Turnover": "turnover",
+                "Unadjusted Close": "unadjusted_close",
+                "Dividend": "dividend",
+            }
         )
+        bars["split_ratio"] = _infer_split_ratios(bars)
+        return bars
 
     def get_index_constituents(self, index_symbol: str, as_of: date) -> list[str]:
         """Point-in-time, survivorship-bias-free membership: checks each symbol that was ever
@@ -46,7 +82,8 @@ class NorgateFeed:
         """The full historical roster: every symbol that was ever a constituent of the index.
         Slow-ish on live Norgate (this is a single watchlist lookup, cheap) — it's
         `get_index_constituents` that's the expensive one on a large index without the
-        Parquet cache synced, since it iterates this whole roster per call."""
+        Parquet cache synced first (`scripts/sync_norgate_cache.py`). Large universes should
+        always go through the cache."""
         import norgatedata
 
         return norgatedata.watchlist_symbols(f"{index_symbol} Current & Past")

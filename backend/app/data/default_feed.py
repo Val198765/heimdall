@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from app.data.cache_feed import CachedFeed
 from app.data.feed import CompositeFeed
 from app.data.norgate_feed import NorgateFeed
+from app.data.timeseries_db import DuckDBFeed
 
-default_feed = CompositeFeed(primary=CachedFeed(), fallback=NorgateFeed())
+default_feed = CompositeFeed(primary=DuckDBFeed(), fallback=NorgateFeed())

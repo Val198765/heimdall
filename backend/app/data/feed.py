@@ -28,6 +28,26 @@ class DataFeed(Protocol):
         ...
 
 
+def get_eod_bars_bulk(feed: DataFeed, symbols: list[str], start: date, end: date) -> dict[str, pd.DataFrame]:
+    """Fetches bars for many symbols in one call when `feed` supports the optional bulk
+    extension (currently `DuckDBFeed` — one SQL scan instead of N file opens/IPC round-trips),
+    falling back to a per-symbol loop otherwise. Callers (BacktestEngine, runner) should use
+    this instead of looping `get_eod_bars` themselves."""
+    bulk = getattr(feed, "get_eod_bars_bulk", None)
+    if bulk is not None:
+        return bulk(symbols, start, end)
+    return {s: feed.get_eod_bars(s, start, end) for s in symbols}
+
+
+def get_constituents_frame(feed: DataFeed, index_symbol: str) -> pd.DataFrame | None:
+    """Returns the full date x symbol membership matrix in one call when `feed` supports the
+    optional bulk extension (currently `DuckDBFeed`/`CachedFeed`), or `None` when it doesn't
+    (e.g. live `NorgateFeed`, which has no cheap bulk membership call) — callers should fall
+    back to per-day `get_index_constituents` calls in that case."""
+    getter = getattr(feed, "get_constituents_frame", None)
+    return getter(index_symbol) if getter is not None else None
+
+
 class CompositeFeed:
     """Tries `primary` first (fast, portable), falls back to `fallback` on a cache miss.
     Point the engine at this rather than either feed directly."""
@@ -62,3 +82,19 @@ class CompositeFeed:
             return self.primary.get_universe_symbols(index_symbol)
         except CacheMissError:
             return self.fallback.get_universe_symbols(index_symbol)
+
+    def get_eod_bars_bulk(self, symbols: list[str], start: date, end: date) -> dict[str, pd.DataFrame]:
+        """Bulk path: ask `primary` for everything it has in one shot, then fill in any
+        symbols it came back without (cache miss) one at a time from `fallback`."""
+        primary_bulk = get_eod_bars_bulk(self.primary, symbols, start, end)
+        missing = [s for s in symbols if s not in primary_bulk or primary_bulk[s].empty]
+        if not missing:
+            return primary_bulk
+        for s in missing:
+            primary_bulk[s] = self.fallback.get_eod_bars(s, start, end)
+        return primary_bulk
+
+    def get_constituents_frame(self, index_symbol: str) -> pd.DataFrame | None:
+        """`None` propagates to callers as "no bulk membership available, fall back to
+        per-day calls" — there's no meaningful fallback-feed equivalent of a bulk frame."""
+        return get_constituents_frame(self.primary, index_symbol)

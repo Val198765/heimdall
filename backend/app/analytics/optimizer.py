@@ -64,6 +64,64 @@ def portfolio_stats(weights: pd.Series, mu: pd.Series, cov: pd.DataFrame) -> tup
     return expected_return, volatility
 
 
+def risk_budgeted_weights(
+    mu: pd.Series,
+    ex_ante_cov: pd.DataFrame,
+    bounds: dict[str, tuple[float, float]],
+    max_gross_leverage: float,
+    target_tracking_error: float,
+) -> pd.Series:
+    """Institutional risk-budgeting mode: maximize expected return subject to forecasted
+    (ex ante) tracking error <= `target_tracking_error` (annualized), per-sleeve weight bounds,
+    and a gross leverage cap -- replacing the abstract `risk_aversion` scalar with an actual
+    risk *budget* a PM would set (e.g. "150bps of ex-ante active risk"), sized against the
+    Ledoit-Wolf shrinkage covariance in `analytics/ex_ante.py` rather than the raw sample
+    covariance `mean_variance_weights` uses.
+
+    Falls back to the tightest feasible point (scaled toward zero) if even a fully-conservative
+    allocation can't hit the tracking-error budget -- SLSQP with a good starting point almost
+    always succeeds here since the constraint set is convex-ish and the feasible region always
+    contains zero."""
+    names = list(mu.index)
+    mu_arr = mu.reindex(names).to_numpy()
+    cov_arr = ex_ante_cov.reindex(index=names, columns=names).to_numpy()
+    bounds_list = [bounds.get(name, (0.0, 1.0)) for name in names]
+
+    def neg_expected_return(w: np.ndarray) -> float:
+        return -float(mu_arr @ w)
+
+    def tracking_error_slack(w: np.ndarray) -> float:
+        variance = float(w @ cov_arr @ w)
+        te = (max(variance, 0.0) ** 0.5) * (252**0.5)
+        return target_tracking_error - te
+
+    def leverage_slack(w: np.ndarray) -> float:
+        return max_gross_leverage - float(np.sum(np.abs(w)))
+
+    x0 = np.array([(lo + hi) / 2 for lo, hi in bounds_list])
+    # Shrink the starting point until it's feasible on both constraints -- SLSQP needs a
+    # starting point inside (or near) the feasible region to converge reliably.
+    for _ in range(50):
+        if tracking_error_slack(x0) >= 0 and leverage_slack(x0) >= 0:
+            break
+        x0 = x0 * 0.9
+
+    constraints = [
+        {"type": "ineq", "fun": tracking_error_slack},
+        {"type": "ineq", "fun": leverage_slack},
+    ]
+    result = minimize(
+        neg_expected_return,
+        x0=x0,
+        method="SLSQP",
+        bounds=bounds_list,
+        constraints=constraints,
+        options={"maxiter": 300, "ftol": 1e-10},
+    )
+    weights = result.x if result.success else x0
+    return pd.Series(weights, index=names)
+
+
 def efficient_frontier(
     mu: pd.Series,
     cov: pd.DataFrame,

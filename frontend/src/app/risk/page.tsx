@@ -27,6 +27,8 @@ type Sleeve = {
   code: string;
   minWeight: number;
   maxWeight: number;
+  viewReturn: string;
+  viewConfidence: number;
 };
 
 const DEFAULT_SLEEVES: Sleeve[] = [
@@ -43,6 +45,8 @@ const DEFAULT_SLEEVES: Sleeve[] = [
 `,
     minWeight: 0,
     maxWeight: 1,
+    viewReturn: "",
+    viewConfidence: 0.5,
   },
   {
     id: "2",
@@ -55,6 +59,8 @@ const DEFAULT_SLEEVES: Sleeve[] = [
 `,
     minWeight: 0,
     maxWeight: 1,
+    viewReturn: "",
+    viewConfidence: 0.5,
   },
 ];
 
@@ -87,9 +93,25 @@ type SleeveFundamentalLaw = {
   implied_information_ratio: number | null;
 };
 
+type StressTestResult = {
+  scenario: string;
+  kind: string;
+  magnitude: number;
+  projected_loss_pct: number;
+  detail: string;
+};
+
+type ResampledWeight = {
+  sleeve: string;
+  point_estimate: number;
+  resampled_mean: number;
+  resampled_std: number;
+};
+
 type OptimizeResponse = {
   ok: boolean;
   mode: string;
+  return_model: string;
   weights: Record<string, number>;
   expected_return_annualized: number;
   volatility_annualized: number;
@@ -103,6 +125,8 @@ type OptimizeResponse = {
   cost_totals: CostTotals | null;
   leverage_series: LeveragePoint[];
   frontier: FrontierPoint[];
+  stress_tests: StressTestResult[];
+  resampled_weights: ResampledWeight[];
   error: string | null;
 };
 
@@ -130,6 +154,9 @@ export default function RiskPage() {
   const [riskAversion, setRiskAversion] = useState(5);
   const [optimizeMode, setOptimizeMode] = useState<OptimizeMode>("risk_aversion");
   const [targetTrackingError, setTargetTrackingError] = useState(0.1);
+  const [useBlackLitterman, setUseBlackLitterman] = useState(false);
+  const [runResampling, setRunResampling] = useState(false);
+  const [nResamples, setNResamples] = useState(300);
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<OptimizeResponse | null>(null);
 
@@ -156,6 +183,8 @@ export default function RiskPage() {
           code: strategy.code,
           minWeight: 0,
           maxWeight: 1,
+          viewReturn: "",
+          viewConfidence: 0.5,
         },
       ];
     });
@@ -164,6 +193,17 @@ export default function RiskPage() {
   const run = async () => {
     setRunning(true);
     try {
+      const sleeveViews: Record<string, number> = {};
+      const viewConfidence: Record<string, number> = {};
+      if (useBlackLitterman) {
+        for (const s of sleeves) {
+          const parsed = parseFloat(s.viewReturn);
+          if (s.viewReturn.trim() !== "" && !Number.isNaN(parsed)) {
+            sleeveViews[s.name] = parsed / 100;
+            viewConfidence[s.name] = s.viewConfidence;
+          }
+        }
+      }
       const res = await apiPost<OptimizeResponse>("/risk/optimize", {
         sleeves: sleeves.map((s) => ({
           name: s.name,
@@ -179,12 +219,17 @@ export default function RiskPage() {
         max_gross_leverage: maxGross,
         risk_aversion: riskAversion,
         target_tracking_error: optimizeMode === "risk_budget" ? targetTrackingError : null,
+        sleeve_views: sleeveViews,
+        view_confidence: viewConfidence,
+        run_resampling: runResampling,
+        n_resamples: nResamples,
       });
       setResult(res);
     } catch (e) {
       setResult({
         ok: false,
         mode: "mean_variance",
+        return_model: "sample_mean",
         weights: {},
         expected_return_annualized: 0,
         volatility_annualized: 0,
@@ -198,6 +243,8 @@ export default function RiskPage() {
         cost_totals: null,
         leverage_series: [],
         frontier: [],
+        stress_tests: [],
+        resampled_weights: [],
         error: String(e),
       });
     } finally {
@@ -454,6 +501,85 @@ export default function RiskPage() {
             </div>
           </div>
 
+          <div className="mt-4 border-t pt-3" style={{ borderColor: "var(--border)" }}>
+            <label className="flex items-center gap-2 text-[12px] font-medium">
+              <input
+                type="checkbox"
+                checked={useBlackLitterman}
+                onChange={(e) => setUseBlackLitterman(e.target.checked)}
+              />
+              Black-Litterman views
+            </label>
+            <p className="mt-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
+              Blends each sleeve&apos;s equilibrium return (reverse-optimized from an equal sleeve weighting) with an
+              optional PM view, instead of trusting the raw historical sample mean. A blank view leaves that
+              sleeve at equilibrium.
+            </p>
+            {useBlackLitterman && (
+              <div className="mt-2 grid gap-2">
+                {sleeves.map((sleeve, i) => (
+                  <div key={sleeve.id} className="grid grid-cols-[1fr_110px_110px] items-center gap-2">
+                    <span className="text-[12px]" style={{ color: SLEEVE_COLORS[i % SLEEVE_COLORS.length] }}>
+                      {sleeve.name}
+                    </span>
+                    <label className="block">
+                      <span className="panel-label mb-1 block">View (ann. %)</span>
+                      <input
+                        type="number"
+                        step="1"
+                        className="input"
+                        placeholder="—"
+                        value={sleeve.viewReturn}
+                        onChange={(e) => updateSleeve(sleeve.id, { viewReturn: e.target.value })}
+                      />
+                    </label>
+                    <label className="block">
+                      <span className="panel-label mb-1 block">Confidence</span>
+                      <input
+                        type="number"
+                        step="0.05"
+                        min="0.01"
+                        max="0.99"
+                        className="input"
+                        value={sleeve.viewConfidence}
+                        onChange={(e) => updateSleeve(sleeve.id, { viewConfidence: parseFloat(e.target.value) || 0.5 })}
+                      />
+                    </label>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="mt-4 border-t pt-3" style={{ borderColor: "var(--border)" }}>
+            <label className="flex items-center gap-2 text-[12px] font-medium">
+              <input
+                type="checkbox"
+                checked={runResampling}
+                onChange={(e) => setRunResampling(e.target.checked)}
+              />
+              Michaud resampled frontier
+            </label>
+            <p className="mt-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
+              Bootstrap-resamples the sleeve return history and re-solves the risk-aversion mean-variance objective
+              many times, averaging the result — a robustness check on how much the point-estimate allocation above
+              is estimation noise vs. signal.
+            </p>
+            {runResampling && (
+              <label className="mt-2 block w-40">
+                <span className="panel-label mb-1 block">Resamples</span>
+                <input
+                  type="number"
+                  step="50"
+                  min="10"
+                  className="input"
+                  value={nResamples}
+                  onChange={(e) => setNResamples(parseInt(e.target.value, 10) || 100)}
+                />
+              </label>
+            )}
+          </div>
+
           <button onClick={run} disabled={running} className="btn-primary mt-3">
             {running ? "Optimizing…" : "Run optimization"}
           </button>
@@ -516,11 +642,15 @@ export default function RiskPage() {
               Forecasted (before-the-fact) risk, and each sleeve&apos;s Grinold-Kahn skill diagnostics.
             </p>
           </div>
-          <div className="grid grid-cols-3 gap-6 sm:grid-cols-4">
+          <div className="grid grid-cols-3 gap-6 sm:grid-cols-5">
             <StatTile label="Ex Ante Tracking Error" value={pct(result.ex_ante_tracking_error_annualized)} />
             <StatTile label="Ex Ante VaR 95% (daily)" value={pct(result.ex_ante_var_95, 2)} tone="bad" />
             <StatTile label="Transfer Coefficient" value={num(result.transfer_coefficient)} />
             <StatTile label="Mode" value={result.mode === "risk_budgeted" ? "Risk budget" : "Risk aversion"} />
+            <StatTile
+              label="Return Model"
+              value={result.return_model === "black_litterman" ? "Black-Litterman" : "Sample mean"}
+            />
           </div>
 
           {Object.keys(result.sleeve_fundamental_law).length > 0 && (
@@ -564,6 +694,77 @@ export default function RiskPage() {
               </p>
             </div>
           )}
+        </div>
+      )}
+
+      {result?.ok && result.stress_tests.length > 0 && (
+        <div className="panel mt-4 p-4">
+          <div className="mb-4 flex items-baseline justify-between">
+            <div className="panel-label">Stress Testing &amp; Scenario Analysis</div>
+            <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+              Parametric shocks against the allocation above — what would happen to today&apos;s book under a
+              scenario, not what already happened in the backtest window.
+            </p>
+          </div>
+          <div className="overflow-auto text-[12px]">
+            <table className="w-full text-left">
+              <thead>
+                <tr className="panel-label">
+                  <th className="pb-1.5 pr-4">Scenario</th>
+                  <th className="pb-1.5 pr-4">Projected P&amp;L</th>
+                  <th className="pb-1.5">Detail</th>
+                </tr>
+              </thead>
+              <tbody>
+                {result.stress_tests.map((s) => (
+                  <tr key={s.scenario} className="border-t" style={{ borderColor: "var(--gridline)" }}>
+                    <td className="py-1 pr-4" style={{ color: "var(--text-primary)" }}>{s.scenario}</td>
+                    <td
+                      className="tabular py-1 pr-4"
+                      style={{ color: s.projected_loss_pct < 0 ? "var(--status-critical)" : "var(--status-good)" }}
+                    >
+                      {pct(s.projected_loss_pct, 2)}
+                    </td>
+                    <td className="py-1" style={{ color: "var(--text-secondary)" }}>{s.detail}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {result?.ok && result.resampled_weights.length > 0 && (
+        <div className="panel mt-4 p-4">
+          <div className="mb-4 flex items-baseline justify-between">
+            <div className="panel-label">Michaud Resampled Frontier</div>
+            <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+              Point-estimate vs. bootstrap-resampled ({nResamples}x) mean-variance weights — a wide std means that
+              sleeve&apos;s allocation is estimation noise, not a stable conclusion.
+            </p>
+          </div>
+          <div className="overflow-auto text-[12px]">
+            <table className="w-full text-left">
+              <thead>
+                <tr className="panel-label">
+                  <th className="pb-1.5 pr-4">Sleeve</th>
+                  <th className="pb-1.5 pr-4">Point Estimate</th>
+                  <th className="pb-1.5 pr-4">Resampled Mean</th>
+                  <th className="pb-1.5">Resampled Std</th>
+                </tr>
+              </thead>
+              <tbody>
+                {result.resampled_weights.map((w) => (
+                  <tr key={w.sleeve} className="border-t" style={{ borderColor: "var(--gridline)" }}>
+                    <td className="py-1 pr-4" style={{ color: "var(--text-primary)" }}>{w.sleeve}</td>
+                    <td className="tabular py-1 pr-4" style={{ color: "var(--text-secondary)" }}>{pct(w.point_estimate)}</td>
+                    <td className="tabular py-1 pr-4" style={{ color: "var(--text-secondary)" }}>{pct(w.resampled_mean)}</td>
+                    <td className="tabular py-1" style={{ color: "var(--text-secondary)" }}>{pct(w.resampled_std)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
     </div>

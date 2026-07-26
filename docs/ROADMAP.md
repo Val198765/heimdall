@@ -165,21 +165,42 @@ this isn't re-investigated as a false opportunity later.
   plus a "no cached symbol matches" warning, wired into the Strategy Console, Portfolio
   Builder, and Risk & Optimization sleeve symbol fields in place of unchecked free text.
 
-## Next up
+### J. Sector/factor data + attribution — done
+`norgatedata.classification` (GICS sector/industry) is synced via `sync_norgate_cache.py
+--sync-classifications`. `analytics/attribution.py` implements Brinson-Fachler (allocation/
+selection/interaction vs. a benchmark's sector weights), surfaced in a frontend panel.
 
-### J. Sector/factor data + attribution
-`norgatedata.classification` (GICS sector/industry) isn't synced at all yet — needed for
-Brinson-Fachler-style attribution (allocation/selection/interaction vs. a benchmark's sector
-weights) and for a real factor risk model (the natural v2 beyond Ledoit-Wolf shrinkage).
+### M. Stress testing, Black-Litterman, Michaud resampling — done (2026-07-26)
+The larger-build tier from `docs/FUTURE_IDEAS.md` (#1, #2, #3):
+- **Stress testing** (`analytics/stress_testing.py`): parametric-only (this account's cache only
+  goes back to ~2024-07-25, so no literal historical-path replay) — equity shock (-20%/-30% on
+  net exposure), a vol-spike rescaling of the shrinkage covariance (re-prices 1-day parametric
+  VaR at a target annualized vol), and a rate shock (+100bp against whatever fraction of NAV is
+  currently financed on margin). Always computed and returned from `/risk/optimize` alongside
+  the chosen allocation — no extra round trip needed since it's cheap.
+- **Black-Litterman** (`analytics/black_litterman.py`): `equilibrium_returns` (reverse
+  optimization from an equal sleeve weighting, since sleeves have no market-cap analogue) +
+  `blend_views` (standard Bayesian posterior, absolute per-sleeve views with a PM-set
+  confidence). Wired into `/risk/optimize` as a `return_model` toggle (`sample_mean` vs.
+  `black_litterman`) orthogonal to the risk_aversion/risk_budget objective choice — a sleeve
+  view is optional per-sleeve UI in Risk & Optimization, a blank view leaves that sleeve at
+  equilibrium.
+- **Michaud resampling** (`analytics/optimizer.py::resampled_frontier`): bootstrap-resamples the
+  sleeve return history, re-solves mean-variance per resample, reports the mean weight and its
+  std across resamples — a direct measure of how much of the point-estimate allocation is
+  estimation noise. Off by default (meaningfully more compute than the rest of the endpoint);
+  toggled on via a checkbox + resample-count input in Risk & Optimization.
 
 ### K. Live execution
 `live/execution.py` remains an unimplemented stub (`ExecutionAdapter` protocol only) — no
-broker/API has been chosen yet.
+broker/API has been chosen yet. Deferred pending that decision.
 
-### M. Stress testing & scenario analysis, Black-Litterman, Michaud resampling
-The larger-build tier from `docs/FUTURE_IDEAS.md` (#1, #2, #3) — not started. Each needs either
-a materially new analytics module or (for #1's literal historical-scenario mode) deeper price
-history than the current ~2024-07-25-onward Norgate cache provides.
+## Next up
+
+Engine speed/correctness audit — re-verify the DuckDB/lazy-slicing performance numbers
+([above](#cd-mini-time-series-database--performance--done)) against the current codebase (GICS
+attribution, multi-benchmark, and this session's stress-testing/Black-Litterman/Michaud work all
+landed after that measurement), plus a broader correctness/security review pass. Not started.
 
 See [FUTURE_IDEAS.md](FUTURE_IDEAS.md) for the full research behind this list, including what's
 intentionally deferred and why.

@@ -1,7 +1,7 @@
 import numpy as np
 import pandas as pd
 
-from app.analytics.optimizer import risk_budgeted_weights
+from app.analytics.optimizer import resampled_frontier, risk_budgeted_weights
 
 
 def test_risk_budgeted_weights_respects_tracking_error_budget():
@@ -24,3 +24,33 @@ def test_risk_budgeted_weights_respects_leverage_cap():
     weights = risk_budgeted_weights(mu, cov, bounds, max_gross_leverage=1.0, target_tracking_error=10.0)
 
     assert weights.abs().sum() <= 1.0 + 1e-6
+
+
+def test_resampled_frontier_respects_bounds_and_leverage():
+    rng = np.random.default_rng(7)
+    returns_frame = pd.DataFrame(
+        {"A": rng.normal(0.001, 0.01, 250), "B": rng.normal(0.0005, 0.02, 250)}
+    )
+    bounds = {"A": (0.0, 1.0), "B": (0.0, 1.0)}
+
+    mean_weights, weight_std = resampled_frontier(
+        returns_frame, bounds, max_gross_leverage=1.0, risk_aversion=5.0, n_resamples=40, seed=1
+    )
+
+    assert set(mean_weights.index) == {"A", "B"}
+    assert mean_weights.abs().sum() <= 1.0 + 1e-6
+    assert (mean_weights >= -1e-6).all()
+    assert (weight_std >= 0).all()
+
+
+def test_resampled_frontier_is_reproducible_with_seed():
+    rng = np.random.default_rng(3)
+    returns_frame = pd.DataFrame(
+        {"A": rng.normal(0.001, 0.01, 100), "B": rng.normal(0.0008, 0.015, 100)}
+    )
+    bounds = {"A": (0.0, 1.0), "B": (0.0, 1.0)}
+
+    mean_a, _ = resampled_frontier(returns_frame, bounds, 1.0, 5.0, n_resamples=30, seed=42)
+    mean_b, _ = resampled_frontier(returns_frame, bounds, 1.0, 5.0, n_resamples=30, seed=42)
+
+    pd.testing.assert_series_equal(mean_a, mean_b)

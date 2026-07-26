@@ -122,6 +122,48 @@ def risk_budgeted_weights(
     return pd.Series(weights, index=names)
 
 
+def resampled_frontier(
+    returns_frame: pd.DataFrame,
+    bounds: dict[str, tuple[float, float]],
+    max_gross_leverage: float,
+    risk_aversion: float,
+    n_resamples: int = 500,
+    seed: int | None = None,
+) -> tuple[pd.Series, pd.Series]:
+    """Michaud & Michaud resampling: bootstrap-resample `returns_frame`'s rows (with
+    replacement) `n_resamples` times, re-solve `mean_variance_weights` on each resample's own
+    mu/Sigma at a fixed `risk_aversion`, and average the resulting weights -- a robustness check
+    against the current single-point-estimate frontier, which is well known to be highly
+    sensitive to estimation error in `mu` and `Sigma` (small input changes can swing optimal
+    weights wildly). Returns `(mean_weights, weight_std)` -- the average allocation across
+    resamples and the per-sleeve standard deviation, the latter being a direct measure of how
+    much any one sleeve's weight is estimation noise vs. a stable conclusion.
+
+    Deliberately synchronous/offline -- each resample re-solves a small SLSQP problem (one per
+    sleeve set, not per asset), so `n_resamples=500` is a few hundred solves, not a heavy
+    background job, for the sleeve counts this terminal actually runs with."""
+    rng = np.random.default_rng(seed)
+    names = list(returns_frame.columns)
+    values = returns_frame.to_numpy()
+    n_obs = values.shape[0]
+    if n_obs == 0:
+        zero = pd.Series(0.0, index=names)
+        return zero, zero.copy()
+
+    draws = np.empty((n_resamples, len(names)))
+    for i in range(n_resamples):
+        idx = rng.integers(0, n_obs, size=n_obs)
+        sample = pd.DataFrame(values[idx], columns=names)
+        mu = sample.mean()
+        cov = sample.cov()
+        weights = mean_variance_weights(mu, cov, bounds, max_gross_leverage, risk_aversion)
+        draws[i] = weights.reindex(names).to_numpy()
+
+    mean_weights = pd.Series(draws.mean(axis=0), index=names)
+    weight_std = pd.Series(draws.std(axis=0), index=names)
+    return mean_weights, weight_std
+
+
 def efficient_frontier(
     mu: pd.Series,
     cov: pd.DataFrame,

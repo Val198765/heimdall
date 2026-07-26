@@ -11,6 +11,7 @@ import pandas as pd
 from fastapi import APIRouter
 from pydantic import BaseModel, model_validator
 
+from app.analytics.black_litterman import blend_views, equilibrium_returns
 from app.analytics.costs import CostModel
 from app.analytics.ex_ante import forecast_tracking_error, forecast_var, shrinkage_covariance
 from app.analytics.ex_post import compute_metrics
@@ -25,8 +26,10 @@ from app.analytics.optimizer import (
     efficient_frontier,
     mean_variance_weights,
     portfolio_stats,
+    resampled_frontier,
     risk_budgeted_weights,
 )
+from app.analytics.stress_testing import run_stress_tests
 from app.api.schemas import (
     BenchmarkComparison,
     CostTotals,
@@ -76,6 +79,21 @@ class OptimizeRequest(BaseModel):
     target_tracking_error: float | None = None
     cost_model: CostModel | None = None
     compare_benchmark_symbols: list[str] = []
+    # Black-Litterman: when `sleeve_views` is non-empty, the return estimate fed into whichever
+    # objective (risk_aversion / target_tracking_error) is chosen above switches from the raw
+    # sample mean to the Black-Litterman posterior -- see analytics/black_litterman.py. Each
+    # view is an annualized expected-return override for one sleeve (e.g. 0.03 for "+3%/yr");
+    # `view_confidence` (0-1, default 0.5) sets how strongly that view pulls away from the
+    # equilibrium prior. A sleeve absent from `sleeve_views` keeps its equilibrium return.
+    sleeve_views: dict[str, float] = {}
+    view_confidence: dict[str, float] = {}
+    # Michaud resampling: bootstrap-resample the sleeve return history and re-solve the
+    # mean-variance objective many times, averaging the resulting weights -- a robustness check
+    # against how much the point-estimate allocation above is estimation noise vs. signal. Off
+    # by default since it's meaningfully more compute (n_resamples re-solves) than everything
+    # else this endpoint does.
+    run_resampling: bool = False
+    n_resamples: int = 300
 
 
 class OptimizeSeriesPoint(BaseModel):
@@ -103,9 +121,25 @@ class SleeveFundamentalLaw(BaseModel):
     implied_information_ratio: float | None = None
 
 
+class StressTestResult(BaseModel):
+    scenario: str
+    kind: str
+    magnitude: float
+    projected_loss_pct: float
+    detail: str
+
+
+class ResampledWeight(BaseModel):
+    sleeve: str
+    point_estimate: float
+    resampled_mean: float
+    resampled_std: float
+
+
 class OptimizeResponse(BaseModel):
     ok: bool
     mode: str = "mean_variance"
+    return_model: str = "sample_mean"
     weights: dict[str, float] = {}
     expected_return_annualized: float = 0.0
     volatility_annualized: float = 0.0
@@ -120,6 +154,8 @@ class OptimizeResponse(BaseModel):
     leverage_series: list[LeveragePoint] = []
     frontier: list[FrontierPoint] = []
     additional_benchmarks: list[BenchmarkComparison] = []
+    stress_tests: list[StressTestResult] = []
+    resampled_weights: list[ResampledWeight] = []
     error: str | None = None
 
 
@@ -194,6 +230,19 @@ def optimize_portfolio(request: OptimizeRequest) -> OptimizeResponse:
     # sample covariance mean-variance mode still uses (see analytics/ex_ante.py).
     ex_ante_cov = shrinkage_covariance(returns_frame) if len(returns_frame) >= 2 else sample_cov
 
+    # Black-Litterman: swap the sample-mean return estimate for the Bayesian blend of the
+    # equilibrium (reverse-optimized from an equal sleeve weighting -- this terminal has no
+    # market-cap weighting for sleeves) and any PM-supplied views, before either optimizer mode
+    # runs (see analytics/black_litterman.py).
+    return_model = "sample_mean"
+    if request.sleeve_views:
+        equal_market_weights = pd.Series(1.0 / len(bounds), index=list(bounds.keys()))
+        equilibrium = equilibrium_returns(ex_ante_cov, equal_market_weights, request.risk_aversion)
+        views_annualized = request.sleeve_views
+        views_daily = {name: value / 252 for name, value in views_annualized.items()}
+        mu = blend_views(equilibrium, views_daily, request.view_confidence, ex_ante_cov)
+        return_model = "black_litterman"
+
     mode = "risk_budgeted" if request.target_tracking_error is not None else "mean_variance"
     if mode == "risk_budgeted":
         weights = risk_budgeted_weights(
@@ -224,6 +273,35 @@ def optimize_portfolio(request: OptimizeRequest) -> OptimizeResponse:
         sleeve_results, weights
     )
     benchmark_returns = benchmark_returns.reindex(blended_gross.index).fillna(0)
+
+    # Stress testing: parametric shocks against the allocation actually chosen above, using the
+    # same shrinkage covariance as the ex-ante TE/VaR figures and the book's most recent realized
+    # gross leverage as the "current" financing exposure (see analytics/stress_testing.py).
+    current_gross_leverage = (
+        float(blended_leverage.iloc[-1]) if len(blended_leverage) else request.max_gross_leverage
+    )
+    stress_tests = run_stress_tests(weights, ex_ante_cov, gross_leverage=current_gross_leverage)
+
+    # Michaud resampling: off by default (meaningfully more compute than everything else this
+    # endpoint does) -- bootstrap the sleeve return history and re-solve mean-variance many
+    # times at the same risk_aversion, regardless of which mode (risk_aversion/risk_budget) was
+    # actually used to produce `weights` above, since this is specifically a robustness check on
+    # the mean-variance objective's estimation-error sensitivity (see analytics/optimizer.py).
+    resampled_weights: list[ResampledWeight] = []
+    if request.run_resampling:
+        resampled_mean, resampled_std = resampled_frontier(
+            returns_frame, bounds, request.max_gross_leverage, request.risk_aversion,
+            n_resamples=request.n_resamples,
+        )
+        resampled_weights = [
+            ResampledWeight(
+                sleeve=name,
+                point_estimate=float(weights.get(name, 0.0)),
+                resampled_mean=float(resampled_mean.get(name, 0.0)),
+                resampled_std=float(resampled_std.get(name, 0.0)),
+            )
+            for name in bounds
+        ]
 
     cost_model = request.cost_model or default_cost_model(settings)
     net_returns, nav, revolver_draw, cost_totals = apply_cost_model(
@@ -256,6 +334,7 @@ def optimize_portfolio(request: OptimizeRequest) -> OptimizeResponse:
     return OptimizeResponse(
         ok=True,
         mode=mode,
+        return_model=return_model,
         weights=weights.to_dict(),
         expected_return_annualized=expected_return * 252,
         volatility_annualized=volatility * (252**0.5),
@@ -277,4 +356,6 @@ def optimize_portfolio(request: OptimizeRequest) -> OptimizeResponse:
             for p in frontier
         ],
         additional_benchmarks=additional_benchmarks,
+        stress_tests=[StressTestResult(**s) for s in stress_tests],
+        resampled_weights=resampled_weights,
     )

@@ -91,6 +91,17 @@ def sortino_ratio(
     return (excess.mean() / downside_deviation) * np.sqrt(periods_per_year)
 
 
+def ulcer_index(returns: pd.Series) -> float:
+    """RMS of the drawdown path (Martin, 1987) -- unlike `max_drawdown` (worst single point),
+    this penalizes drawdowns that are both deep *and* long-lasting, since every day spent below
+    the running peak contributes to the average, not just the trough. Same fractional scale as
+    `max_drawdown` (e.g. 0.05 = a drawdown path whose RMS depth is 5%), always >= 0."""
+    cumulative = (1 + returns).cumprod()
+    running_max = cumulative.cummax()
+    drawdown = cumulative / running_max - 1
+    return float(np.sqrt((drawdown**2).mean()))
+
+
 def calmar_ratio(returns: pd.Series, periods_per_year: int = 252) -> float:
     """Annualized return / |max drawdown| — a common client-facing "return per unit of pain"
     summary."""
@@ -246,6 +257,7 @@ def compute_metrics(
         ),
         "hit_rate": safe_float(hit_rate(portfolio_returns, benchmark_returns)),
         "max_drawdown": safe_float(max_drawdown(portfolio_returns)),
+        "ulcer_index": safe_float(ulcer_index(portfolio_returns)),
         "sharpe": safe_float(sharpe_ratio(portfolio_returns, risk_free)),
         "benchmark_sharpe": safe_float(sharpe_ratio(benchmark_returns, risk_free)),
         "sortino": safe_float(sortino_ratio(portfolio_returns, risk_free)),

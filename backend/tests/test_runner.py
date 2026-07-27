@@ -125,16 +125,31 @@ def test_explicit_lookback_days_widens_but_never_shrinks_code_declared_warmup():
 
 
 def test_compile_on_rebalance_defaults_warmup_to_zero_when_undeclared():
-    _, warmup = compile_on_rebalance("def on_rebalance(snapshot):\n    return {}\n")
+    _, warmup, frequency = compile_on_rebalance("def on_rebalance(snapshot):\n    return {}\n")
     assert warmup == 0
+    assert frequency is None
 
 
 def test_compile_on_rebalance_ignores_non_int_or_negative_warmup():
-    _, warmup = compile_on_rebalance(
+    _, warmup, _ = compile_on_rebalance(
         "WARMUP_DAYS = 'soon'\ndef on_rebalance(snapshot):\n    return {}\n"
     )
     assert warmup == 0
-    _, warmup_negative = compile_on_rebalance(
+    _, warmup_negative, _ = compile_on_rebalance(
         "WARMUP_DAYS = -5\ndef on_rebalance(snapshot):\n    return {}\n"
     )
     assert warmup_negative == 0
+
+
+def test_compile_on_rebalance_reads_valid_rebalance_frequency():
+    _, _, frequency = compile_on_rebalance(
+        "REBALANCE_FREQUENCY = 'monthly'\ndef on_rebalance(snapshot):\n    return {}\n"
+    )
+    assert frequency == "monthly"
+
+
+def test_compile_on_rebalance_ignores_invalid_rebalance_frequency():
+    _, _, frequency = compile_on_rebalance(
+        "REBALANCE_FREQUENCY = 'fortnightly'\ndef on_rebalance(snapshot):\n    return {}\n"
+    )
+    assert frequency is None

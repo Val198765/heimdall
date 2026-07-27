@@ -133,21 +133,26 @@ def run_portfolio_backtest(request: BlendRequest) -> BlendResponse:
     net_cum = (1 + net_returns).cumprod() - 1
     benchmark_cum = (1 + benchmark_returns).cumprod() - 1
 
+    # Zip pre-aligned arrays instead of per-day `.loc[d]` label lookups -- same anti-pattern
+    # already fixed in api/backtest.py, see ENGINE_ISSUES.md.
     series = [
         BlendSeriesPoint(
             date=str(d.date()),
-            blended_gross_cum_return=float(gross_cum.loc[d]),
-            blended_net_cum_return=float(net_cum.loc[d]),
-            benchmark_cum_return=float(benchmark_cum.loc[d]),
+            blended_gross_cum_return=float(g),
+            blended_net_cum_return=float(n),
+            benchmark_cum_return=float(b),
         )
-        for d in gross_cum.index
+        for d, g, n, b in zip(
+            gross_cum.index, gross_cum.to_numpy(), net_cum.to_numpy(), benchmark_cum.to_numpy()
+        )
     ]
 
     sleeve_series = {}
     for name, result in sleeve_results.items():
         cum = (1 + result.portfolio_returns.fillna(0)).cumprod() - 1
         sleeve_series[name] = [
-            SleevePoint(date=str(d.date()), cum_return=float(cum.loc[d])) for d in cum.index
+            SleevePoint(date=str(d.date()), cum_return=float(c))
+            for d, c in zip(cum.index, cum.to_numpy())
         ]
 
     risk_free = effective_risk_free_rate(settings.risk_free_rate)

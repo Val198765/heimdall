@@ -90,7 +90,7 @@ def _run_backtest(
 
     lookback_days = 0
     try:
-        on_rebalance, code_warmup_days = compile_on_rebalance(request.code)
+        on_rebalance, code_warmup_days, code_rebalance_frequency = compile_on_rebalance(request.code)
         lookback_days = max(request.lookback_days, code_warmup_days)
         strategy = CodeStrategy(on_rebalance)
         engine = BacktestEngine(default_feed)
@@ -109,7 +109,9 @@ def _run_backtest(
             whole_shares=request.whole_shares,
             min_cash_pct=request.min_cash_pct,
             max_gross_leverage=request.max_gross_leverage,
-            rebalance_frequency=settings.rebalance_frequency,
+            # The strategy code's own `REBALANCE_FREQUENCY` declaration (if any) wins over the
+            # engine-wide default -- see `compile_on_rebalance`.
+            rebalance_frequency=code_rebalance_frequency or settings.rebalance_frequency,
             lookback_days=lookback_days,
             data_cache=data_cache,
             enforce_membership_eligibility=request.enforce_membership_eligibility,
@@ -124,14 +126,20 @@ def _run_backtest(
     net_cum = (1 + result.net_returns.fillna(0)).cumprod() - 1
     benchmark_cum = (1 + result.benchmark_returns.fillna(0)).cumprod() - 1
 
+    # Zip the three pre-aligned arrays instead of three `.loc[d]` label lookups per day -- the
+    # same anti-pattern `precompute_slice_positions` was written to eliminate inside the engine
+    # itself (see engine/strategy.py), just not yet applied here. Cheap at short windows but
+    # shows up on a multi-year daily backtest -- see ENGINE_ISSUES.md.
     series = [
         SeriesPoint(
             date=str(d.date()),
-            gross_cum_return=float(gross_cum.loc[d]),
-            net_cum_return=float(net_cum.loc[d]),
-            benchmark_cum_return=float(benchmark_cum.loc[d]),
+            gross_cum_return=float(g),
+            net_cum_return=float(n),
+            benchmark_cum_return=float(b),
         )
-        for d in gross_cum.index
+        for d, g, n, b in zip(
+            gross_cum.index, gross_cum.to_numpy(), net_cum.to_numpy(), benchmark_cum.to_numpy()
+        )
     ]
 
     risk_free = effective_risk_free_rate(settings.risk_free_rate)

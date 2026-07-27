@@ -356,14 +356,18 @@ def optimize_portfolio(request: OptimizeRequest) -> OptimizeResponse:
     net_cum = (1 + net_returns).cumprod() - 1
     benchmark_cum = (1 + benchmark_returns).cumprod() - 1
 
+    # Zip pre-aligned arrays instead of per-day `.loc[d]` label lookups -- same anti-pattern
+    # already fixed in api/backtest.py, see ENGINE_ISSUES.md.
     series = [
         OptimizeSeriesPoint(
             date=str(d.date()),
-            blended_gross_cum_return=float(gross_cum.loc[d]),
-            blended_net_cum_return=float(net_cum.loc[d]),
-            benchmark_cum_return=float(benchmark_cum.loc[d]),
+            blended_gross_cum_return=float(g),
+            blended_net_cum_return=float(n),
+            benchmark_cum_return=float(b),
         )
-        for d in gross_cum.index
+        for d, g, n, b in zip(
+            gross_cum.index, gross_cum.to_numpy(), net_cum.to_numpy(), benchmark_cum.to_numpy()
+        )
     ]
 
     risk_free = effective_risk_free_rate(settings.risk_free_rate)
@@ -521,13 +525,13 @@ def walk_forward(request: WalkForwardRequest) -> WalkForwardResponse:
     oos_cum = (1 + result.out_of_sample_returns).cumprod() - 1
     benchmark_cum = (1 + oos_benchmark).cumprod() - 1
 
+    # Zip pre-aligned arrays instead of per-day `.loc[d]` label lookups -- same anti-pattern
+    # already fixed in api/backtest.py, see ENGINE_ISSUES.md.
     series = [
         WalkForwardSeriesPoint(
-            date=str(d.date()),
-            out_of_sample_cum_return=float(oos_cum.loc[d]),
-            benchmark_cum_return=float(benchmark_cum.loc[d]),
+            date=str(d.date()), out_of_sample_cum_return=float(o), benchmark_cum_return=float(b)
         )
-        for d in oos_cum.index
+        for d, o, b in zip(oos_cum.index, oos_cum.to_numpy(), benchmark_cum.to_numpy())
     ]
 
     out_of_sample_metrics = Metrics(**compute_metrics(result.out_of_sample_returns, oos_benchmark, risk_free))

@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from app.data.feed import DataFeed, get_constituents_frame, get_eod_bars_bulk
@@ -74,10 +75,14 @@ class CodeStrategy:
         return self._on_rebalance(snapshot)
 
 
-def compile_on_rebalance(code: str) -> tuple[Any, int]:
+_VALID_REBALANCE_FREQUENCIES = {"daily", "weekly", "monthly"}
+
+
+def compile_on_rebalance(code: str) -> tuple[Any, int, str | None]:
     """Compiles `code` (must define `on_rebalance(snapshot) -> dict[str, float]`) with the
-    trimmed builtins namespace, and returns `(on_rebalance, warmup_days)`. Shared by the
-    strategy console, single-strategy backtests, and multi-strategy portfolio blends.
+    trimmed builtins namespace, and returns `(on_rebalance, warmup_days, rebalance_frequency)`.
+    Shared by the strategy console, single-strategy backtests, and multi-strategy portfolio
+    blends.
 
     `warmup_days` comes from an optional module-level `WARMUP_DAYS = <int>` the strategy code
     itself can declare (calendar days) -- e.g. a 12-1 momentum signal needing ~273 trading days
@@ -85,9 +90,24 @@ def compile_on_rebalance(code: str) -> tuple[Any, int]:
     needs it, instead of relying on whoever runs it to separately remember to set the UI's
     lookback-buffer field every time. Defaults to 0 (no declared warmup) when absent or not an
     int -- callers should combine this with any explicit `lookback_days` the caller also passed
-    (take the max of the two, never the min, so an explicit override can only widen the buffer)."""
+    (take the max of the two, never the min, so an explicit override can only widen the buffer).
 
-    namespace: dict[str, Any] = {"__builtins__": _SAFE_BUILTINS, "pd": pd}
+    `rebalance_frequency` comes from an optional module-level
+    `REBALANCE_FREQUENCY = "daily" | "weekly" | "monthly"` the strategy code can declare --
+    e.g. a 12-1 momentum signal is conventionally rebalanced monthly, a 5-day reversal needs to
+    react daily to stay meaningful, a leverage-reset overlay must stay daily by construction.
+    Declaring it next to the signal that needs it means the strategy's own natural cadence
+    travels with it instead of depending on whatever the engine-wide `Settings.rebalance_frequency`
+    happens to be set to. Returns `None` when absent/invalid so callers can fall back to their
+    own default (e.g. the global setting) -- this only overrides when the strategy explicitly
+    opts in."""
+
+    # `np` is available alongside `pd` so a strategy's per-symbol scoring can use bounded raw
+    # numpy instead of chained pandas methods (`.tail().pct_change().dropna().std()` etc), each
+    # of which pays fixed per-call overhead regardless of how little data it operates on --
+    # measured at a 15-45x runtime difference for otherwise-equivalent per-day scoring logic on
+    # a real full-universe backtest (see ENGINE_ISSUES.md).
+    namespace: dict[str, Any] = {"__builtins__": _SAFE_BUILTINS, "pd": pd, "np": np}
     try:
         exec(compile(code, "<strategy>", "exec"), namespace)
     except SyntaxError as exc:
@@ -100,7 +120,12 @@ def compile_on_rebalance(code: str) -> tuple[Any, int]:
     warmup_days = namespace.get("WARMUP_DAYS", 0)
     if not isinstance(warmup_days, int) or isinstance(warmup_days, bool) or warmup_days < 0:
         warmup_days = 0
-    return on_rebalance, warmup_days
+
+    rebalance_frequency = namespace.get("REBALANCE_FREQUENCY")
+    if rebalance_frequency not in _VALID_REBALANCE_FREQUENCIES:
+        rebalance_frequency = None
+
+    return on_rebalance, warmup_days, rebalance_frequency
 
 
 def run_strategy_code(
@@ -136,7 +161,7 @@ def run_strategy_code(
         raise StrategyRunError("Provide exactly one of `symbols` or `universe_index`.")
 
     start_time = time.perf_counter()
-    on_rebalance, code_warmup_days = compile_on_rebalance(code)
+    on_rebalance, code_warmup_days, _code_rebalance_frequency = compile_on_rebalance(code)
     effective_lookback_days = max(lookback_days, code_warmup_days)
     roster = feed.get_universe_symbols(universe_index) if universe_index else symbols
     fetch_start = start - timedelta(days=effective_lookback_days) if effective_lookback_days > 0 else start

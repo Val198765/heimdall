@@ -95,24 +95,55 @@ def brinson_fachler_over_time(
     today, the difference from geometric linking is second-order, and it keeps this function
     trivially testable/auditable per period rather than introducing a smoothing algorithm.
     Upgrade path noted, same as the `breadth()` -> `effective_breadth()` precedent in
-    `fundamental_law.py`."""
+    `fundamental_law.py`.
+
+    Vectorized across days rather than looping `brinson_fachler` per day: the per-day version
+    did `common_days x sectors x 4` separate `.loc[members]` fancy-index calls (~216 days x 10
+    sectors x 4 = ~8,640 calls on a real S&P 500 run, measured at ~2.8s, pure CPU overhead
+    unaffected by cache state -- see ENGINE_ISSUES.md). Reindexing all three frames to the same
+    full symbol set once and grouping columns by sector (a `groupby` on the transposed frame)
+    computes every day's per-sector weights/returns in a handful of matrix operations instead.
+    Extra zero-weight/zero-return columns added by the reindex don't change any sector's summed
+    weight or return, so this produces numerically identical totals to summing the per-day
+    `brinson_fachler` calls (see test_attribution.py)."""
     common_days = weights_history.index.intersection(benchmark_weights_history.index).intersection(
         returns_frame.index
     )
-    totals: dict[str, dict[str, float]] = {}
-    for day in common_days:
-        period = brinson_fachler(
-            weights_history.loc[day].dropna(),
-            benchmark_weights_history.loc[day].dropna(),
-            returns_frame.loc[day].dropna(),
-            sector_map,
-        )
-        for sector, effects in period.items():
-            bucket = totals.setdefault(
-                sector, {"allocation": 0.0, "selection": 0.0, "interaction": 0.0, "total": 0.0}
-            )
-            bucket["allocation"] += effects["allocation"]
-            bucket["selection"] += effects["selection"]
-            bucket["interaction"] += effects["interaction"]
-            bucket["total"] += effects["total"]
-    return totals
+    if len(common_days) == 0:
+        return {}
+
+    all_symbols = weights_history.columns.union(benchmark_weights_history.columns).union(
+        returns_frame.columns
+    )
+    wp = weights_history.loc[common_days].reindex(columns=all_symbols).fillna(0.0)
+    wb = benchmark_weights_history.loc[common_days].reindex(columns=all_symbols).fillna(0.0)
+    r = returns_frame.loc[common_days].reindex(columns=all_symbols).fillna(0.0)
+
+    sector_of = pd.Index([_sector_of(s, sector_map) for s in all_symbols], name="sector")
+
+    wp_sector = wp.T.groupby(sector_of).sum().T
+    wb_sector = wb.T.groupby(sector_of).sum().T
+    rp_num_sector = (wp * r).T.groupby(sector_of).sum().T
+    rb_num_sector = (wb * r).T.groupby(sector_of).sum().T
+
+    # 0/0 -> NaN when a sector holds no weight on a given day; matches `brinson_fachler`'s
+    # explicit `rp_s = 0.0 if wp_s == 0 else ...` guard.
+    rp_sector = rp_num_sector.divide(wp_sector).fillna(0.0)
+    rb_sector = rb_num_sector.divide(wb_sector).fillna(0.0)
+
+    benchmark_total_return = (wb_sector * rb_sector).sum(axis=1)
+
+    allocation = wp_sector.sub(wb_sector).mul(rb_sector.sub(benchmark_total_return, axis=0))
+    selection = wb_sector.mul(rp_sector.sub(rb_sector))
+    interaction = wp_sector.sub(wb_sector).mul(rp_sector.sub(rb_sector))
+    total = allocation + selection + interaction
+
+    return {
+        sector: {
+            "allocation": float(allocation[sector].sum()),
+            "selection": float(selection[sector].sum()),
+            "interaction": float(interaction[sector].sum()),
+            "total": float(total[sector].sum()),
+        }
+        for sector in wp_sector.columns
+    }

@@ -58,7 +58,7 @@ def compute_sleeve_returns(
 
     for sleeve in sleeves:
         try:
-            on_rebalance, code_warmup_days = compile_on_rebalance(sleeve.code)
+            on_rebalance, code_warmup_days, code_rebalance_frequency = compile_on_rebalance(sleeve.code)
             strategy = CodeStrategy(on_rebalance)
             result = engine.run(
                 strategy,
@@ -67,7 +67,11 @@ def compute_sleeve_returns(
                 start=start,
                 end=end,
                 universe_index=sleeve.universe_index,
-                rebalance_frequency=rebalance_frequency,
+                # Each sleeve's own `REBALANCE_FREQUENCY` declaration (if any) wins over the
+                # caller's default -- lets sleeves with different natural cadences (e.g. a
+                # monthly 12-1 momentum sleeve blended with a daily reversal sleeve) each run at
+                # their own pace within one blend, see `compile_on_rebalance`.
+                rebalance_frequency=code_rebalance_frequency or rebalance_frequency,
                 lookback_days=max(sleeve.lookback_days, code_warmup_days),
                 data_cache=data_cache,
                 enforce_membership_eligibility=sleeve.enforce_membership_eligibility,

@@ -20,6 +20,7 @@ from app.analytics.ex_post import (
     skewness,
     sortino_ratio,
     tracking_error,
+    ulcer_index,
 )
 
 
@@ -143,8 +144,27 @@ def test_compute_metrics_includes_new_keys():
         "sortino", "calmar", "omega", "skewness", "kurtosis",
         "historical_var_95", "historical_cvar_95", "jensens_alpha", "beta",
         "up_capture", "down_capture", "appraisal_ratio", "correlation", "r_squared",
+        "ulcer_index",
     ]:
         assert key in metrics
+
+
+def test_ulcer_index_is_zero_for_a_monotonically_rising_series():
+    idx = pd.date_range("2024-01-01", periods=5)
+    returns = pd.Series([0.01, 0.01, 0.01, 0.01, 0.01], index=idx)
+    assert ulcer_index(returns) == pytest.approx(0.0)
+
+
+def test_ulcer_index_is_positive_for_a_drawdown_path():
+    idx = pd.date_range("2024-01-01", periods=4)
+    # Up 10%, then down ~9.1% twice in a row -- a real, sustained drawdown below the peak.
+    returns = pd.Series([0.10, -0.05, -0.05, 0.0], index=idx)
+    ui = ulcer_index(returns)
+    assert ui > 0
+    # RMS drawdown should be less severe than the single worst-point max drawdown.
+    cumulative = (1 + returns).cumprod()
+    max_dd = abs((cumulative / cumulative.cummax() - 1).min())
+    assert ui < max_dd
 
 
 def test_correlation_to_benchmark_is_one_against_itself():

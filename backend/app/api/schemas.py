@@ -18,6 +18,7 @@ class Metrics(BaseModel):
     active_return_annualized: float | None
     hit_rate: float | None
     max_drawdown: float | None
+    ulcer_index: float | None = None
     sharpe: float | None
     benchmark_sharpe: float | None
     sortino: float | None = None

@@ -11,6 +11,9 @@ dependencies = [
     "pandas==2.3.3",
     "numpy==2.3.5",
     "norgatedata==1.0.77",
+    "pyarrow==18.1.0",
+    "scipy==1.16.2",
+    "duckdb==1.5.5",
 ]
 
 [project.optional-dependencies]
@@ -18,10 +21,14 @@ dev = [
     "pytest==8.4.2",
     "pytest-asyncio==1.2.0",
     "ruff==0.14.14",
+    "httpx==0.28.1",
 ]
 
 [tool.ruff]
 line-length = 100
+
+[tool.setuptools.packages.find]
+include = ["app*"]
 
 [build-system]
 requires = ["setuptools>=68"]

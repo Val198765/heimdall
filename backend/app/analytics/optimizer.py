@@ -1,0 +1,233 @@
+"""Mean-variance allocation across strategy sleeves, subject to per-sleeve weight bounds
+and a gross leverage cap.
+
+Objective: maximize `mu . w - risk_aversion * (w' Sigma w)` — a standard risk-aversion
+trade-off. Higher `risk_aversion` pulls weights toward the min-variance corner (conservative);
+lower values chase expected return more aggressively. This is intentionally simple (no
+transaction costs, no factor model) — a starting point for "what allocation would have
+worked, given these bounds," not a production risk model.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+from scipy.optimize import minimize
+
+
+def mean_variance_weights(
+    mu: pd.Series,
+    cov: pd.DataFrame,
+    bounds: dict[str, tuple[float, float]],
+    max_gross_leverage: float,
+    risk_aversion: float,
+) -> pd.Series:
+    names = list(mu.index)
+    mu_arr = mu.reindex(names).to_numpy()
+    cov_arr = cov.reindex(index=names, columns=names).to_numpy()
+    bounds_list = [bounds.get(name, (0.0, 1.0)) for name in names]
+
+    def objective(w: np.ndarray) -> float:
+        variance = w @ cov_arr @ w
+        expected_return = mu_arr @ w
+        return risk_aversion * variance - expected_return
+
+    x0 = np.array([(lo + hi) / 2 for lo, hi in bounds_list])
+    gross = np.abs(x0).sum()
+    if gross > max_gross_leverage and gross > 0:
+        x0 = x0 * (max_gross_leverage / gross)
+
+    constraints = [
+        {"type": "ineq", "fun": lambda w: max_gross_leverage - np.sum(np.abs(w))},
+    ]
+
+    result = minimize(
+        objective,
+        x0=x0,
+        method="SLSQP",
+        bounds=bounds_list,
+        constraints=constraints,
+        options={"maxiter": 200, "ftol": 1e-10},
+    )
+
+    weights = result.x if result.success else x0
+    return pd.Series(weights, index=names)
+
+
+def min_variance_weights(
+    cov: pd.DataFrame,
+    bounds: dict[str, tuple[float, float]],
+    max_gross_leverage: float = 1.0,
+) -> pd.Series:
+    """Markowitz minimum-variance portfolio: minimize `w' Sigma w` alone, with no expected-return
+    term at all, subject to per-sleeve weight bounds and *full investment* -- `sum(w) ==
+    max_gross_leverage` (an equality, not just a cap). Minimizing variance with no such
+    constraint is degenerate: all-cash (every weight at 0) has zero variance and is always
+    "optimal" otherwise, which is why `mean_variance_weights` gets away with a bare leverage
+    *cap* (its return term pulls weights away from zero on its own) but a pure variance
+    objective can't. `max_gross_leverage` doubles as the full-investment target here (1.0 ->
+    the classic fully-invested minimum-variance portfolio; >1.0 -> the same idea run at a
+    leveraged scale) rather than a slack inequality.
+    """
+    names = list(cov.index)
+    cov_arr = cov.reindex(index=names, columns=names).to_numpy()
+    bounds_list = [bounds.get(name, (0.0, 1.0)) for name in names]
+
+    def objective(w: np.ndarray) -> float:
+        return float(w @ cov_arr @ w)
+
+    n = len(names)
+    lo = np.array([b[0] for b in bounds_list])
+    hi = np.array([b[1] for b in bounds_list])
+    x0 = np.clip(np.full(n, max_gross_leverage / n if n else 0.0), lo, hi)
+
+    constraints = [
+        {"type": "eq", "fun": lambda w: np.sum(w) - max_gross_leverage},
+    ]
+
+    result = minimize(
+        objective,
+        x0=x0,
+        method="SLSQP",
+        bounds=bounds_list,
+        constraints=constraints,
+        options={"maxiter": 200, "ftol": 1e-10},
+    )
+
+    weights = result.x if result.success else x0
+    return pd.Series(weights, index=names)
+
+
+def portfolio_stats(weights: pd.Series, mu: pd.Series, cov: pd.DataFrame) -> tuple[float, float]:
+    names = list(weights.index)
+    w = weights.reindex(names).to_numpy()
+    mu_arr = mu.reindex(names).to_numpy()
+    cov_arr = cov.reindex(index=names, columns=names).to_numpy()
+    expected_return = float(mu_arr @ w)
+    volatility = float(np.sqrt(max(w @ cov_arr @ w, 0.0)))
+    return expected_return, volatility
+
+
+def risk_budgeted_weights(
+    mu: pd.Series,
+    ex_ante_cov: pd.DataFrame,
+    bounds: dict[str, tuple[float, float]],
+    max_gross_leverage: float,
+    target_tracking_error: float,
+) -> pd.Series:
+    """Institutional risk-budgeting mode: maximize expected return subject to forecasted
+    (ex ante) tracking error <= `target_tracking_error` (annualized), per-sleeve weight bounds,
+    and a gross leverage cap -- replacing the abstract `risk_aversion` scalar with an actual
+    risk *budget* a PM would set (e.g. "150bps of ex-ante active risk"), sized against the
+    Ledoit-Wolf shrinkage covariance in `analytics/ex_ante.py` rather than the raw sample
+    covariance `mean_variance_weights` uses.
+
+    Falls back to the tightest feasible point (scaled toward zero) if even a fully-conservative
+    allocation can't hit the tracking-error budget -- SLSQP with a good starting point almost
+    always succeeds here since the constraint set is convex-ish and the feasible region always
+    contains zero."""
+    names = list(mu.index)
+    mu_arr = mu.reindex(names).to_numpy()
+    cov_arr = ex_ante_cov.reindex(index=names, columns=names).to_numpy()
+    bounds_list = [bounds.get(name, (0.0, 1.0)) for name in names]
+
+    def neg_expected_return(w: np.ndarray) -> float:
+        return -float(mu_arr @ w)
+
+    def tracking_error_slack(w: np.ndarray) -> float:
+        variance = float(w @ cov_arr @ w)
+        te = (max(variance, 0.0) ** 0.5) * (252**0.5)
+        return target_tracking_error - te
+
+    def leverage_slack(w: np.ndarray) -> float:
+        return max_gross_leverage - float(np.sum(np.abs(w)))
+
+    x0 = np.array([(lo + hi) / 2 for lo, hi in bounds_list])
+    # Shrink the starting point until it's feasible on both constraints -- SLSQP needs a
+    # starting point inside (or near) the feasible region to converge reliably.
+    for _ in range(50):
+        if tracking_error_slack(x0) >= 0 and leverage_slack(x0) >= 0:
+            break
+        x0 = x0 * 0.9
+
+    constraints = [
+        {"type": "ineq", "fun": tracking_error_slack},
+        {"type": "ineq", "fun": leverage_slack},
+    ]
+    result = minimize(
+        neg_expected_return,
+        x0=x0,
+        method="SLSQP",
+        bounds=bounds_list,
+        constraints=constraints,
+        options={"maxiter": 300, "ftol": 1e-10},
+    )
+    weights = result.x if result.success else x0
+    return pd.Series(weights, index=names)
+
+
+def resampled_frontier(
+    returns_frame: pd.DataFrame,
+    bounds: dict[str, tuple[float, float]],
+    max_gross_leverage: float,
+    risk_aversion: float,
+    n_resamples: int = 500,
+    seed: int | None = None,
+) -> tuple[pd.Series, pd.Series]:
+    """Michaud & Michaud resampling: bootstrap-resample `returns_frame`'s rows (with
+    replacement) `n_resamples` times, re-solve `mean_variance_weights` on each resample's own
+    mu/Sigma at a fixed `risk_aversion`, and average the resulting weights -- a robustness check
+    against the current single-point-estimate frontier, which is well known to be highly
+    sensitive to estimation error in `mu` and `Sigma` (small input changes can swing optimal
+    weights wildly). Returns `(mean_weights, weight_std)` -- the average allocation across
+    resamples and the per-sleeve standard deviation, the latter being a direct measure of how
+    much any one sleeve's weight is estimation noise vs. a stable conclusion.
+
+    Deliberately synchronous/offline -- each resample re-solves a small SLSQP problem (one per
+    sleeve set, not per asset), so `n_resamples=500` is a few hundred solves, not a heavy
+    background job, for the sleeve counts this terminal actually runs with."""
+    rng = np.random.default_rng(seed)
+    names = list(returns_frame.columns)
+    values = returns_frame.to_numpy()
+    n_obs = values.shape[0]
+    if n_obs == 0:
+        zero = pd.Series(0.0, index=names)
+        return zero, zero.copy()
+
+    draws = np.empty((n_resamples, len(names)))
+    for i in range(n_resamples):
+        idx = rng.integers(0, n_obs, size=n_obs)
+        sample = pd.DataFrame(values[idx], columns=names)
+        mu = sample.mean()
+        cov = sample.cov()
+        weights = mean_variance_weights(mu, cov, bounds, max_gross_leverage, risk_aversion)
+        draws[i] = weights.reindex(names).to_numpy()
+
+    mean_weights = pd.Series(draws.mean(axis=0), index=names)
+    weight_std = pd.Series(draws.std(axis=0), index=names)
+    return mean_weights, weight_std
+
+
+def efficient_frontier(
+    mu: pd.Series,
+    cov: pd.DataFrame,
+    bounds: dict[str, tuple[float, float]],
+    max_gross_leverage: float,
+    n_points: int = 12,
+) -> list[dict]:
+    """Sweeps risk_aversion across a wide range and solves at each point, tracing out the
+    (volatility, expected_return) frontier this bound/leverage-constrained problem can reach."""
+
+    points = []
+    for risk_aversion in np.geomspace(0.1, 50, n_points):
+        weights = mean_variance_weights(mu, cov, bounds, max_gross_leverage, risk_aversion)
+        expected_return, volatility = portfolio_stats(weights, mu, cov)
+        points.append(
+            {
+                "risk_aversion": float(risk_aversion),
+                "expected_return_annualized": expected_return * 252,
+                "volatility_annualized": volatility * (252**0.5),
+                "weights": weights.to_dict(),
+            }
+        )
+    return points

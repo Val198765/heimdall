@@ -7,6 +7,7 @@ by only ever handing it data up to and including `as_of`.
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date
 from typing import Protocol
@@ -19,10 +20,94 @@ class MarketSnapshot:
     """All data a strategy is allowed to see when computing weights for `as_of`."""
 
     as_of: date
-    bars: dict[str, pd.DataFrame]  # symbol -> OHLCV history up to and including as_of
+    # symbol -> OHLCV history up to and including as_of. Usually a plain dict; may be a
+    # `LazyBars` that slices on first access -- either way it's read-only Mapping access from a
+    # strategy's point of view (`.keys()`, `.values()`, `[symbol]`, `in`, `len()`).
+    bars: Mapping[str, pd.DataFrame]
 
 
 class Strategy(Protocol):
     def on_rebalance(self, snapshot: MarketSnapshot) -> dict[str, float]:
         """Returns target weights {symbol: weight}, computed using only data in `snapshot`."""
         ...
+
+
+def precompute_slice_positions(
+    bars_by_symbol: dict[str, pd.DataFrame], days: list[pd.Timestamp]
+) -> dict[str, "pd.Index | object"]:
+    """One vectorized `searchsorted` per symbol, instead of one pandas `.loc[:day]` label
+    lookup per symbol *per day*. `.loc[:day]` label-based slicing re-does index engine
+    construction, monotonicity checks, and a binary search on every call — with a 500-symbol
+    universe over a year of daily rebalances that's ~125,000 of those calls, and profiling
+    showed it as the dominant cost of a dynamic-universe backtest (see ROADMAP.md). Position
+    lookup for all `days` against one symbol's index is a single call here instead."""
+    days_index = pd.DatetimeIndex(days)
+    return {
+        s: (df.index.searchsorted(days_index, side="right") if not df.empty else None)
+        for s, df in bars_by_symbol.items()
+    }
+
+
+def slice_bars_up_to(
+    bars_by_symbol: dict[str, pd.DataFrame],
+    slice_positions: dict[str, "pd.Index | object"],
+    symbol: str,
+    day_index: int,
+) -> pd.DataFrame:
+    """Equivalent to `bars_by_symbol[symbol].loc[:day]` (all rows up to and including the day
+    at `day_index` in the `days` list `slice_positions` was built from) but via a fast
+    positional `.iloc` slice instead of a label-based lookup."""
+    df = bars_by_symbol[symbol]
+    positions = slice_positions.get(symbol)
+    if positions is None:
+        return df  # already empty -- `.loc[:day]` on an empty index is also just empty
+    return df.iloc[: positions[day_index]]
+
+
+class LazyBars(Mapping[str, pd.DataFrame]):
+    """A `snapshot.bars`-shaped mapping that slices a symbol's history only the first time it's
+    actually accessed, instead of eagerly slicing every active symbol's DataFrame up front.
+
+    Many strategies only read `list(snapshot.bars.keys())` (e.g. an equal-weight or
+    index-tracking formula) or touch a handful of names out of a large universe, not every
+    symbol every day -- eager slicing did that (non-trivial, per DataFrame-construction) work
+    `n_days x n_active_symbols` times regardless of whether the strategy ever looked. This
+    still enforces the same no-lookahead bound (`slice_bars_up_to` for this day), just lazily.
+    """
+
+    def __init__(
+        self,
+        symbols: list[str],
+        bars_by_symbol: dict[str, pd.DataFrame],
+        slice_positions: dict[str, object],
+        day_index: int,
+    ) -> None:
+        self._symbols = symbols
+        self._bars_by_symbol = bars_by_symbol
+        self._slice_positions = slice_positions
+        self._day_index = day_index
+        self._cache: dict[str, pd.DataFrame] = {}
+
+    def __getitem__(self, symbol: str) -> pd.DataFrame:
+        if symbol not in self._cache:
+            if symbol not in self._bars_by_symbol:
+                raise KeyError(symbol)
+            self._cache[symbol] = slice_bars_up_to(
+                self._bars_by_symbol, self._slice_positions, symbol, self._day_index
+            )
+        return self._cache[symbol]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._symbols)
+
+    def __len__(self) -> int:
+        return len(self._symbols)
+
+    def __contains__(self, symbol: object) -> bool:
+        # `Mapping`'s default `__contains__` falls back to `__getitem__`, which only checks
+        # `_bars_by_symbol` (the FULL historical roster) -- that would silently let `symbol in
+        # snapshot.bars` see a name that isn't actually eligible/active today (e.g. one that's
+        # left the index and isn't in `_symbols`), even though `.keys()`/iteration correctly
+        # restrict to `_symbols`. Override so `in` respects the same restriction as everything
+        # else -- this is exactly the check a membership-aware strategy relies on.
+        return symbol in self._symbols

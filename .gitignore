@@ -15,6 +15,9 @@ frontend/out/
 frontend/next-env.d.ts
 npm-debug.log*
 
+# Runtime state
+backend/data/
+
 # Env / secrets
 .env
 .env.*

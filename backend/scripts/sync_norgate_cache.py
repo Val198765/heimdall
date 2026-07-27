@@ -1,0 +1,295 @@
+"""ETL job: pull EOD bars + index membership from Norgate (via norgatedata, Windows-only)
+and write them to the portable Parquet cache that the engine actually reads from (via
+DuckDBFeed — see app/data/timeseries_db.py).
+
+Run this on the Windows machine with the Norgate Data Updater running, once per close.
+Everything downstream (backtests, live decisions, the Linux deployment) reads
+app/data/cache/ and never touches norgatedata directly.
+
+Incremental by default: a symbol already in the cache is only re-fetched from
+(cached last date - --lookback-days) forward, not from scratch — the lookback re-pulls a
+short trailing window to catch late corrections/dividend adjustments Norgate sometimes backfills
+after the fact. A brand-new symbol gets its full available history (capped by whatever window
+your Norgate plan actually serves — see the manifest's date range per symbol, not assumed to be
+a fixed number of years). Pass --full to force a full re-fetch anyway.
+
+Deficiency-only, never destructive: syncing never deletes a cached symbol or a membership
+column just because the live Norgate call no longer returns it (delisted names, watchlist
+changes) — old data is kept and new data is merged on top. "We used to know about it and
+Norgate doesn't serve it anymore" is fine; the cache only ever grows.
+
+Run with: .venv/Scripts/python scripts/sync_norgate_cache.py --help
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from datetime import date, datetime, timezone
+
+import norgatedata
+import pandas as pd
+
+from app.data.cache_feed import (
+    CACHE_DIR,
+    MEMBERSHIP_DIR,
+    PRICES_DIR,
+    read_sector_map,
+    write_membership_cache,
+    write_price_cache,
+    write_sector_map,
+)
+from app.data.norgate_feed import NorgateFeed
+
+DEFAULT_START = "1970-01-01"
+MANIFEST_PATH = CACHE_DIR / "manifest.json"
+
+# The two Norgate databases that between them cover every US equity symbol Norgate has ever
+# served — live and delisted. `norgatedata.database_symbols(name)` lists a database's full
+# roster; see docs/DATA.md for what's in each Norgate database.
+EQUITY_DATABASES = ["US Equities", "US Equities Delisted"]
+
+# A curated set of the standard, well-known US equity index watchlists — deliberately not
+# *every* Norgate watchlist (there are ~30 variants/supersets/sector-cuts of these) but broad
+# enough to cover large/mid/small cap across NYSE and Nasdaq. See docs/DATA.md.
+MAJOR_INDICES = [
+    "Dow Jones Industrial Average",
+    "S&P 100",
+    "S&P 500",
+    "S&P MidCap 400",
+    "S&P SmallCap 600",
+    "S&P Composite 1500",
+    "Nasdaq 100",
+    "Nasdaq Composite",
+    "NYSE Composite",
+    "Russell 1000",
+    "Russell 2000",
+    "Russell 3000",
+]
+
+
+def load_manifest() -> dict:
+    if MANIFEST_PATH.exists():
+        return json.loads(MANIFEST_PATH.read_text())
+    return {"prices": {}, "membership": {}}
+
+
+def save_manifest(manifest: dict) -> None:
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    MANIFEST_PATH.write_text(json.dumps(manifest, indent=2, default=str))
+
+
+def sync_symbol_price(
+    feed: NorgateFeed,
+    symbol: str,
+    end: date,
+    lookback_days: int,
+    manifest: dict,
+    force_full: bool,
+) -> str:
+    """Returns a one-word status: 'new', 'updated', 'up-to-date', 'no-data', or 'error'."""
+    path = PRICES_DIR / f"{symbol}.parquet"
+    existing = None
+    if path.exists() and not force_full:
+        try:
+            existing = pd.read_parquet(path)
+        except Exception:
+            existing = None
+
+    if existing is not None and not existing.empty:
+        cached_last = existing.index.max().date()
+        start = (pd.Timestamp(cached_last) - pd.Timedelta(days=lookback_days)).date()
+        if start > end:
+            return "up-to-date"
+    else:
+        start = date.fromisoformat(DEFAULT_START)
+
+    try:
+        fresh = feed.get_eod_bars(symbol, start, end)
+    except Exception as exc:  # noqa: BLE001 - record and move on, one bad symbol shouldn't abort the run
+        manifest["prices"].setdefault(symbol, {})["last_error"] = str(exc)
+        return "error"
+
+    if fresh.empty and existing is None:
+        return "no-data"
+
+    if existing is not None and not fresh.empty:
+        combined = pd.concat([existing, fresh])
+        combined = combined[~combined.index.duplicated(keep="last")].sort_index()
+    else:
+        combined = fresh if existing is None else existing
+
+    write_price_cache(symbol, combined)
+    manifest["prices"][symbol] = {
+        "first_date": str(combined.index.min().date()),
+        "last_date": str(combined.index.max().date()),
+        "rows": int(len(combined)),
+        "synced_at": datetime.now(timezone.utc).isoformat(),
+    }
+    return "new" if existing is None else "updated"
+
+
+def sync_membership_incremental(index_symbol: str, watchlist: str, manifest: dict) -> pd.DataFrame:
+    """Refreshes the full point-in-time membership matrix for one index. Membership data is
+    small (one column per historical constituent), so this always re-derives it fully from the
+    live `Current & Past` watchlist rather than doing a date-range diff — but it never *drops*
+    a symbol/date the cache already had, even if the fresh watchlist call no longer includes it
+    (delisted names still belong in point-in-time history)."""
+    symbols = norgatedata.watchlist_symbols(watchlist)
+    columns = {}
+    for symbol in symbols:
+        series = norgatedata.index_constituent_timeseries(
+            symbol, index_symbol, format="pandas-dataframe"
+        )["Index Constituent"]
+        columns[symbol] = series
+    fresh = pd.DataFrame(columns)
+
+    path = MEMBERSHIP_DIR / f"{index_symbol}.parquet"
+    if path.exists():
+        existing = pd.read_parquet(path)
+        combined_index = existing.index.union(fresh.index)
+        combined_columns = existing.columns.union(fresh.columns)
+        fresh_aligned = fresh.reindex(index=combined_index, columns=combined_columns)
+        existing_aligned = existing.reindex(index=combined_index, columns=combined_columns)
+        merged = fresh_aligned.combine_first(existing_aligned)
+    else:
+        merged = fresh
+
+    write_membership_cache(index_symbol, merged)
+    manifest["membership"][index_symbol] = {
+        "symbol_count": int(len(merged.columns)),
+        "first_date": str(merged.index.min().date()) if len(merged.index) else None,
+        "last_date": str(merged.index.max().date()) if len(merged.index) else None,
+        "synced_at": datetime.now(timezone.utc).isoformat(),
+    }
+    return merged
+
+
+def sync_classifications(symbols: list[str], manifest: dict, progress_every: int) -> None:
+    """GICS sector name per symbol (`norgatedata.classification_at_level`, scheme "GICS",
+    level 1 = Sector -- see docs/DATA.md) -- confirmed available per Norgate's API but not
+    synced anywhere until now. Refreshed rarely: sector membership changes are infrequent
+    (an occasional GICS reclassification), so this always does a full re-fetch for the given
+    symbols rather than an incremental/lookback window like prices. One bad symbol (delisted,
+    no classification on file, transient API error) is recorded and skipped, same as
+    `sync_symbol_price` -- never aborts the whole run."""
+    sector_map = read_sector_map()
+    errors = 0
+    for i, symbol in enumerate(symbols, start=1):
+        try:
+            sector = norgatedata.classification_at_level(symbol, "GICS", "Name", 1)
+        except Exception as exc:  # noqa: BLE001 - one bad symbol shouldn't abort the run
+            manifest.setdefault("classifications", {}).setdefault("errors", {})[symbol] = str(exc)
+            errors += 1
+            continue
+        if sector:
+            sector_map[symbol] = sector
+        if progress_every and i % progress_every == 0:
+            print(f"  ...{i}/{len(symbols)} ({len(sector_map)} classified, {errors} errors)")
+            write_sector_map(sector_map)
+
+    write_sector_map(sector_map)
+    manifest["classifications"] = manifest.get("classifications", {})
+    manifest["classifications"].update(
+        {
+            "symbol_count": len(sector_map),
+            "synced_at": datetime.now(timezone.utc).isoformat(),
+        }
+    )
+    print(f"  done: {len(sector_map)} symbols classified, {errors} errors")
+
+
+def sync_prices(
+    symbols: list[str],
+    end: date,
+    lookback_days: int,
+    force_full: bool,
+    manifest: dict,
+    progress_every: int,
+) -> None:
+    feed = NorgateFeed()
+    counts: dict[str, int] = {}
+    for i, symbol in enumerate(symbols, start=1):
+        status = sync_symbol_price(feed, symbol, end, lookback_days, manifest, force_full)
+        counts[status] = counts.get(status, 0) + 1
+        if progress_every and i % progress_every == 0:
+            print(f"  ...{i}/{len(symbols)} ({counts})")
+            save_manifest(manifest)
+    print(f"  done: {counts}")
+    save_manifest(manifest)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Sync Norgate data into the local Parquet cache")
+    parser.add_argument("--symbols", nargs="+", help="Explicit symbols to sync prices for")
+    parser.add_argument(
+        "--all-equities",
+        action="store_true",
+        help=f"Sync prices for every symbol in {EQUITY_DATABASES} (all live + delisted US equities)",
+    )
+    parser.add_argument("--watchlist", default=None, help="e.g. 'Dow Jones Industrial Average Current & Past'")
+    parser.add_argument("--index", default=None, help="e.g. 'Dow Jones Industrial Average'")
+    parser.add_argument(
+        "--all-major-indices",
+        action="store_true",
+        help=f"Sync membership for the curated major-index list: {', '.join(MAJOR_INDICES)}",
+    )
+    parser.add_argument("--end", default=date.today().isoformat())
+    parser.add_argument(
+        "--lookback-days",
+        type=int,
+        default=5,
+        help="Re-fetch this many days before a symbol's cached last date, to catch late corrections",
+    )
+    parser.add_argument("--full", action="store_true", help="Force full re-fetch, ignoring what's already cached")
+    parser.add_argument(
+        "--sync-classifications",
+        action="store_true",
+        help=(
+            "Sync GICS sector names (via norgatedata.classification_at_level) for --symbols, "
+            "or for every symbol currently in the price cache if --symbols isn't given"
+        ),
+    )
+    parser.add_argument("--progress-every", type=int, default=200)
+    args = parser.parse_args()
+
+    end = date.fromisoformat(args.end)
+    manifest = load_manifest()
+
+    symbols_to_sync: list[str] = list(args.symbols or [])
+    if args.all_equities:
+        for db in EQUITY_DATABASES:
+            db_symbols = norgatedata.database_symbols(db)
+            print(f"{db}: {len(db_symbols)} symbols")
+            symbols_to_sync.extend(db_symbols)
+    symbols_to_sync = list(dict.fromkeys(symbols_to_sync))  # de-dupe, keep order
+
+    if symbols_to_sync:
+        print(f"Syncing prices for {len(symbols_to_sync)} symbols (lookback={args.lookback_days}d, full={args.full})...")
+        sync_prices(symbols_to_sync, end, args.lookback_days, args.full, manifest, args.progress_every)
+
+    if args.watchlist and args.index:
+        print(f"Syncing membership for {args.index}...")
+        sync_membership_incremental(args.index, args.watchlist, manifest)
+        save_manifest(manifest)
+
+    if args.all_major_indices:
+        for index_symbol in MAJOR_INDICES:
+            print(f"Syncing membership for {index_symbol}...")
+            frame = sync_membership_incremental(index_symbol, f"{index_symbol} Current & Past", manifest)
+            print(f"  {index_symbol}: {len(frame.columns)} historical constituents cached")
+            save_manifest(manifest)
+
+    if args.sync_classifications:
+        classification_symbols = list(args.symbols) if args.symbols else [
+            p.stem for p in PRICES_DIR.glob("*.parquet")
+        ]
+        print(f"Syncing GICS sector classifications for {len(classification_symbols)} symbols...")
+        sync_classifications(classification_symbols, manifest, args.progress_every)
+        save_manifest(manifest)
+
+    save_manifest(manifest)
+
+
+if __name__ == "__main__":
+    main()

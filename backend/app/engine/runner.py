@@ -1,0 +1,255 @@
+"""Executes user-submitted strategy code against real Norgate data.
+
+Trust model: this terminal is operated by an authorized institutional client running their
+own code (the whole point is "run custom code, including live") — this is a Jupyter/QuantConnect-
+style trusted-operator research console, not a multi-tenant sandbox for untrusted strangers.
+Builtins are still trimmed to remove the most obviously unnecessary/dangerous ones (file I/O,
+process control, dynamic imports) as a baseline, but this does not provide hard isolation:
+a determined user can still exhaust memory/CPU or reach the filesystem via allowed builtins.
+If this terminal is ever exposed to code from users you don't fully trust, this must move to
+subprocess/container isolation with real resource limits before that happens.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from datetime import date, timedelta
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from app.data.feed import DataFeed, get_constituents_frame, get_eod_bars_bulk
+from app.engine.strategy import LazyBars, MarketSnapshot, precompute_slice_positions
+
+
+@dataclass
+class RunDiagnostics:
+    """Surfaced to the API/UI so a slow or partially-empty run is visible and explainable
+    instead of a silent long wait or a confusing thin result. `effective_lookback_days` is
+    `max(caller-supplied lookback_days, the strategy's own WARMUP_DAYS)` -- see
+    `compile_on_rebalance`."""
+
+    elapsed_seconds: float
+    total_rebalance_days: int
+    empty_weight_days: int
+    effective_lookback_days: int
+
+_SAFE_BUILTIN_NAMES = [
+    # types / constructors
+    "bool", "dict", "float", "int", "list", "set", "str", "tuple", "frozenset",
+    # functional / iteration
+    "abs", "all", "any", "enumerate", "filter", "iter", "len", "map", "max", "min",
+    "next", "range", "reversed", "round", "sorted", "sum", "zip",
+    # introspection (read-only)
+    "getattr", "hasattr", "isinstance", "issubclass", "type",
+    # io (stdout only, no file access)
+    "print",
+    # exceptions
+    "Exception", "ValueError", "TypeError", "KeyError", "IndexError", "AttributeError",
+    "ZeroDivisionError", "RuntimeError", "StopIteration", "ArithmeticError", "ArithmeticError",
+]
+
+
+def _resolve_builtins() -> dict:
+    source = __builtins__ if isinstance(__builtins__, dict) else vars(__builtins__)
+    return {name: source[name] for name in _SAFE_BUILTIN_NAMES if name in source}
+
+
+_SAFE_BUILTINS = _resolve_builtins()
+
+
+class StrategyRunError(Exception):
+    pass
+
+
+class CodeStrategy:
+    """Adapts a compiled `on_rebalance` function into the Strategy protocol the
+    BacktestEngine expects."""
+
+    def __init__(self, on_rebalance) -> None:
+        self._on_rebalance = on_rebalance
+
+    def on_rebalance(self, snapshot: MarketSnapshot) -> dict[str, float]:
+        return self._on_rebalance(snapshot)
+
+
+_VALID_REBALANCE_FREQUENCIES = {"daily", "weekly", "monthly"}
+
+
+def compile_on_rebalance(code: str) -> tuple[Any, int, str | None]:
+    """Compiles `code` (must define `on_rebalance(snapshot) -> dict[str, float]`) with the
+    trimmed builtins namespace, and returns `(on_rebalance, warmup_days, rebalance_frequency)`.
+    Shared by the strategy console, single-strategy backtests, and multi-strategy portfolio
+    blends.
+
+    `warmup_days` comes from an optional module-level `WARMUP_DAYS = <int>` the strategy code
+    itself can declare (calendar days) -- e.g. a 12-1 momentum signal needing ~273 trading days
+    of lookback can declare `WARMUP_DAYS = 400` right next to the `on_rebalance` function that
+    needs it, instead of relying on whoever runs it to separately remember to set the UI's
+    lookback-buffer field every time. Defaults to 0 (no declared warmup) when absent or not an
+    int -- callers should combine this with any explicit `lookback_days` the caller also passed
+    (take the max of the two, never the min, so an explicit override can only widen the buffer).
+
+    `rebalance_frequency` comes from an optional module-level
+    `REBALANCE_FREQUENCY = "daily" | "weekly" | "monthly"` the strategy code can declare --
+    e.g. a 12-1 momentum signal is conventionally rebalanced monthly, a 5-day reversal needs to
+    react daily to stay meaningful, a leverage-reset overlay must stay daily by construction.
+    Declaring it next to the signal that needs it means the strategy's own natural cadence
+    travels with it instead of depending on whatever the engine-wide `Settings.rebalance_frequency`
+    happens to be set to. Returns `None` when absent/invalid so callers can fall back to their
+    own default (e.g. the global setting) -- this only overrides when the strategy explicitly
+    opts in."""
+
+    # `np` is available alongside `pd` so a strategy's per-symbol scoring can use bounded raw
+    # numpy instead of chained pandas methods (`.tail().pct_change().dropna().std()` etc), each
+    # of which pays fixed per-call overhead regardless of how little data it operates on --
+    # measured at a 15-45x runtime difference for otherwise-equivalent per-day scoring logic on
+    # a real full-universe backtest (see ENGINE_ISSUES.md).
+    namespace: dict[str, Any] = {"__builtins__": _SAFE_BUILTINS, "pd": pd, "np": np}
+    try:
+        exec(compile(code, "<strategy>", "exec"), namespace)
+    except SyntaxError as exc:
+        raise StrategyRunError(f"Syntax error in strategy code: {exc}") from exc
+
+    on_rebalance = namespace.get("on_rebalance")
+    if on_rebalance is None or not callable(on_rebalance):
+        raise StrategyRunError("Strategy code must define a function `on_rebalance(snapshot)`.")
+
+    warmup_days = namespace.get("WARMUP_DAYS", 0)
+    if not isinstance(warmup_days, int) or isinstance(warmup_days, bool) or warmup_days < 0:
+        warmup_days = 0
+
+    rebalance_frequency = namespace.get("REBALANCE_FREQUENCY")
+    if rebalance_frequency not in _VALID_REBALANCE_FREQUENCIES:
+        rebalance_frequency = None
+
+    return on_rebalance, warmup_days, rebalance_frequency
+
+
+def run_strategy_code(
+    code: str,
+    feed: DataFeed,
+    symbols: list[str] | None,
+    start: date,
+    end: date,
+    universe_index: str | None = None,
+    lookback_days: int = 0,
+    enforce_membership_eligibility: bool = False,
+) -> tuple[list[dict[str, Any]], RunDiagnostics]:
+    """Calls the compiled `on_rebalance` once per trading day in [start, end] with data
+    available up to and including that day. Returns `([{date, weights}, ...], RunDiagnostics)`.
+
+    Provide exactly one of `symbols` (fixed list) or `universe_index` (a Norgate
+    watchlist/index name — each day's snapshot is restricted to that day's actual point-in-time
+    constituents, same as BacktestEngine.run).
+
+    `lookback_days` (calendar days) pre-rolls price data fetched before `start` so a strategy
+    needing history to compute a signal has real bars on its first rebalance day — see
+    `BacktestEngine.run`'s docstring for the same mechanism. The *effective* lookback used is
+    `max(lookback_days, the strategy's own WARMUP_DAYS)` if the code declares one (see
+    `compile_on_rebalance`). The returned records are still only for trading days in
+    [start, end].
+
+    `enforce_membership_eligibility` -- see `BacktestEngine.run`'s docstring for the exact
+    mechanics (buy-only-if-current-member, sell-only-toward-0 once removed). Applied here too
+    so a Strategy Console preview matches what an equivalent `BacktestEngine.run` call would
+    actually do."""
+
+    if bool(symbols) == bool(universe_index):
+        raise StrategyRunError("Provide exactly one of `symbols` or `universe_index`.")
+
+    start_time = time.perf_counter()
+    on_rebalance, code_warmup_days, _code_rebalance_frequency = compile_on_rebalance(code)
+    effective_lookback_days = max(lookback_days, code_warmup_days)
+    roster = feed.get_universe_symbols(universe_index) if universe_index else symbols
+    fetch_start = start - timedelta(days=effective_lookback_days) if effective_lookback_days > 0 else start
+    bars_by_symbol = get_eod_bars_bulk(feed, roster, fetch_start, end)
+
+    all_dates: set[pd.Timestamp] = set()
+    for bars in bars_by_symbol.values():
+        if bars is not None and not bars.empty:
+            all_dates.update(bars.index)
+    start_ts = pd.Timestamp(start)
+    trading_days = sorted(d for d in all_dates if d >= start_ts)
+
+    # Loaded once (when the feed supports it) instead of once per trading day — see
+    # BacktestEngine.run / ROADMAP.md section D for why the per-day version is slow.
+    membership_frame = get_constituents_frame(feed, universe_index) if universe_index else None
+
+    # One vectorized searchsorted per symbol instead of one `.loc[:day]` label lookup per
+    # symbol per day -- this used to dominate runtime on a full-index universe (profiled at
+    # ~80% of total time on an S&P 500 run). See `precompute_slice_positions`.
+    slice_positions = precompute_slice_positions(bars_by_symbol, trading_days)
+
+    results: list[dict[str, Any]] = []
+    prev_weights: dict[str, float] = {}
+    for i, as_of in enumerate(trading_days):
+        as_of_date = as_of.date() if hasattr(as_of, "date") else as_of
+        if universe_index:
+            if membership_frame is not None:
+                current_members = (
+                    [s for s, v in membership_frame.loc[as_of].items() if v == 1]
+                    if as_of in membership_frame.index
+                    else []
+                )
+            else:
+                current_members = feed.get_index_constituents(universe_index, as_of_date)
+            current_members = [s for s in current_members if s in bars_by_symbol]
+        else:
+            current_members = list(bars_by_symbol)
+
+        if enforce_membership_eligibility and universe_index:
+            held = {s for s, w in prev_weights.items() if w != 0.0}
+            active_symbols = [s for s in dict.fromkeys([*current_members, *held]) if s in bars_by_symbol]
+        else:
+            active_symbols = current_members
+        snapshot_bars = LazyBars(active_symbols, bars_by_symbol, slice_positions, i)
+
+        snapshot = MarketSnapshot(as_of=as_of_date, bars=snapshot_bars)
+        try:
+            weights = on_rebalance(snapshot)
+        except Exception as exc:
+            raise StrategyRunError(f"Strategy raised an error on {as_of_date}: {exc}") from exc
+
+        if not isinstance(weights, dict):
+            raise StrategyRunError(
+                f"on_rebalance must return a dict[str, float], got {type(weights).__name__}"
+            )
+
+        if enforce_membership_eligibility and universe_index:
+            current_members_set = set(current_members)
+            clamped = dict(weights)
+            for s, w in weights.items():
+                if s in current_members_set:
+                    continue
+                prior = prev_weights.get(s, 0.0)
+                if prior == 0.0:
+                    clamped[s] = 0.0
+                elif prior > 0:
+                    clamped[s] = min(max(w, 0.0), prior)
+                else:
+                    clamped[s] = max(min(w, 0.0), prior)
+            weights = clamped
+            prev_weights = weights
+
+        results.append({"date": str(as_of_date), "weights": weights})
+
+    empty_weight_days = sum(1 for r in results if not r["weights"])
+    if results and empty_weight_days == len(results):
+        raise StrategyRunError(
+            "Strategy returned empty weights on every rebalance day. This usually means the "
+            "strategy needs more history than is available at the start of the window (e.g. a "
+            "12-month momentum signal run over a 3-month window) — try a `lookback_days` "
+            "buffer, a later `start` date, or declare `WARMUP_DAYS = <int>` in the strategy "
+            "code itself so this is pre-rolled automatically next time."
+        )
+
+    diagnostics = RunDiagnostics(
+        elapsed_seconds=time.perf_counter() - start_time,
+        total_rebalance_days=len(results),
+        empty_weight_days=empty_weight_days,
+        effective_lookback_days=effective_lookback_days,
+    )
+    return results, diagnostics

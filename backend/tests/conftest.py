@@ -15,6 +15,9 @@ import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
+from app.live.ibkr_client import AccountSnapshot, OrderStatusSnapshot
+from app.live.rebalance import compute_rebalance_stats, generate_trade_list
+
 
 class FakeFeed:
     """Deterministic synthetic feed: AAA/CCC trend up, BBB/SPY are flat. "TEST_INDEX" is a
@@ -52,11 +55,67 @@ def fake_feed() -> FakeFeed:
     return FakeFeed()
 
 
+class FakeIBKRExecutionAdapter:
+    """Stands in for `app.live.execution.IBKRExecutionAdapter` in tests -- same interface
+    (`get_account`/`preview`/`submit_target_weights`), no real Gateway connection. `api/live.py`
+    instantiates `IBKRExecutionAdapter()` fresh per request, so canned state and submitted
+    orders are tracked at the class level rather than per-instance; `fake_ibkr_adapter` resets
+    both before each test."""
+
+    account_snapshot: AccountSnapshot = AccountSnapshot(0.0, 0.0, 0.0, {}, "DU0000000")
+    open_orders: list[OrderStatusSnapshot] = []
+    submitted: list = []
+    cancel_all_called: bool = False
+
+    def get_account(self) -> AccountSnapshot:
+        return type(self).account_snapshot
+
+    def list_open_orders(self) -> list[OrderStatusSnapshot]:
+        return type(self).open_orders
+
+    def cancel_all_orders(self) -> None:
+        type(self).cancel_all_called = True
+        type(self).open_orders = []
+
+    def preview(self, target_weights, prices, min_cash_pct=0.0, max_gross_leverage=1.0):
+        account = self.get_account()
+        trades = generate_trade_list(
+            target_weights, account.positions, prices, account.net_liquidation,
+            min_cash_pct, max_gross_leverage,
+        )
+        stats = compute_rebalance_stats(
+            trades, target_weights, account.positions, prices, account.net_liquidation,
+            min_cash_pct, max_gross_leverage,
+        )
+        return account, trades, stats
+
+    def submit_target_weights(self, target_weights, prices, min_cash_pct=0.0, max_gross_leverage=1.0):
+        _account, trades, _stats = self.preview(target_weights, prices, min_cash_pct, max_gross_leverage)
+        type(self).submitted = trades
+        return trades
+
+
 @pytest.fixture
-def client(monkeypatch: pytest.MonkeyPatch, fake_feed: FakeFeed) -> TestClient:
+def fake_ibkr_adapter() -> type[FakeIBKRExecutionAdapter]:
+    FakeIBKRExecutionAdapter.account_snapshot = AccountSnapshot(
+        10_000.0, 5_000.0, 5_000.0, {}, "DU0000000"
+    )
+    FakeIBKRExecutionAdapter.open_orders = []
+    FakeIBKRExecutionAdapter.submitted = []
+    FakeIBKRExecutionAdapter.cancel_all_called = False
+    return FakeIBKRExecutionAdapter
+
+
+@pytest.fixture
+def client(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_feed: FakeFeed,
+    fake_ibkr_adapter: type[FakeIBKRExecutionAdapter],
+) -> TestClient:
     """A TestClient wired to `FakeFeed` everywhere the API layer reads market data, and to a
     settings.json in an isolated temp path so tests never touch a real local settings file."""
     import app.api.backtest as backtest_mod
+    import app.api.live as live_mod
     import app.api.portfolio as portfolio_mod
     import app.api.risk as risk_mod
     import app.api.strategies as strategies_mod
@@ -66,5 +125,7 @@ def client(monkeypatch: pytest.MonkeyPatch, fake_feed: FakeFeed) -> TestClient:
     monkeypatch.setattr(portfolio_mod, "default_feed", fake_feed)
     monkeypatch.setattr(risk_mod, "default_feed", fake_feed)
     monkeypatch.setattr(strategies_mod, "default_feed", fake_feed)
+    monkeypatch.setattr(live_mod, "default_feed", fake_feed)
+    monkeypatch.setattr(live_mod, "IBKRExecutionAdapter", fake_ibkr_adapter)
 
     return TestClient(app)

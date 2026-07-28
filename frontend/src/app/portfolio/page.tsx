@@ -420,7 +420,14 @@ export default function PortfolioPage() {
                     className="flex items-center justify-between gap-2 rounded px-2 py-1.5 text-[12px]"
                     style={{ background: "var(--panel-raised)" }}
                   >
-                    <button onClick={() => loadPortfolio(p)} className="flex-1 text-left" style={{ color: "var(--text-primary)" }}>
+                    <button
+                      onClick={() => loadPortfolio(p)}
+                      className="flex-1 cursor-pointer rounded px-1 -mx-1 text-left transition-colors hover:underline"
+                      style={{ color: "var(--text-primary)" }}
+                      onMouseEnter={(e) => (e.currentTarget.style.background = "var(--panel)")}
+                      onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
+                      title={`Load "${p.name}" into the builder`}
+                    >
                       {p.name}
                       <span className="tabular ml-2 text-[10.5px]" style={{ color: "var(--text-muted)" }}>
                         {p.sleeves.length} sleeve{p.sleeves.length === 1 ? "" : "s"} · {p.benchmark_symbol}

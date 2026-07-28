@@ -1,0 +1,156 @@
+"""Thin wrapper around `ib_async.IB` for the one thing this terminal needs from a broker
+connection: read the account's real current state (positions, cash) and place MOC orders. No
+credentials live here -- IB Gateway/TWS already holds an authenticated session; this only
+reaches it over its local API socket (host/port/clientId).
+
+Deliberately not a general-purpose IBKR client -- no market data streaming, no historical data,
+no combo/options support. Just what a daily MOC rebalance needs.
+"""
+
+from __future__ import annotations
+
+import random
+from dataclasses import dataclass
+
+from ib_async import IB, Order, Stock, Trade
+from ib_async.objects import UNSET_DOUBLE
+
+from app.core.config import settings
+
+# Ports IBKR reserves for paper accounts (IB Gateway and TWS respectively). Anything else --
+# notably 4001/7496, the live-account ports -- is refused by the paper-only guard in
+# app/live/execution.py before an order is ever placed.
+PAPER_PORTS = {4002, 7497}
+
+
+@dataclass
+class AccountSnapshot:
+    net_liquidation: float
+    total_cash_value: float
+    buying_power: float
+    positions: dict[str, float]  # symbol -> quantity (whole shares, can be negative for a short)
+    account_id: str = ""
+
+
+@dataclass
+class OrderStatusSnapshot:
+    order_id: int
+    symbol: str
+    action: str  # "BUY" | "SELL"
+    order_type: str
+    quantity: float
+    filled: float
+    remaining: float
+    status: str
+    avg_fill_price: float
+
+
+class IBKRClient:
+    """One connection per call site -- `with IBKRClient() as client:` connects on enter and
+    disconnects on exit. IB Gateway sessions are cheap to open/close and this keeps the API
+    layer's request/response endpoints stateless, matching the rest of the codebase (no
+    long-lived connection pool to manage)."""
+
+    def __init__(
+        self,
+        host: str | None = None,
+        port: int | None = None,
+        client_id: int | None = None,
+    ) -> None:
+        self.host = host or settings.ibkr_host
+        self.port = port if port is not None else settings.ibkr_port
+        # IB Gateway allows only one connection per clientId at a time -- since every API
+        # request here (account read, preview, submit) opens and closes its own short-lived
+        # connection, and the UI polls account/orders on a timer while a preview/submit may be
+        # in flight at the same moment, a fixed clientId collides with itself ("clientId already
+        # in use") under any real concurrency. A fresh random id per connection sidesteps this
+        # without needing to serialize requests through a shared connection. `settings
+        # .ibkr_client_id` is still honored when a caller explicitly passes `client_id`.
+        self.client_id = client_id if client_id is not None else random.randint(1000, 9999)
+        self.ib = IB()
+
+    def __enter__(self) -> "IBKRClient":
+        self.ib.connect(self.host, self.port, clientId=self.client_id)
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.ib.disconnect()
+
+    def get_account_snapshot(self) -> AccountSnapshot:
+        values = {av.tag: av.value for av in self.ib.accountSummary() if av.currency in ("", "USD")}
+        positions = {
+            pos.contract.symbol: pos.position
+            for pos in self.ib.positions()
+            if pos.position != 0
+        }
+        accounts = self.ib.managedAccounts()
+        return AccountSnapshot(
+            net_liquidation=float(values.get("NetLiquidation", 0.0)),
+            total_cash_value=float(values.get("TotalCashValue", 0.0)),
+            buying_power=float(values.get("BuyingPower", 0.0)),
+            positions=positions,
+            account_id=accounts[0] if accounts else "",
+        )
+
+    def get_open_orders(self) -> list[OrderStatusSnapshot]:
+        """All open orders on the account, not just ones this client placed -- includes anything
+        working from TWS/another API client too, so "outstanding orders" in the UI reflects the
+        whole account's live book, not just this app's view of it."""
+        self.ib.reqAllOpenOrders()
+        self.ib.sleep(1)
+        return [
+            OrderStatusSnapshot(
+                order_id=t.order.orderId,
+                symbol=t.contract.symbol,
+                action=t.order.action,
+                order_type=t.order.orderType,
+                quantity=t.order.totalQuantity,
+                filled=t.orderStatus.filled,
+                remaining=t.orderStatus.remaining,
+                status=t.orderStatus.status,
+                avg_fill_price=t.orderStatus.avgFillPrice,
+            )
+            for t in self.ib.openTrades()
+        ]
+
+    def qualify(self, symbol: str) -> Stock:
+        contract = Stock(symbol, "SMART", "USD")
+        [qualified] = self.ib.qualifyContracts(contract)
+        return qualified
+
+    def place_moc_order(self, symbol: str, action: str, quantity: float) -> Trade:
+        """`action` is "BUY" or "SELL"; `quantity` is a positive share count. Submits a
+        Market-on-Close order, day time-in-force -- fills at that session's closing auction."""
+        contract = self.qualify(symbol)
+        order = Order(action=action, totalQuantity=abs(quantity), orderType="MOC", tif="DAY")
+        return self.ib.placeOrder(contract, order)
+
+    def whatif_commission(self, symbol: str, action: str, quantity: float) -> float | None:
+        """The account's real, IBKR-computed commission for this exact order -- via a "what-if"
+        request, which returns commission/margin impact without ever placing anything (`IB
+        .whatIfOrder`, blocking, doesn't modify or transmit the order). Reflects this account's
+        actual commission schedule/tier, so it's a better number than a hardcoded formula when
+        it's available.
+
+        IBKR doesn't always return a single `commission` figure -- for some order sizes it only
+        commits to a `[minCommission, maxCommission]` range (rate depends on execution venue,
+        decided at the close). When that happens this returns the midpoint of that range rather
+        than `None`, since a range midpoint is still a materially better estimate than a generic
+        per-share formula with no account-specific information at all. Returns `None` only if
+        IBKR provided neither a point estimate nor a range (e.g. the what-if request itself
+        failed some other way)."""
+        contract = self.qualify(symbol)
+        order = Order(action=action, totalQuantity=abs(quantity), orderType="MOC", tif="DAY")
+        state = self.ib.whatIfOrder(contract, order)
+        if state.commission != UNSET_DOUBLE:
+            return state.commission
+        if state.minCommission != UNSET_DOUBLE and state.maxCommission != UNSET_DOUBLE:
+            return (state.minCommission + state.maxCommission) / 2
+        return None
+
+    def cancel_all_orders(self) -> None:
+        """Cancels every open order on the account (not just ones this client placed) --
+        `reqGlobalCancel` is IBKR's own account-wide cancel, so this doesn't need each order's
+        `Order` object the way `IB.cancelOrder` does. Only useful before the exchange's MOC
+        cancel cutoff -- after that, IBKR itself will reject the cancel request."""
+        self.ib.reqGlobalCancel()

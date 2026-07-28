@@ -3,6 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.backtest import router as backtest_router
 from app.api.data_coverage import router as data_coverage_router
+from app.api.live import router as live_router
 from app.api.portfolio import router as portfolio_router
 from app.api.portfolio_library import router as portfolio_library_router
 from app.api.risk import router as risk_router
@@ -36,3 +37,4 @@ app.include_router(universes_router, prefix="/api")
 app.include_router(data_coverage_router, prefix="/api")
 app.include_router(symbols_router, prefix="/api")
 app.include_router(weighting_library_router, prefix="/api")
+app.include_router(live_router, prefix="/api")

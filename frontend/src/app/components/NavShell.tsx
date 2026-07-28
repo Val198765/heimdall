@@ -15,6 +15,10 @@ const SECTIONS = [
     ],
   },
   {
+    heading: "Execution",
+    items: [{ href: "/live", label: "Live Trading" }],
+  },
+  {
     heading: "System",
     items: [{ href: "/settings", label: "Settings" }],
   },

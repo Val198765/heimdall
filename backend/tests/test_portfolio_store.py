@@ -25,6 +25,35 @@ def test_sleeve_requires_exactly_one_universe_source():
         )
 
 
+def test_sleeve_layer_type_defaults_to_alpha_for_backward_compatibility():
+    assert _sleeve().layer_type == "alpha"
+
+
+def test_portfolio_allows_a_single_beta_layer():
+    portfolio = SavedPortfolio(
+        name="Core + satellite",
+        benchmark_symbol="SPY",
+        sleeves=[
+            _sleeve(layer_type="beta"),
+            _sleeve(name="sleeve-b", symbols=["MSFT"], layer_type="alpha"),
+        ],
+    )
+    assert portfolio.sleeves[0].layer_type == "beta"
+    assert portfolio.sleeves[1].layer_type == "alpha"
+
+
+def test_portfolio_rejects_more_than_one_beta_layer():
+    with pytest.raises(ValidationError):
+        SavedPortfolio(
+            name="Two betas",
+            benchmark_symbol="SPY",
+            sleeves=[
+                _sleeve(layer_type="beta"),
+                _sleeve(name="sleeve-b", symbols=["MSFT"], layer_type="beta"),
+            ],
+        )
+
+
 def test_create_list_update_delete_roundtrip():
     assert portfolio_store.list_portfolios() == []
 

@@ -170,21 +170,28 @@ this isn't re-investigated as a false opportunity later.
 --sync-classifications`. `analytics/attribution.py` implements Brinson-Fachler (allocation/
 selection/interaction vs. a benchmark's sector weights), surfaced in a frontend panel.
 
-### M. Stress testing, Black-Litterman, Michaud resampling — done (2026-07-26)
-The larger-build tier from `docs/FUTURE_IDEAS.md` (#1, #2, #3):
+### M. Stress testing, Treynor-Black, Michaud resampling — done (2026-07-26, Treynor-Black replaced Black-Litterman on 2026-07-29)
+The larger-build tier from `docs/FUTURE_IDEAS.md` (#1, #3, #16):
 - **Stress testing** (`analytics/stress_testing.py`): parametric-only (this account's cache only
   goes back to ~2024-07-25, so no literal historical-path replay) — equity shock (-20%/-30% on
   net exposure), a vol-spike rescaling of the shrinkage covariance (re-prices 1-day parametric
   VaR at a target annualized vol), and a rate shock (+100bp against whatever fraction of NAV is
   currently financed on margin). Always computed and returned from `/risk/optimize` alongside
   the chosen allocation — no extra round trip needed since it's cheap.
-- **Black-Litterman** (`analytics/black_litterman.py`): `equilibrium_returns` (reverse
-  optimization from an equal sleeve weighting, since sleeves have no market-cap analogue) +
-  `blend_views` (standard Bayesian posterior, absolute per-sleeve views with a PM-set
-  confidence). Wired into `/risk/optimize` as a `return_model` toggle (`sample_mean` vs.
-  `black_litterman`) orthogonal to the risk_aversion/risk_budget objective choice — a sleeve
-  view is optional per-sleeve UI in Risk & Optimization, a blank view leaves that sleeve at
-  equilibrium.
+- **Treynor-Black** (`analytics/treynor_black.py`): originally shipped as Black-Litterman (a
+  `return_model` toggle blending an equal-weight-equilibrium prior with PM-set views), replaced
+  2026-07-29 by the generalized multi-sleeve Treynor-Black combination from
+  `docs/FUTURE_IDEAS.md` #16 — a better architectural fit since this terminal's sleeves already
+  are the active bets and the benchmark already is the passive core, with no market-cap
+  equilibrium workaround needed. `factor_adjusted_alpha` regresses each sleeve's returns on the
+  benchmark (market beta) plus a style-proxy basket (Momentum/Value/Quality/Low-Vol/Size, the
+  same basket the crowding check uses); `residual_covariance` reuses the Ledoit-Wolf shrinkage
+  estimator on the regression residuals; `optimal_active_weights` solves the resulting alpha
+  against a tracking-error budget by reusing `risk_budgeted_weights`; `core_allocation` reports
+  (diagnostically — there's no synthetic benchmark-holding slot in the sleeve weights) the
+  passive weight that would neutralize the active sleeves' aggregate market beta. Wired as a
+  fifth `optimize_mode` (`"treynor_black"`), not a `return_model` toggle, since it produces its
+  own weights rather than just an alternate `mu`.
 - **Michaud resampling** (`analytics/optimizer.py::resampled_frontier`): bootstrap-resamples the
   sleeve return history, re-solves mean-variance per resample, reports the mean weight and its
   std across resamples — a direct measure of how much of the point-estimate allocation is
@@ -197,10 +204,31 @@ broker/API has been chosen yet. Deferred pending that decision.
 
 ## Next up
 
-Engine speed/correctness audit — re-verify the DuckDB/lazy-slicing performance numbers
-([above](#cd-mini-time-series-database--performance--done)) against the current codebase (GICS
-attribution, multi-benchmark, and this session's stress-testing/Black-Litterman/Michaud work all
-landed after that measurement), plus a broader correctness/security review pass. Not started.
+### Engine audit punch list — mostly done (2026-07-29)
+Worked through most of [ENGINE_ISSUES.md](ENGINE_ISSUES.md)'s prioritized punch list:
+- `/portfolio/backtest` and `/risk/optimize` now support the same job/poll + progress-bar pattern
+  `/backtest/run` already had (`POST .../start` + `GET .../{job_id}`), reporting "sleeve i of N" —
+  `compute_sleeve_returns` takes an optional `progress_cb`. Both frontend pages poll and render a
+  progress bar identical in style to the Strategy Console's.
+- `brinson_fachler_over_time`'s per-day Python loop and the "Unclassified" sector's
+  near-infinite `selection`/`interaction` blowup (division by a near-zero, not-quite-zero sector
+  weight) were both already fixed in the prior sector-attribution vectorization pass — the latter
+  hardened further this session with an explicit `_MIN_SECTOR_WEIGHT` floor in both the
+  single-period and vectorized code paths.
+- `BacktestResultPanel`'s chart-series arrays are now memoized (`useMemo`), and the Strategy
+  Console has a UI tip nudging strategy authors toward `.iloc`/numpy over chained pandas calls in
+  a per-symbol loop.
+
+Still open from that list: the efficient frontier's straight-line-by-construction issue (needs a
+product decision on which fix direction, see ENGINE_ISSUES.md §6), parallelizing sleeve
+execution, and per-strategy-parameter optimization through Walk-Forward.
+
+### Newly queued (2026-07-29)
+Five items added to [FUTURE_IDEAS.md](FUTURE_IDEAS.md) after this session's institutional-feature
+review: days-to-liquidate at 3% of 30-day ADV (#11), factor exposure drift monitoring (#12),
+correlation & crowding risk vs. known factor indices (#13), a formal tear sheet / PM letter
+export (#14), and trade blotter / audit trail persistence (#15) — the last more urgent now that
+live IBKR paper trading exists and has no durable record of its own decisions yet.
 
 See [FUTURE_IDEAS.md](FUTURE_IDEAS.md) for the full research behind this list, including what's
 intentionally deferred and why.

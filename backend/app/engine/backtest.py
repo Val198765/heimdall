@@ -61,6 +61,11 @@ class BacktestResult:
     elapsed_seconds: float = 0.0
     empty_weight_days: int = 0
     effective_lookback_days: int = 0
+    # Set only when the leading run of rebalance days at the start of [start, end] came back
+    # empty (a warmup/lookback shortfall right at the window's start) and was trimmed off -- see
+    # `BacktestEngine.run`'s "trim leading warmup" step. `None` means the series starts exactly
+    # at the requested `start`, same as before this existed.
+    first_active_date: date | None = None
 
 
 def _members_on(membership_frame: pd.DataFrame, as_of: pd.Timestamp) -> list[str]:
@@ -331,6 +336,29 @@ class BacktestEngine:
         signal_days = trading_days[:-2]
         realize_days = trading_days[2:]
 
+        # Trim the leading run of rebalance days where the strategy returned no real weights at
+        # all (a warmup/lookback shortfall right at the start of the window -- e.g. a momentum
+        # signal that needs more history than `lookback_days` pre-rolled). Left untrimmed, that
+        # stretch shows up as a flat, no-position prefix baked into `portfolio_returns`/`series`
+        # and every ex-post metric derived from it (Sharpe etc. diluted by days that were never
+        # really "trading"), instead of the series honestly starting when the strategy actually
+        # went live. Only the *leading* run is trimmed -- an empty dict returned mid-backtest is
+        # a deliberate "go flat" signal (see the fillna(0.0) comment below) and is left as-is.
+        first_active_date: date | None = None
+        trading_days_for_run = trading_days
+        if weights_rows:
+            first_active_signal_day = next((d for d, w in weights_rows.items() if w), None)
+            if first_active_signal_day is not None and first_active_signal_day != signal_days[0]:
+                first_active_date = first_active_signal_day.date()
+                trim_idx = signal_days.index(first_active_signal_day)
+                signal_days = signal_days[trim_idx:]
+                realize_days = realize_days[trim_idx:]
+                weights_df = weights_df.loc[weights_df.index >= first_active_signal_day]
+                # `run_share_based` (whole_shares mode) walks `trading_days` itself day by day --
+                # trim it the same way so its NAV walk starts at the same day, not a flat prefix
+                # of `aum` sitting entirely in cash before the first real rebalance.
+                trading_days_for_run = trading_days[trim_idx:]
+
         if not weights_df.empty:
             # A rebalance day's dict is a *complete* specification -- a symbol it omits is an
             # explicit 0 weight that day, not "same as last time" -- so missing columns must be
@@ -357,13 +385,14 @@ class BacktestEngine:
 
         if whole_shares:
             execute_day_of = {
-                trading_days[i]: trading_days[i + 1] for i in range(len(trading_days) - 2)
+                trading_days_for_run[i]: trading_days_for_run[i + 1]
+                for i in range(len(trading_days_for_run) - 2)
             }
             share_aum = cost_model.aum if cost_model is not None else CostModel().aum
             gross_series, turnover_series, leverage_series = run_share_based(
                 weights_df,
                 bars_by_symbol,
-                trading_days,
+                trading_days_for_run,
                 execute_day_of,
                 aum=share_aum,
                 min_cash_pct=min_cash_pct,
@@ -395,6 +424,7 @@ class BacktestEngine:
             elapsed_seconds=time.perf_counter() - run_start_time,
             empty_weight_days=empty_weight_days,
             effective_lookback_days=lookback_days,
+            first_active_date=first_active_date,
         )
 
         if cost_model is None:

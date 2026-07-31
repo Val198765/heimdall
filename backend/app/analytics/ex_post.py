@@ -234,6 +234,61 @@ def r_squared(portfolio_returns: pd.Series, benchmark_returns: pd.Series) -> flo
     return corr**2
 
 
+def treynor_ratio(
+    returns: pd.Series,
+    benchmark_returns: pd.Series,
+    risk_free: float | pd.Series = 0.0,
+    periods_per_year: int = 252,
+) -> float:
+    """(annualized return - risk-free) / beta -- the CAPM-era sibling of the Sharpe ratio,
+    normalizing excess return by systematic (market) risk alone rather than total volatility.
+    Meaningless (and returns NaN) for a ~market-neutral book whose beta is ~0, same failure mode
+    Sharpe has when volatility is ~0."""
+    _, beta = jensens_alpha_beta(returns, benchmark_returns, risk_free, periods_per_year)
+    if beta != beta or beta == 0:  # NaN or exactly zero
+        return float("nan")
+    daily_rate = _daily_risk_free(returns, risk_free, periods_per_year)
+    rf_annualized = (daily_rate.mean() if isinstance(daily_rate, pd.Series) else daily_rate) * periods_per_year
+    ann_return = returns.mean() * periods_per_year
+    return (ann_return - rf_annualized) / beta
+
+
+def m2_measure(
+    returns: pd.Series,
+    benchmark_returns: pd.Series,
+    risk_free: float | pd.Series = 0.0,
+    periods_per_year: int = 252,
+) -> tuple[float, float]:
+    """Modigliani-Modigliani (M²): rescales the strategy's Sharpe ratio into a return figure
+    directly comparable to the benchmark's own return, by asking "what return would this
+    strategy have earned if leveraged/delevered to the benchmark's own volatility?" Returns
+    `(m2_absolute, m2_alpha)` -- the rescaled return itself, and that return minus the
+    benchmark's actual annualized return (a risk-adjusted excess-return figure, same spirit as
+    Jensen's alpha but derived from Sharpe instead of a CAPM regression)."""
+    daily_rate = _daily_risk_free(returns, risk_free, periods_per_year)
+    rf_annualized = (daily_rate.mean() if isinstance(daily_rate, pd.Series) else daily_rate) * periods_per_year
+    sharpe = sharpe_ratio(returns, risk_free, periods_per_year)
+    benchmark_vol = benchmark_returns.std() * np.sqrt(periods_per_year)
+    m2_absolute = rf_annualized + sharpe * benchmark_vol
+    benchmark_ann_return = benchmark_returns.mean() * periods_per_year
+    return float(m2_absolute), float(m2_absolute - benchmark_ann_return)
+
+
+def max_drawdown_duration_days(returns: pd.Series) -> int:
+    """Longest stretch (in trading days) spent below a prior equity peak before fully
+    recovering -- a different question from `max_drawdown`'s worst single-point depth: a
+    shallow-but-long drawdown can be more painful to sit through than a deep-but-brief one."""
+    if returns.empty:
+        return 0
+    cumulative = (1 + returns).cumprod()
+    running_max = cumulative.cummax()
+    drawdown = cumulative / running_max - 1
+    at_new_peak = drawdown == 0
+    recovery_period_id = at_new_peak.cumsum()
+    duration_within_period = drawdown.groupby(recovery_period_id).cumcount()
+    return int(duration_within_period.max())
+
+
 def safe_float(value: float) -> float | None:
     """NaN doesn't survive JSON — collapse it to None so API responses stay valid JSON."""
     return None if value != value else float(value)  # NaN != NaN
@@ -249,6 +304,7 @@ def compute_metrics(
     `core/risk_free_rates.py::load_daily_risk_free_rate` when available (see `sharpe_ratio`)."""
     alpha, beta = jensens_alpha_beta(portfolio_returns, benchmark_returns, risk_free)
     up_capture, down_capture = capture_ratios(portfolio_returns, benchmark_returns)
+    m2_absolute, m2_alpha = m2_measure(portfolio_returns, benchmark_returns, risk_free)
     return {
         "information_ratio": safe_float(information_ratio(portfolio_returns, benchmark_returns)),
         "tracking_error": safe_float(tracking_error(portfolio_returns, benchmark_returns)),
@@ -257,6 +313,7 @@ def compute_metrics(
         ),
         "hit_rate": safe_float(hit_rate(portfolio_returns, benchmark_returns)),
         "max_drawdown": safe_float(max_drawdown(portfolio_returns)),
+        "max_drawdown_duration_days": max_drawdown_duration_days(portfolio_returns),
         "ulcer_index": safe_float(ulcer_index(portfolio_returns)),
         "sharpe": safe_float(sharpe_ratio(portfolio_returns, risk_free)),
         "benchmark_sharpe": safe_float(sharpe_ratio(benchmark_returns, risk_free)),
@@ -274,4 +331,7 @@ def compute_metrics(
         "appraisal_ratio": safe_float(appraisal_ratio(portfolio_returns, benchmark_returns, risk_free)),
         "correlation": safe_float(correlation_to_benchmark(portfolio_returns, benchmark_returns)),
         "r_squared": safe_float(r_squared(portfolio_returns, benchmark_returns)),
+        "treynor_ratio": safe_float(treynor_ratio(portfolio_returns, benchmark_returns, risk_free)),
+        "m2_absolute": safe_float(m2_absolute),
+        "m2_alpha": safe_float(m2_alpha),
     }

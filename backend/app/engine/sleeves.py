@@ -4,6 +4,7 @@ sleeve's returns/turnover/leverage are computed identically in both places."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import date
 
 import pandas as pd
@@ -41,12 +42,26 @@ def compute_sleeve_returns(
     end: date,
     feed: DataFeed,
     rebalance_frequency: str = "daily",
+    progress_cb: Callable[[int, int], None] | None = None,
+    data_cache: dict | None = None,
 ) -> tuple[dict[str, BacktestResult], pd.Series]:
     """Returns ({sleeve_name: BacktestResult}, benchmark_daily_returns), all aligned to the
     same date index. Each sleeve is run gross of costs — the caller applies the cost model
     once at the blended portfolio level (a fund has one MER and one financing line, not one
     per sleeve). Raises StrategyRunError (with the offending sleeve's name prefixed) on a bad
-    strategy or missing data."""
+    strategy or missing data.
+
+    `progress_cb(completed, total)`, when supplied, is called once per sleeve as it finishes --
+    coarser granularity than the per-day progress the engine itself reports during a single
+    backtest, but sleeves run sequentially and a slow sleeve's own per-day loop isn't broken
+    down further here (see ENGINE_ISSUES.md's §3 punch-list item).
+
+    `data_cache` (optional): pass a dict in to have every sleeve's bulk price fetch/membership
+    matrix recorded into it (same shape `BacktestEngine.run` itself uses) and left there after
+    this returns -- lets a caller that needs the raw price/dividend bars afterward (e.g. the
+    report/export endpoints, which need `weights_history` and per-symbol dividends beyond what
+    the sleeve returns alone carry) read them back out without a second fetch. `None` (the
+    default) uses a private dict scoped to this call, same as before this parameter existed."""
 
     engine = BacktestEngine(feed)
     sleeve_results: dict[str, BacktestResult] = {}
@@ -54,9 +69,11 @@ def compute_sleeve_returns(
     # Shared across every sleeve in this call -- sleeves on the same universe/benchmark/window
     # (common: several signals over the same index) reuse one bulk price fetch and membership
     # matrix instead of each sleeve independently refetching and rebuilding them.
-    data_cache: dict = {}
+    if data_cache is None:
+        data_cache = {}
 
-    for sleeve in sleeves:
+    total = len(sleeves)
+    for i, sleeve in enumerate(sleeves):
         try:
             on_rebalance, code_warmup_days, code_rebalance_frequency = compile_on_rebalance(sleeve.code)
             strategy = CodeStrategy(on_rebalance)
@@ -84,6 +101,8 @@ def compute_sleeve_returns(
         sleeve_results[sleeve.name] = result
         if benchmark_returns is None:
             benchmark_returns = result.benchmark_returns
+        if progress_cb is not None:
+            progress_cb(i + 1, total)
 
     assert benchmark_returns is not None
     return sleeve_results, benchmark_returns
@@ -92,6 +111,45 @@ def compute_sleeve_returns(
 def sleeve_returns_frame(sleeve_results: dict[str, BacktestResult]) -> pd.DataFrame:
     """Gross daily returns per sleeve, aligned into one DataFrame (missing days -> 0)."""
     return pd.DataFrame({name: r.portfolio_returns for name, r in sleeve_results.items()}).fillna(0)
+
+
+def merged_bars_by_symbol(data_cache: dict) -> dict[str, pd.DataFrame]:
+    """Flattens every sleeve's bulk-fetched `bars_by_symbol` (see `universe_data_key`) out of a
+    `data_cache` populated by `compute_sleeve_returns` into one combined `{symbol: bars}` dict --
+    used by the report/export endpoints, which need per-symbol price/dividend data across every
+    sleeve in the blend, not just one. A symbol fetched by more than one sleeve (e.g. two
+    sleeves over overlapping universes) has identical bars either way, so last-write-wins is
+    fine."""
+    combined: dict[str, pd.DataFrame] = {}
+    for key, value in data_cache.items():
+        if key[0] == "universe_data":
+            bars_by_symbol, _membership_frame = value
+            combined.update(bars_by_symbol)
+    return combined
+
+
+def blended_weights_history(
+    sleeve_results: dict[str, BacktestResult], weights: pd.Series
+) -> pd.DataFrame:
+    """Per-symbol portfolio weight over time for the *blend* -- each sleeve's own
+    `weights_history` scaled by its capital weight, summed across sleeves (a symbol held by more
+    than one sleeve gets its exposures added together, same as the fund's real net position
+    would be). Used for the report/export endpoints' holdings/contribution/liquidity tables,
+    which need one combined weights table rather than N separate per-sleeve ones."""
+    scaled_frames = []
+    for name, result in sleeve_results.items():
+        w = float(weights.get(name, 0.0))
+        if w == 0.0 or result.weights_history.empty:
+            continue
+        scaled_frames.append(result.weights_history.fillna(0.0) * w)
+    if not scaled_frames:
+        return pd.DataFrame()
+    combined_index = sorted(set().union(*(f.index for f in scaled_frames)))
+    combined_columns = sorted(set().union(*(f.columns for f in scaled_frames)))
+    total = pd.DataFrame(0.0, index=combined_index, columns=combined_columns)
+    for frame in scaled_frames:
+        total = total.add(frame.reindex(index=combined_index, columns=combined_columns, fill_value=0.0), fill_value=0.0)
+    return total
 
 
 def blend_sleeves(

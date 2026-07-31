@@ -13,6 +13,7 @@ from datetime import date
 from fastapi import APIRouter
 from pydantic import BaseModel
 
+from app.core.blotter_store import BlotterEntry, BlotterTrade, load_blotter, record_entry
 from app.core.nav_history_store import load_nav_history, record_snapshot
 from app.core.portfolio_store import list_portfolios
 from app.core.risk_free_rates import effective_risk_free_rate
@@ -317,6 +318,27 @@ def submit_rebalance(
     except Exception as exc:  # noqa: BLE001 - surface connection/broker errors to the caller
         return RebalanceResponse(ok=False, error=str(exc))
 
+    # Durable audit-trail entry, recorded only once orders are actually placed (not on preview) --
+    # see core/blotter_store.py. Best-effort by design: a blotter write failing should never mask
+    # a successful order submission from the caller (the orders are real either way).
+    portfolio = next((p for p in list_portfolios() if p.id == portfolio_id), None)
+    try:
+        record_entry(
+            portfolio_id=portfolio_id,
+            portfolio_name=portfolio.name if portfolio else portfolio_id,
+            target_weights=target_weights,
+            trades=[
+                BlotterTrade(
+                    symbol=t.symbol, side=t.side, quantity=t.quantity,
+                    price=t.price, market_value=t.market_value,
+                )
+                for t in trades
+            ],
+            net_liquidation=account.net_liquidation,
+        )
+    except Exception:  # noqa: BLE001 - never fail a successful submission over a logging error
+        pass
+
     return _with_cost_estimate(
         dict(
             ok=True, submitted=True, target_weights=target_weights, trades=trades,
@@ -327,3 +349,18 @@ def submit_rebalance(
         stats,
         trades,
     )
+
+
+class BlotterResponse(BaseModel):
+    ok: bool
+    entries: list[BlotterEntry] = []
+    error: str | None = None
+
+
+@router.get("/blotter", response_model=BlotterResponse)
+def get_blotter(limit: int = 100) -> BlotterResponse:
+    """Every live rebalance actually submitted, most recent first -- read-only audit trail, see
+    core/blotter_store.py. No broker call here (reads only the local log), safe to poll freely."""
+    entries = load_blotter()
+    entries.sort(key=lambda e: e.timestamp, reverse=True)
+    return BlotterResponse(ok=True, entries=entries[:limit])

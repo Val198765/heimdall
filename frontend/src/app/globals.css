@@ -114,3 +114,50 @@ body {
   background: var(--panel-raised);
   border-radius: 5px;
 }
+
+/* Tear sheet export (docs/FUTURE_IDEAS.md #14): print/save-as-PDF a result panel without the
+ * nav chrome, on a light background instead of the app's dark theme. Overrides the same CSS
+ * custom properties every panel already reads, rather than forcing `color`/`background` on
+ * every element -- keeps semantic status colors (good/bad tone) intact instead of flattening
+ * everything to black. Elements the user shouldn't print (nav, buttons, inputs) opt out via
+ * the .no-print class or are hidden by tag selector below. */
+@media print {
+  :root {
+    color-scheme: light;
+    --plane: #ffffff;
+    --panel: #ffffff;
+    --panel-raised: #f2f2f0;
+    --border: #d4d4ce;
+    --border-strong: #b8b8b0;
+    --text-primary: #000000;
+    --text-secondary: #333330;
+    --text-muted: #666660;
+    --gridline: #d4d4ce;
+    --baseline: #999990;
+  }
+
+  aside,
+  header,
+  .no-print {
+    display: none !important;
+  }
+
+  /* NavShell's root layout is sized to exactly one viewport (h-screen, overflow-hidden) for
+   * the interactive app -- print instead needs the content to flow across as many pages as it
+   * takes, uncropped. */
+  .app-shell {
+    display: block !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+  .app-shell main {
+    overflow: visible !important;
+    padding: 0 !important;
+    height: auto !important;
+  }
+
+  .panel {
+    border: 1px solid #ccc;
+    break-inside: avoid;
+  }
+}

@@ -174,7 +174,7 @@ def test_optimize_returns_stress_tests(client: TestClient):
         assert isinstance(s["projected_loss_pct"], float)
 
 
-def test_optimize_black_litterman_mode(client: TestClient):
+def test_optimize_treynor_black_mode(client: TestClient):
     resp = client.post(
         "/api/risk/optimize",
         json={
@@ -182,14 +182,127 @@ def test_optimize_black_litterman_mode(client: TestClient):
             "benchmark_symbol": "SPY",
             "start": "2024-01-01",
             "end": "2024-02-15",
-            "sleeve_views": {"sleeve-a": 0.10},
-            "view_confidence": {"sleeve-a": 0.9},
+            "optimize_mode": "treynor_black",
+            "target_tracking_error": 0.05,
         },
     )
     assert resp.status_code == 200
     body = resp.json()
     assert body["ok"] is True
-    assert body["return_model"] == "black_litterman"
+    assert body["mode"] == "treynor_black"
+    assert set(body["weights"].keys()) == {"sleeve-a", "sleeve-b"}
+    assert {d["sleeve"] for d in body["treynor_black"]} == {"sleeve-a", "sleeve-b"}
+    assert body["treynor_black_core_weight"] is not None
+
+
+def test_optimize_treynor_black_excludes_beta_sleeve_from_active_solve(client: TestClient):
+    """A sleeve tagged "beta" holding the benchmark itself has ~zero factor-adjusted alpha
+    against that same benchmark -- without excluding it from the active-alpha solve, the
+    optimizer has no gradient signal for that sleeve's weight and just echoes back its bounds
+    midpoint starting guess, completely independent of `target_tracking_error` (the bug this
+    test guards against). It should instead be excluded from the active solve and get its
+    weight from the beta-neutralizing core allocation."""
+    sleeves = [
+        {"name": "BETA", "code": EQUAL_WEIGHT_CODE, "symbols": ["SPY"], "min_weight": 0.0, "max_weight": 1.0, "layer_type": "beta"},
+        {"name": "sleeve-a", "code": EQUAL_WEIGHT_CODE, "symbols": ["AAA", "BBB"], "min_weight": 0.0, "max_weight": 1.0, "layer_type": "alpha"},
+    ]
+
+    def run(target_te: float):
+        resp = client.post(
+            "/api/risk/optimize",
+            json={
+                "sleeves": sleeves,
+                "benchmark_symbol": "SPY",
+                "start": "2024-01-01",
+                "end": "2024-02-15",
+                "optimize_mode": "treynor_black",
+                "target_tracking_error": target_te,
+            },
+        )
+        assert resp.status_code == 200
+        return resp.json()
+
+    # FakeFeed's price series are deterministic (no noise), so both sleeves can end up with
+    # ~zero residual variance and saturate their bounds at any tracking-error budget -- that
+    # part of the bug (TE-insensitivity for a *real* active sleeve) is covered by a synthetic-
+    # data unit test in test_weighting.py instead, where the noise is controlled. This test
+    # guards the specific, always-true-regardless-of-data property: a beta sleeve's weight must
+    # come from the core allocation, not the active solve.
+    for body in (run(0.001), run(0.50)):
+        assert body["ok"] is True
+        assert body["weights"]["BETA"] == pytest.approx(body["treynor_black_core_weight"], abs=1e-9)
+
+
+def test_optimize_treynor_black_rejects_more_than_one_beta_sleeve(client: TestClient):
+    sleeves = [
+        {"name": "BETA-1", "code": EQUAL_WEIGHT_CODE, "symbols": ["SPY"], "min_weight": 0.0, "max_weight": 1.0, "layer_type": "beta"},
+        {"name": "BETA-2", "code": EQUAL_WEIGHT_CODE, "symbols": ["AAA"], "min_weight": 0.0, "max_weight": 1.0, "layer_type": "beta"},
+    ]
+    resp = client.post(
+        "/api/risk/optimize",
+        json={
+            "sleeves": sleeves,
+            "benchmark_symbol": "SPY",
+            "start": "2024-01-01",
+            "end": "2024-02-15",
+            "optimize_mode": "treynor_black",
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is False
+    assert "at most one beta" in body["error"].lower()
+
+
+def test_optimize_treynor_black_mode_custom_factor_proxies(client: TestClient):
+    resp = client.post(
+        "/api/risk/optimize",
+        json={
+            "sleeves": _sleeves(),
+            "benchmark_symbol": "SPY",
+            "start": "2024-01-01",
+            "end": "2024-02-15",
+            "optimize_mode": "treynor_black",
+            "factor_proxies": {"AAA": "Trend"},
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["mode"] == "treynor_black"
+
+
+def test_optimize_report_pdf_returns_pdf_bytes(client: TestClient):
+    resp = client.post(
+        "/api/risk/optimize/report/pdf",
+        json={"sleeves": _sleeves(), "benchmark_symbol": "SPY", "start": "2024-01-01", "end": "2024-02-15"},
+    )
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "application/pdf"
+    assert resp.content[:5] == b"%PDF-"
+
+
+def test_optimize_report_excel_returns_expected_sheets(client: TestClient):
+    resp = client.post(
+        "/api/risk/optimize/report/excel",
+        json={"sleeves": _sleeves(), "benchmark_symbol": "SPY", "start": "2024-01-01", "end": "2024-02-15"},
+    )
+    assert resp.status_code == 200
+    import io
+
+    import pandas as pd
+
+    sheets = pd.read_excel(io.BytesIO(resp.content), sheet_name=None)
+    assert "Run_Parameters" in sheets
+    assert "ExPost_Analytics" in sheets
+
+
+def test_optimize_report_pdf_returns_400_when_no_sleeves(client: TestClient):
+    resp = client.post(
+        "/api/risk/optimize/report/pdf",
+        json={"sleeves": [], "benchmark_symbol": "SPY", "start": "2024-01-01", "end": "2024-02-15"},
+    )
+    assert resp.status_code == 400
 
 
 def test_optimize_resampling(client: TestClient):

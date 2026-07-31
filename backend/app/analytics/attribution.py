@@ -19,6 +19,11 @@ import pandas as pd
 
 UNCLASSIFIED = "Unclassified"
 
+# Below this, a sector's weight is treated as zero rather than divided into -- a near-zero (but
+# not exactly zero) weight sliver otherwise blows up rp_s/rb_s to absurd magnitudes (observed:
+# ~2.6e15) since the numerator isn't correspondingly near-zero. See ENGINE_ISSUES.md.
+_MIN_SECTOR_WEIGHT = 1e-8
+
 
 def _sector_of(symbol: str, sector_map: dict[str, str]) -> str:
     return sector_map.get(symbol, UNCLASSIFIED)
@@ -52,8 +57,12 @@ def brinson_fachler(
         members = [s for s in symbols if _sector_of(s, sector_map) == sector]
         wp_s = float(wp.loc[members].sum())
         wb_s = float(wb.loc[members].sum())
-        rp_s = float((wp.loc[members] * r.loc[members]).sum() / wp_s) if wp_s != 0 else 0.0
-        rb_s = float((wb.loc[members] * r.loc[members]).sum() / wb_s) if wb_s != 0 else 0.0
+        rp_s = (
+            float((wp.loc[members] * r.loc[members]).sum() / wp_s) if abs(wp_s) > _MIN_SECTOR_WEIGHT else 0.0
+        )
+        rb_s = (
+            float((wb.loc[members] * r.loc[members]).sum() / wb_s) if abs(wb_s) > _MIN_SECTOR_WEIGHT else 0.0
+        )
         sector_wp[sector] = wp_s
         sector_wb[sector] = wb_s
         sector_rp[sector] = rp_s
@@ -126,10 +135,12 @@ def brinson_fachler_over_time(
     rp_num_sector = (wp * r).T.groupby(sector_of).sum().T
     rb_num_sector = (wb * r).T.groupby(sector_of).sum().T
 
-    # 0/0 -> NaN when a sector holds no weight on a given day; matches `brinson_fachler`'s
-    # explicit `rp_s = 0.0 if wp_s == 0 else ...` guard.
-    rp_sector = rp_num_sector.divide(wp_sector).fillna(0.0)
-    rb_sector = rb_num_sector.divide(wb_sector).fillna(0.0)
+    # 0/0 -> NaN when a sector holds no weight on a given day, and a near-zero (but not exactly
+    # zero) sector weight would otherwise blow the ratio up to absurd magnitudes since the
+    # numerator isn't correspondingly near-zero -- `.where` floors both cases to 0 instead of
+    # dividing, matching `brinson_fachler`'s explicit `abs(wp_s) > _MIN_SECTOR_WEIGHT` guard.
+    rp_sector = rp_num_sector.divide(wp_sector).where(wp_sector.abs() > _MIN_SECTOR_WEIGHT, 0.0)
+    rb_sector = rb_num_sector.divide(wb_sector).where(wb_sector.abs() > _MIN_SECTOR_WEIGHT, 0.0)
 
     benchmark_total_return = (wb_sector * rb_sector).sum(axis=1)
 
@@ -146,4 +157,27 @@ def brinson_fachler_over_time(
             "total": float(total[sector].sum()),
         }
         for sector in wp_sector.columns
+    }
+
+
+def sector_exposure_over_time(
+    weights_history: pd.DataFrame, sector_map: dict[str, str]
+) -> dict[str, dict[str, float]]:
+    """Portfolio sector weight per rebalance day -- a time series, not the single
+    end-of-window snapshot `brinson_fachler`'s allocation/selection/interaction split
+    reports. Answers "is this book's sector mix holding steady or drifting away from what it
+    started as," the standard institutional style-drift check (see docs/FUTURE_IDEAS.md #12).
+
+    Returns `{date_iso: {sector: weight}}`, one entry per day in `weights_history`'s index.
+    Reuses the same `groupby(sector_of)` vectorization `brinson_fachler_over_time` uses instead
+    of a per-day Python loop -- cheap even over a long window."""
+    if weights_history.empty:
+        return {}
+    sector_of = pd.Index(
+        [_sector_of(s, sector_map) for s in weights_history.columns], name="sector"
+    )
+    by_sector = weights_history.T.groupby(sector_of).sum().T
+    return {
+        str(day.date()): {sector: float(row[sector]) for sector in by_sector.columns}
+        for day, row in by_sector.iterrows()
     }

@@ -148,6 +148,41 @@ def test_ex_ante_risk_does_not_touch_the_broker(client: TestClient, fake_ibkr_ad
     assert {m["window"] for m in resp["metrics"]} <= {"1M", "3M", "6M", "1Y"}
 
 
+def test_rebalance_records_a_blotter_entry(client: TestClient, fake_ibkr_adapter):
+    fake_ibkr_adapter.account_snapshot = AccountSnapshot(
+        net_liquidation=10_000.0, total_cash_value=10_000.0, buying_power=10_000.0, positions={},
+    )
+    portfolio_id = _create_portfolio()
+
+    resp = client.post(f"/api/live/portfolios/{portfolio_id}/rebalance").json()
+    assert resp["ok"] is True, resp.get("error")
+
+    blotter = client.get("/api/live/blotter").json()
+    assert blotter["ok"] is True
+    assert len(blotter["entries"]) == 1
+    entry = blotter["entries"][0]
+    assert entry["portfolio_id"] == portfolio_id
+    assert entry["portfolio_name"] == "Live Test Blend"
+    assert entry["net_liquidation"] == 10_000.0
+    assert len(entry["trades"]) > 0
+
+
+def test_preview_does_not_record_a_blotter_entry(client: TestClient, fake_ibkr_adapter):
+    fake_ibkr_adapter.account_snapshot = AccountSnapshot(10_000.0, 10_000.0, 10_000.0, {})
+    portfolio_id = _create_portfolio()
+
+    client.get(f"/api/live/portfolios/{portfolio_id}/preview")
+
+    blotter = client.get("/api/live/blotter").json()
+    assert blotter["entries"] == []
+
+
+def test_blotter_empty_when_nothing_ever_submitted(client: TestClient):
+    resp = client.get("/api/live/blotter").json()
+    assert resp["ok"] is True
+    assert resp["entries"] == []
+
+
 def test_cancel_all_orders(client: TestClient, fake_ibkr_adapter):
     fake_ibkr_adapter.open_orders = [
         OrderStatusSnapshot(

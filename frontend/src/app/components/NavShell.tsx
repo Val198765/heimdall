@@ -34,7 +34,7 @@ export function NavShell({ children }: { children: React.ReactNode }) {
   }, []);
 
   return (
-    <div className="flex h-screen w-full overflow-hidden" style={{ background: "var(--plane)" }}>
+    <div className="app-shell flex h-screen w-full overflow-hidden" style={{ background: "var(--plane)" }}>
       <aside
         className="flex w-48 shrink-0 flex-col border-r"
         style={{ borderColor: "var(--border)" }}

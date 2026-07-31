@@ -3,10 +3,11 @@ combined portfolio's performance and risk versus a single beta benchmark. The co
 (MER, trading costs, financing) is applied once at the blended fund level, not per sleeve —
 a fund pays one management fee and finances against its total exposure, not sleeve by sleeve."""
 
+from collections.abc import Callable
 from datetime import date
 
 import pandas as pd
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, model_validator
 
 from app.analytics.costs import CostModel
@@ -19,12 +20,20 @@ from app.api.schemas import (
     build_leverage_series,
     compute_benchmark_comparisons,
 )
+from app.core.jobs import create_job, get_job, run_in_background
 from app.core.risk_free_rates import effective_risk_free_rate
 from app.core.settings_store import default_cost_model, load_settings
 from app.data.default_feed import default_feed
 from app.engine.backtest import apply_cost_model
 from app.engine.runner import StrategyRunError
-from app.engine.sleeves import SleeveSpec, blend_sleeves, compute_sleeve_returns
+from app.engine.sleeves import (
+    SleeveSpec,
+    blend_sleeves,
+    blended_weights_history,
+    compute_sleeve_returns,
+    merged_bars_by_symbol,
+)
+from app.reporting.tear_sheet import TearSheetData, render_excel, render_pdf
 
 router = APIRouter(prefix="/portfolio", tags=["portfolio"])
 
@@ -72,6 +81,10 @@ class BlendDiagnostics(BaseModel):
     elapsed_seconds: float
     empty_weight_days: int
     effective_lookback_days: int
+    # Latest per-sleeve warmup-trim date, if any sleeve's own leading empty-weight run was
+    # trimmed -- see BacktestEngine.run. `None` if every sleeve's series starts exactly at
+    # the requested `start`.
+    first_active_date: str | None = None
 
 
 class BlendResponse(BaseModel):
@@ -88,12 +101,25 @@ class BlendResponse(BaseModel):
     error: str | None = None
 
 
-@router.post("/backtest", response_model=BlendResponse)
-def run_portfolio_backtest(request: BlendRequest) -> BlendResponse:
+def _run_portfolio_backtest(
+    request: BlendRequest, progress_cb: Callable[[int, int], None] | None = None
+) -> BlendResponse:
+    response, _sleeve_results, _weights, _data_cache = _run_portfolio_backtest_internal(request, progress_cb)
+    return response
+
+
+def _run_portfolio_backtest_internal(
+    request: BlendRequest, progress_cb: Callable[[int, int], None] | None = None
+) -> tuple[BlendResponse, dict | None, pd.Series | None, dict | None]:
+    """Same computation `_run_portfolio_backtest` does, but also hands back the per-sleeve
+    `BacktestResult`s, the solved sleeve weights, and the `data_cache` -- the report endpoints
+    need `weights_history`/price bars beyond what the JSON response carries, via
+    `engine.sleeves.blended_weights_history`/`merged_bars_by_symbol`."""
     if not request.sleeves:
-        return BlendResponse(ok=False, error="Add at least one sleeve.")
+        return BlendResponse(ok=False, error="Add at least one sleeve."), None, None, None
 
     settings = load_settings()
+    data_cache: dict = {}
 
     try:
         sleeve_results, benchmark_returns = compute_sleeve_returns(
@@ -109,11 +135,13 @@ def run_portfolio_backtest(request: BlendRequest) -> BlendResponse:
             request.end,
             default_feed,
             rebalance_frequency=settings.rebalance_frequency,
+            progress_cb=progress_cb,
+            data_cache=data_cache,
         )
     except StrategyRunError as exc:
-        return BlendResponse(ok=False, error=str(exc))
+        return BlendResponse(ok=False, error=str(exc)), None, None, None
     except Exception as exc:  # noqa: BLE001 - surface engine/data errors to the caller
-        return BlendResponse(ok=False, error=str(exc))
+        return BlendResponse(ok=False, error=str(exc)), None, None, None
 
     weights = pd.Series({s.name: s.weight for s in request.sleeves})
     capital_allocation_leverage = float(weights.abs().sum())
@@ -163,13 +191,17 @@ def run_portfolio_backtest(request: BlendRequest) -> BlendResponse:
         default_feed, request.compare_benchmark_symbols, net_returns, risk_free
     )
 
+    sleeve_first_active_dates = [
+        r.first_active_date for r in sleeve_results.values() if r.first_active_date is not None
+    ]
     diagnostics = BlendDiagnostics(
         elapsed_seconds=sum(r.elapsed_seconds for r in sleeve_results.values()),
         empty_weight_days=sum(r.empty_weight_days for r in sleeve_results.values()),
         effective_lookback_days=max((r.effective_lookback_days for r in sleeve_results.values()), default=0),
+        first_active_date=str(max(sleeve_first_active_dates)) if sleeve_first_active_dates else None,
     )
 
-    return BlendResponse(
+    response = BlendResponse(
         ok=True,
         capital_allocation_leverage=capital_allocation_leverage,
         series=series,
@@ -180,4 +212,104 @@ def run_portfolio_backtest(request: BlendRequest) -> BlendResponse:
         leverage_series=build_leverage_series(nav, blended_leverage, revolver_draw),
         additional_benchmarks=additional_benchmarks,
         diagnostics=diagnostics,
+    )
+    return response, sleeve_results, weights, data_cache
+
+
+@router.post("/backtest", response_model=BlendResponse)
+def run_portfolio_backtest(request: BlendRequest) -> BlendResponse:
+    return _run_portfolio_backtest(request)
+
+
+class StartBlendResponse(BaseModel):
+    job_id: str
+
+
+class BlendJobStatus(BaseModel):
+    status: str  # running | done | error
+    completed: int = 0
+    total: int = 0
+    result: BlendResponse | None = None
+    error: str | None = None
+
+
+@router.post("/backtest/start", response_model=StartBlendResponse)
+def start_portfolio_backtest(request: BlendRequest) -> StartBlendResponse:
+    """Kicks off a multi-sleeve blend on a background thread and returns immediately with a job
+    id -- a blend is often *slower* than a single strategy backtest (it's the sum of every
+    sleeve's own cost, run sequentially) and used to give zero feedback while that ran. Progress
+    is per-sleeve ("sleeve i of N"), coarser than the per-day granularity `/backtest/run/start`
+    reports, since sleeves run one at a time and a single slow sleeve's own loop isn't broken
+    down further -- see ENGINE_ISSUES.md."""
+    job = create_job()
+    run_in_background(job, lambda progress_cb: _run_portfolio_backtest(request, progress_cb))
+    return StartBlendResponse(job_id=job.id)
+
+
+@router.get("/backtest/{job_id}", response_model=BlendJobStatus)
+def get_portfolio_backtest_status(job_id: str) -> BlendJobStatus:
+    job = get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found (it may have expired).")
+    return BlendJobStatus(
+        status=job.status,
+        completed=job.completed,
+        total=job.total,
+        result=job.result,
+        error=job.error,
+    )
+
+
+def _build_tear_sheet_data(
+    request: BlendRequest, response: BlendResponse, sleeve_results: dict, weights: pd.Series, data_cache: dict
+) -> TearSheetData:
+    blended_gross, _turnover, _leverage, _long, _short = blend_sleeves(sleeve_results, weights)
+    benchmark_returns = next(iter(sleeve_results.values())).benchmark_returns.reindex(blended_gross.index).fillna(0)
+    # Reconstruct net daily returns from the response's net cumulative series (the internal
+    # per-day net-return series isn't itself returned by `_run_portfolio_backtest_internal`,
+    # only its cumulative form) -- a simple pct_change of (1 + cumulative) recovers it exactly.
+    net_cum = pd.Series({pd.Timestamp(p.date): p.blended_net_cum_return for p in response.series}).sort_index()
+    net_returns = (1 + net_cum).pct_change()
+    if len(net_cum) > 0:
+        net_returns.iloc[0] = net_cum.iloc[0]
+
+    return TearSheetData(
+        name="Portfolio Blend",
+        benchmark_label=request.benchmark_symbol,
+        start=request.start,
+        end=request.end,
+        gross_returns=blended_gross,
+        net_returns=net_returns,
+        benchmark_returns=benchmark_returns,
+        gross_metrics=response.gross_metrics.model_dump() if response.gross_metrics else {},
+        net_metrics=response.net_metrics.model_dump() if response.net_metrics else {},
+        cost_totals=response.cost_totals.model_dump() if response.cost_totals else None,
+        weights_history=blended_weights_history(sleeve_results, weights),
+        bars_by_symbol=merged_bars_by_symbol(data_cache),
+    )
+
+
+@router.post("/backtest/report/pdf")
+def export_portfolio_report_pdf(request: BlendRequest) -> Response:
+    response, sleeve_results, weights, data_cache = _run_portfolio_backtest_internal(request)
+    if not response.ok or sleeve_results is None:
+        raise HTTPException(status_code=400, detail=response.error or "Portfolio blend failed.")
+    pdf_bytes = render_pdf(_build_tear_sheet_data(request, response, sleeve_results, weights, data_cache))
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": "attachment; filename=tear_sheet.pdf"},
+    )
+
+
+@router.post("/backtest/report/excel")
+def export_portfolio_report_excel(request: BlendRequest) -> Response:
+    response, sleeve_results, weights, data_cache = _run_portfolio_backtest_internal(request)
+    if not response.ok or sleeve_results is None:
+        raise HTTPException(status_code=400, detail=response.error or "Portfolio blend failed.")
+    xlsx_bytes = render_excel(_build_tear_sheet_data(request, response, sleeve_results, weights, data_cache))
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": "attachment; filename=tear_sheet.xlsx"},
     )

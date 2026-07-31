@@ -1,13 +1,12 @@
 "use client";
 
-import { useState } from "react";
-import { apiPost, apiPut } from "@/lib/api";
+import { useEffect, useState } from "react";
+import { apiGet, apiPost, apiPut, downloadFile } from "@/lib/api";
 import { CodeEditor } from "../components/CodeEditor";
 import { Collapsible } from "../components/Collapsible";
 import { FrontierChart, type FrontierPoint } from "../components/FrontierChart";
 import { MultiSeriesChart, type NamedSeries } from "../components/MultiSeriesChart";
 import { StatTile } from "../components/StatTile";
-import { StrategyPicker, type SavedStrategy } from "../components/StrategyPicker";
 import { SymbolTypeahead } from "../components/SymbolTypeahead";
 import { UniversePicker } from "../components/UniversePicker";
 import { WaterfallChart, type WaterfallItem } from "../components/WaterfallChart";
@@ -21,6 +20,8 @@ const RISK_PROFILES = [
   { label: "Aggressive", risk_aversion: 1 },
 ];
 
+type LayerType = "beta" | "alpha";
+
 type Sleeve = {
   id: string;
   name: string;
@@ -30,45 +31,29 @@ type Sleeve = {
   code: string;
   minWeight: number;
   maxWeight: number;
-  viewReturn: string;
-  viewConfidence: number;
   enforceMembershipEligibility: boolean;
+  // Display-only badge carried over from the loaded portfolio's beta/alpha tag (see Portfolio
+  // Builder) -- not sent to /risk/optimize, which treats every sleeve as a flat line item.
+  layerType: LayerType;
 };
 
-const DEFAULT_SLEEVES: Sleeve[] = [
-  {
-    id: "1",
-    name: "Mega-cap tech EW",
-    mode: "symbols",
-    symbols: "AAPL,MSFT",
-    universeIndex: "",
-    code: `def on_rebalance(snapshot):
-    s = list(snapshot.bars.keys())
-    w = 1.0 / len(s)
-    return {x: w for x in s}
-`,
-    minWeight: 0,
-    maxWeight: 1,
-    viewReturn: "",
-    viewConfidence: 0.5,
-    enforceMembershipEligibility: false,
-  },
-  {
-    id: "2",
-    name: "AAPL only",
-    mode: "symbols",
-    symbols: "AAPL",
-    universeIndex: "",
-    code: `def on_rebalance(snapshot):
-    return {"AAPL": 1.0}
-`,
-    minWeight: 0,
-    maxWeight: 1,
-    viewReturn: "",
-    viewConfidence: 0.5,
-    enforceMembershipEligibility: false,
-  },
-];
+type SavedPortfolioSleeve = {
+  name: string;
+  code: string;
+  symbols: string[] | null;
+  universe_index: string | null;
+  weight: number;
+  enforce_membership_eligibility?: boolean;
+  layer_type?: LayerType;
+};
+
+type SavedPortfolio = {
+  id: string;
+  name: string;
+  benchmark_symbol: string;
+  compare_benchmark_symbols: string[];
+  sleeves: SavedPortfolioSleeve[];
+};
 
 type Metrics = {
   information_ratio: number | null;
@@ -114,10 +99,16 @@ type ResampledWeight = {
   resampled_std: number;
 };
 
+type TreynorBlackSleeveResult = {
+  sleeve: string;
+  alpha_annualized: number;
+  market_beta: number;
+  active_weight: number;
+};
+
 type OptimizeResponse = {
   ok: boolean;
   mode: string;
-  return_model: string;
   weights: Record<string, number>;
   expected_return_annualized: number;
   volatility_annualized: number;
@@ -133,10 +124,28 @@ type OptimizeResponse = {
   frontier: FrontierPoint[];
   stress_tests: StressTestResult[];
   resampled_weights: ResampledWeight[];
+  treynor_black: TreynorBlackSleeveResult[];
+  treynor_black_core_weight: number | null;
   error: string | null;
 };
 
-type OptimizeMode = "risk_aversion" | "risk_budget" | "volatility_target" | "min_variance" | "custom";
+type OptimizeMode =
+  | "risk_aversion"
+  | "risk_budget"
+  | "volatility_target"
+  | "min_variance"
+  | "custom"
+  | "treynor_black";
+
+type OptimizeJobStatus = {
+  status: "running" | "done" | "error";
+  completed: number;
+  total: number;
+  result: OptimizeResponse | null;
+  error: string | null;
+};
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 type WalkForwardSegment = {
   train_start: string;
@@ -181,7 +190,9 @@ function annualize(cumReturn: number, nDays: number): number {
 }
 
 export default function RiskPage() {
-  const [sleeves, setSleeves] = useState<Sleeve[]>(DEFAULT_SLEEVES);
+  const [sleeves, setSleeves] = useState<Sleeve[]>([]);
+  const [portfolioLibrary, setPortfolioLibrary] = useState<SavedPortfolio[]>([]);
+  const [selectedPortfolioId, setSelectedPortfolioId] = useState("");
   const [benchmark, setBenchmark] = useState("SPY");
   const [start, setStart] = useState("2024-08-01");
   const [end, setEnd] = useState("2024-09-15");
@@ -197,16 +208,20 @@ export default function RiskPage() {
     "idle"
   );
   const [weightingLibraryRefreshKey, setWeightingLibraryRefreshKey] = useState(0);
-  const [useBlackLitterman, setUseBlackLitterman] = useState(false);
   const [runResampling, setRunResampling] = useState(false);
   const [nResamples, setNResamples] = useState(300);
   const [running, setRunning] = useState(false);
+  const [progress, setProgress] = useState<{ completed: number; total: number } | null>(null);
   const [result, setResult] = useState<OptimizeResponse | null>(null);
 
   const [trainWindowDays, setTrainWindowDays] = useState(126);
   const [testWindowDays, setTestWindowDays] = useState(21);
   const [walkForwardRunning, setWalkForwardRunning] = useState(false);
   const [walkForwardResult, setWalkForwardResult] = useState<WalkForwardResponse | null>(null);
+
+  useEffect(() => {
+    apiGet<SavedPortfolio[]>("/portfolio-library").then(setPortfolioLibrary).catch(() => setPortfolioLibrary([]));
+  }, []);
 
   const updateSleeve = (id: string, patch: Partial<Sleeve>) => {
     setSleeves((prev) => prev.map((s) => (s.id === id ? { ...s, ...patch } : s)));
@@ -216,73 +231,120 @@ export default function RiskPage() {
     setSleeves((prev) => prev.filter((s) => s.id !== id));
   };
 
-  const toggleLibraryStrategy = (strategy: SavedStrategy) => {
-    setSleeves((prev) => {
-      const existing = prev.find((s) => s.id === strategy.id);
-      if (existing) return prev.filter((s) => s.id !== strategy.id);
-      return [
-        ...prev,
-        {
-          id: strategy.id,
-          name: strategy.name,
-          mode: strategy.universe_index ? "index" : "symbols",
-          symbols: (strategy.symbols ?? []).join(","),
-          universeIndex: strategy.universe_index ?? "",
-          code: strategy.code,
-          minWeight: 0,
-          maxWeight: 1,
-          viewReturn: "",
-          viewConfidence: 0.5,
-          enforceMembershipEligibility: false,
-        },
-      ];
-    });
+  // Loads a saved Portfolio Builder blend's layers (beta + alpha) as the sleeve set to
+  // optimize -- sleeve bounds default to [0, 1] since a saved portfolio only carries a point
+  // capital `weight`, not optimizer bounds; bounds stay editable below after loading, same as
+  // before, just pre-populated instead of hand-built from strategy code on this page.
+  const loadPortfolio = (id: string) => {
+    setSelectedPortfolioId(id);
+    const portfolio = portfolioLibrary.find((p) => p.id === id);
+    if (!portfolio) return;
+    setSleeves(
+      portfolio.sleeves.map((s) => ({
+        id: crypto.randomUUID(),
+        name: s.name,
+        mode: s.universe_index ? "index" : "symbols",
+        symbols: (s.symbols ?? []).join(","),
+        universeIndex: s.universe_index ?? "",
+        code: s.code,
+        minWeight: 0,
+        maxWeight: 1,
+        enforceMembershipEligibility: s.enforce_membership_eligibility ?? false,
+        layerType: s.layer_type ?? "alpha",
+      }))
+    );
+    setBenchmark(portfolio.benchmark_symbol);
+  };
+
+  const buildOptimizeRequest = () => ({
+    sleeves: sleeves.map((s) => ({
+      name: s.name,
+      code: s.code,
+      symbols: s.mode === "symbols" ? s.symbols.split(",").map((x) => x.trim()).filter(Boolean) : null,
+      universe_index: s.mode === "index" ? s.universeIndex : null,
+      min_weight: s.minWeight,
+      max_weight: s.maxWeight,
+      enforce_membership_eligibility: s.mode === "index" ? s.enforceMembershipEligibility : false,
+      layer_type: s.layerType,
+    })),
+    benchmark_symbol: benchmark,
+    start,
+    end,
+    max_gross_leverage: maxGross,
+    optimize_mode: optimizeMode,
+    risk_aversion: riskAversion,
+    target_tracking_error:
+      optimizeMode === "risk_budget" || optimizeMode === "treynor_black" ? targetTrackingError : null,
+    target_volatility: optimizeMode === "volatility_target" ? targetVolatility : null,
+    weighting_code: optimizeMode === "custom" ? weightingCode : null,
+    run_resampling: runResampling,
+    n_resamples: nResamples,
+  });
+
+  const [exporting, setExporting] = useState<"pdf" | "excel" | null>(null);
+  const exportReport = async (kind: "pdf" | "excel") => {
+    setExporting(kind);
+    try {
+      await downloadFile(
+        `/risk/optimize/report/${kind === "pdf" ? "pdf" : "excel"}`,
+        buildOptimizeRequest(),
+        `tear_sheet.${kind === "pdf" ? "pdf" : "xlsx"}`
+      );
+    } catch (e) {
+      alert(e instanceof Error ? e.message : String(e));
+    } finally {
+      setExporting(null);
+    }
   };
 
   const run = async () => {
     setRunning(true);
+    setProgress(null);
     try {
-      const sleeveViews: Record<string, number> = {};
-      const viewConfidence: Record<string, number> = {};
-      if (useBlackLitterman) {
-        for (const s of sleeves) {
-          const parsed = parseFloat(s.viewReturn);
-          if (s.viewReturn.trim() !== "" && !Number.isNaN(parsed)) {
-            sleeveViews[s.name] = parsed / 100;
-            viewConfidence[s.name] = s.viewConfidence;
-          }
+      const { job_id } = await apiPost<{ job_id: string }>("/risk/optimize/start", buildOptimizeRequest());
+
+      // Poll the job instead of holding one long request open -- sleeve return computation is
+      // the dominant, sequential cost (same as Portfolio Builder's blend), and the optimizer
+      // solve/stress tests/Michaud resampling that follow are a tail after the bar hits 100%.
+      for (;;) {
+        const status = await apiGet<OptimizeJobStatus>(`/risk/optimize/${job_id}`);
+        if (status.status === "running") {
+          setProgress({ completed: status.completed, total: status.total });
+          await sleep(400);
+          continue;
         }
+        if (status.status === "done" && status.result) {
+          setResult(status.result);
+        } else {
+          setResult({
+            ok: false,
+            mode: "risk_aversion",
+            weights: {},
+            expected_return_annualized: 0,
+            volatility_annualized: 0,
+            ex_ante_tracking_error_annualized: null,
+            ex_ante_var_95: null,
+            transfer_coefficient: null,
+            sleeve_fundamental_law: {},
+            series: [],
+            gross_metrics: null,
+            net_metrics: null,
+            cost_totals: null,
+            leverage_series: [],
+            frontier: [],
+            stress_tests: [],
+            resampled_weights: [],
+            treynor_black: [],
+            treynor_black_core_weight: null,
+            error: status.error ?? "Optimization failed.",
+          });
+        }
+        break;
       }
-      const res = await apiPost<OptimizeResponse>("/risk/optimize", {
-        sleeves: sleeves.map((s) => ({
-          name: s.name,
-          code: s.code,
-          symbols: s.mode === "symbols" ? s.symbols.split(",").map((x) => x.trim()).filter(Boolean) : null,
-          universe_index: s.mode === "index" ? s.universeIndex : null,
-          min_weight: s.minWeight,
-          max_weight: s.maxWeight,
-          enforce_membership_eligibility: s.mode === "index" ? s.enforceMembershipEligibility : false,
-        })),
-        benchmark_symbol: benchmark,
-        start,
-        end,
-        max_gross_leverage: maxGross,
-        optimize_mode: optimizeMode,
-        risk_aversion: riskAversion,
-        target_tracking_error: optimizeMode === "risk_budget" ? targetTrackingError : null,
-        target_volatility: optimizeMode === "volatility_target" ? targetVolatility : null,
-        weighting_code: optimizeMode === "custom" ? weightingCode : null,
-        sleeve_views: sleeveViews,
-        view_confidence: viewConfidence,
-        run_resampling: runResampling,
-        n_resamples: nResamples,
-      });
-      setResult(res);
     } catch (e) {
       setResult({
         ok: false,
         mode: "risk_aversion",
-        return_model: "sample_mean",
         weights: {},
         expected_return_annualized: 0,
         volatility_annualized: 0,
@@ -298,10 +360,13 @@ export default function RiskPage() {
         frontier: [],
         stress_tests: [],
         resampled_weights: [],
+        treynor_black: [],
+        treynor_black_core_weight: null,
         error: String(e),
       });
     } finally {
       setRunning(false);
+      setProgress(null);
     }
   };
 
@@ -317,6 +382,7 @@ export default function RiskPage() {
           min_weight: s.minWeight,
           max_weight: s.maxWeight,
           enforce_membership_eligibility: s.mode === "index" ? s.enforceMembershipEligibility : false,
+          layer_type: s.layerType,
         })),
         benchmark_symbol: benchmark,
         start,
@@ -450,7 +516,30 @@ export default function RiskPage() {
       <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_360px]">
         <div className="panel p-4">
           <div className="panel-label mb-3">Sleeves &amp; Bounds</div>
-          <div className="grid gap-3">
+
+          <label className="block">
+            <span className="panel-label mb-1 block">Portfolio</span>
+            <select
+              className="input"
+              value={selectedPortfolioId}
+              onChange={(e) => loadPortfolio(e.target.value)}
+            >
+              <option value="">Select a saved portfolio…</option>
+              {portfolioLibrary.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name} ({p.sleeves.length} sleeve{p.sleeves.length === 1 ? "" : "s"})
+                </option>
+              ))}
+            </select>
+          </label>
+          {sleeves.length === 0 && (
+            <p className="mt-2 text-[11px]" style={{ color: "var(--text-muted)" }}>
+              Optimizes a portfolio built in Portfolio Builder — pick one above to load its beta
+              and alpha layers as the sleeves below (bounds stay editable here).
+            </p>
+          )}
+
+          <div className="mt-4 grid gap-3">
             {sleeves.map((sleeve, i) => (
               <div
                 key={sleeve.id}
@@ -461,6 +550,14 @@ export default function RiskPage() {
                   <div className="flex items-center gap-1.5 text-[12px] font-medium" style={{ color: SLEEVE_COLORS[i % SLEEVE_COLORS.length] }}>
                     <span className="inline-block h-2 w-2 rounded-full" style={{ background: SLEEVE_COLORS[i % SLEEVE_COLORS.length] }} />
                     {sleeve.name}
+                    {sleeve.layerType === "beta" && (
+                      <span
+                        className="rounded px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide"
+                        style={{ background: "var(--panel-raised)", color: "var(--text-secondary)" }}
+                      >
+                        Beta
+                      </span>
+                    )}
                   </div>
                   {sleeve.mode === "symbols" ? (
                     <SymbolTypeahead
@@ -523,12 +620,6 @@ export default function RiskPage() {
           </div>
 
           <div className="mt-4 border-t pt-3" style={{ borderColor: "var(--border)" }}>
-            <Collapsible title="Add from Strategy Library">
-              <StrategyPicker selectedIds={sleeves.map((s) => s.id)} onToggle={toggleLibraryStrategy} />
-            </Collapsible>
-          </div>
-
-          <div className="mt-4 border-t pt-3" style={{ borderColor: "var(--border)" }}>
             <label className="block">
               <span className="panel-label mb-1 block">Weighting Method</span>
               <select
@@ -541,8 +632,13 @@ export default function RiskPage() {
                 <option value="volatility_target">Volatility target</option>
                 <option value="min_variance">Minimum variance</option>
                 <option value="custom">Custom script</option>
+                <option value="treynor_black">Treynor-Black (factor-adjusted alpha)</option>
               </select>
             </label>
+            <p className="mt-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
+              Looking for factor-adjusted alpha allocation across layers? Select{" "}
+              <strong style={{ color: "var(--text-secondary)" }}>Treynor-Black</strong> above.
+            </p>
 
             {optimizeMode === "risk_aversion" ? (
               <>
@@ -681,6 +777,45 @@ export default function RiskPage() {
                   </label>
                 </div>
               </>
+            ) : optimizeMode === "treynor_black" ? (
+              <>
+                <p className="mt-2 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                  Regresses each sleeve&apos;s returns on the benchmark (market beta) plus a style-factor basket
+                  (Momentum, Value, Quality, Low-Vol, Size), solves active weights that maximize the resulting
+                  factor-adjusted alpha subject to the residual tracking-error budget below, and reports a
+                  beta-neutralizing core-allocation diagnostic — replaces Black-Litterman.
+                </p>
+                <div className="mt-2 grid grid-cols-3 gap-2">
+                  <label className="block">
+                    <span className="panel-label mb-1 block">Active tracking error budget (ann. %)</span>
+                    <input
+                      type="number"
+                      step="1"
+                      min="0"
+                      className="input"
+                      value={targetTrackingError * 100}
+                      onChange={(e) => setTargetTrackingError((parseFloat(e.target.value) || 0) / 100)}
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="panel-label mb-1 block">Max gross leverage</span>
+                    <input
+                      type="number"
+                      step="0.1"
+                      className="input"
+                      value={maxGross}
+                      onChange={(e) => setMaxGross(parseFloat(e.target.value) || 0)}
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="panel-label mb-1 block">Benchmark (market factor)</span>
+                    <input className="input" value={benchmark} onChange={(e) => setBenchmark(e.target.value)} />
+                  </label>
+                </div>
+                <p className="mt-2 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                  Not available for the walk-forward test below.
+                </p>
+              </>
             ) : (
               <>
                 <p className="mt-2 text-[11px]" style={{ color: "var(--text-muted)" }}>
@@ -773,6 +908,24 @@ export default function RiskPage() {
           <button onClick={run} disabled={running} className="btn-primary mt-4">
             {running ? "Optimizing…" : "Run optimization"}
           </button>
+          {running && (
+            <div className="mt-2">
+              <div className="h-1.5 w-full overflow-hidden rounded-full" style={{ background: "var(--panel-raised)" }}>
+                <div
+                  className="h-full rounded-full transition-all"
+                  style={{
+                    background: "var(--series-1)",
+                    width: progress && progress.total > 0 ? `${Math.min(100, (progress.completed / progress.total) * 100)}%` : "8%",
+                  }}
+                />
+              </div>
+              <p className="mt-1 text-[11px] tabular" style={{ color: "var(--text-muted)" }}>
+                {progress && progress.total > 0
+                  ? `Sleeve ${progress.completed} of ${progress.total} (${Math.round((progress.completed / progress.total) * 100)}%)`
+                  : "Starting…"}
+              </p>
+            </div>
+          )}
           {result && !result.ok && (
             <p className="mt-2 whitespace-pre-wrap text-[12px]" style={{ color: "var(--status-critical)" }}>
               {result.error}
@@ -781,69 +934,18 @@ export default function RiskPage() {
 
           <div className="mt-4 border-t pt-3" style={{ borderColor: "var(--border)" }}>
             <Collapsible
-              title="Return Model & Robustness"
+              title="Robustness"
               badge={
-                (useBlackLitterman || runResampling) && (
+                runResampling && (
                   <span
                     className="rounded px-1.5 py-0.5 text-[10px] font-medium"
                     style={{ background: "var(--series-1)", color: "var(--plane)" }}
                   >
-                    {[useBlackLitterman && "Black-Litterman", runResampling && "resampling"]
-                      .filter(Boolean)
-                      .join(" + ")}
+                    resampling
                   </span>
                 )
               }
             >
-              <label className="flex items-center gap-2 text-[12px] font-medium">
-                <input
-                  type="checkbox"
-                  checked={useBlackLitterman}
-                  onChange={(e) => setUseBlackLitterman(e.target.checked)}
-                />
-                Black-Litterman views
-              </label>
-              <p className="mt-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
-                Blends each sleeve&apos;s equilibrium return (reverse-optimized from an equal sleeve weighting) with
-                an optional PM view, instead of trusting the raw historical sample mean. A blank view leaves that
-                sleeve at equilibrium.
-              </p>
-              {useBlackLitterman && (
-                <div className="mt-2 grid gap-2">
-                  {sleeves.map((sleeve, i) => (
-                    <div key={sleeve.id} className="grid grid-cols-[1fr_110px_110px] items-center gap-2">
-                      <span className="text-[12px]" style={{ color: SLEEVE_COLORS[i % SLEEVE_COLORS.length] }}>
-                        {sleeve.name}
-                      </span>
-                      <label className="block">
-                        <span className="panel-label mb-1 block">View (ann. %)</span>
-                        <input
-                          type="number"
-                          step="1"
-                          className="input"
-                          placeholder="—"
-                          value={sleeve.viewReturn}
-                          onChange={(e) => updateSleeve(sleeve.id, { viewReturn: e.target.value })}
-                        />
-                      </label>
-                      <label className="block">
-                        <span className="panel-label mb-1 block">Confidence</span>
-                        <input
-                          type="number"
-                          step="0.05"
-                          min="0.01"
-                          max="0.99"
-                          className="input"
-                          value={sleeve.viewConfidence}
-                          onChange={(e) =>
-                            updateSleeve(sleeve.id, { viewConfidence: parseFloat(e.target.value) || 0.5 })
-                          }
-                        />
-                      </label>
-                    </div>
-                  ))}
-                </div>
-              )}
 
               <label className="mt-3 flex items-center gap-2 text-[12px] font-medium">
                 <input
@@ -930,7 +1032,29 @@ export default function RiskPage() {
 
       {result?.ok && (
         <div className="panel mt-4 p-4">
-          <div className="panel-label mb-3">Optimized Allocation vs Benchmark</div>
+          <div className="mb-3 flex items-center justify-between">
+            <div className="panel-label">Optimized Allocation vs Benchmark</div>
+            <div className="flex gap-2">
+              <button
+                onClick={() => exportReport("pdf")}
+                disabled={exporting !== null}
+                className="rounded px-2.5 py-1 text-[11px] font-medium"
+                style={{ background: "var(--panel-raised)", color: "var(--text-secondary)" }}
+                title="Download a PDF tear sheet for this optimization"
+              >
+                {exporting === "pdf" ? "Exporting…" : "Export PDF"}
+              </button>
+              <button
+                onClick={() => exportReport("excel")}
+                disabled={exporting !== null}
+                className="rounded px-2.5 py-1 text-[11px] font-medium"
+                style={{ background: "var(--panel-raised)", color: "var(--text-secondary)" }}
+                title="Download an Excel workbook for this optimization"
+              >
+                {exporting === "excel" ? "Exporting…" : "Export Excel"}
+              </button>
+            </div>
+          </div>
           <MultiSeriesChart series={chartSeries} height={200} />
         </div>
       )}
@@ -983,14 +1107,51 @@ export default function RiskPage() {
                   volatility_target: "Volatility target",
                   min_variance: "Minimum variance",
                   custom: "Custom script",
+                  treynor_black: "Treynor-Black",
                 }[result.mode] ?? result.mode
               }
             />
-            <StatTile
-              label="Return Model"
-              value={result.return_model === "black_litterman" ? "Black-Litterman" : "Sample mean"}
-            />
+            {result.mode === "treynor_black" && (
+              <StatTile label="Core Weight (beta-neutralizing)" value={pct(result.treynor_black_core_weight)} />
+            )}
           </div>
+
+          {result.mode === "treynor_black" && result.treynor_black.length > 0 && (
+            <div className="mt-4 overflow-auto text-[12px]">
+              <table className="w-full text-left">
+                <thead>
+                  <tr className="panel-label">
+                    <th className="pb-1.5 pr-4">Sleeve</th>
+                    <th className="pb-1.5 pr-4">Alpha (ann.)</th>
+                    <th className="pb-1.5 pr-4">Market Beta</th>
+                    <th className="pb-1.5">Active Weight</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {result.treynor_black.map((tb) => (
+                    <tr key={tb.sleeve} className="border-t" style={{ borderColor: "var(--gridline)" }}>
+                      <td className="py-1 pr-4" style={{ color: "var(--text-primary)" }}>{tb.sleeve}</td>
+                      <td className="tabular py-1 pr-4" style={{ color: "var(--text-secondary)" }}>
+                        {pct(tb.alpha_annualized, 2)}
+                      </td>
+                      <td className="tabular py-1 pr-4" style={{ color: "var(--text-secondary)" }}>
+                        {num(tb.market_beta)}
+                      </td>
+                      <td className="tabular py-1" style={{ color: "var(--text-secondary)" }}>
+                        {pct(tb.active_weight)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <p className="mt-2 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                Alpha and beta are regressed out of the benchmark plus a style-factor basket — what&apos;s left is
+                each sleeve&apos;s genuine stock-picking skill, not an unhedged factor tilt. Core weight is a
+                diagnostic (not an actual benchmark position): the passive allocation that would neutralize the
+                active sleeves&apos; aggregate market beta.
+              </p>
+            </div>
+          )}
 
           {Object.keys(result.sleeve_fundamental_law).length > 0 && (
             <div className="mt-4 overflow-auto text-[12px]">

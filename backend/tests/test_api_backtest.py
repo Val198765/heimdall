@@ -27,6 +27,51 @@ def test_run_backtest_returns_ok_with_series_and_metrics(client: TestClient):
     assert body["diagnostics"]["empty_weight_days"] == 0
     assert body["diagnostics"]["effective_lookback_days"] == 0
     assert body["diagnostics"]["elapsed_seconds"] >= 0
+    # Liquidity and factor-correlation fields are always present (possibly empty), even without
+    # a synced classification cache or real factor-proxy data in the fake feed.
+    assert "liquidity" in body
+    assert "factor_correlations" in body
+    assert "sector_exposure_over_time" in body
+
+
+def test_run_backtest_liquidity_reports_days_to_liquidate_per_symbol(client: TestClient):
+    resp = client.post(
+        "/api/backtest/run",
+        json={
+            "code": EQUAL_WEIGHT_CODE,
+            "symbols": ["AAA", "BBB"],
+            "benchmark_symbol": "SPY",
+            "start": "2024-01-01",
+            "end": "2024-02-15",
+        },
+    )
+    body = resp.json()
+    assert body["ok"] is True
+    symbols = {p["symbol"] for p in body["liquidity"]}
+    assert symbols == {"AAA", "BBB"}
+    for point in body["liquidity"]:
+        # FakeFeed always returns a positive volume/close, so this should resolve to a real
+        # number, not None.
+        assert point["days_to_liquidate"] is not None
+        assert point["days_to_liquidate"] > 0
+
+
+def test_run_backtest_factor_correlations_skip_unavailable_proxies_gracefully(client: TestClient):
+    resp = client.post(
+        "/api/backtest/run",
+        json={
+            "code": EQUAL_WEIGHT_CODE,
+            "symbols": ["AAA", "BBB"],
+            "benchmark_symbol": "SPY",
+            "start": "2024-01-01",
+            "end": "2024-02-15",
+        },
+    )
+    body = resp.json()
+    assert body["ok"] is True
+    # FakeFeed serves *something* for any symbol (flat/trend), so every proxy resolves rather
+    # than being skipped -- the important thing is this doesn't error out.
+    assert isinstance(body["factor_correlations"], list)
 
 
 def test_run_backtest_rejects_both_symbols_and_universe_index(client: TestClient):
@@ -119,6 +164,42 @@ def on_rebalance(snapshot):
     assert buffered.json()["ok"] is True
 
 
+def test_run_backtest_trims_leading_warmup_shortfall_days(client: TestClient):
+    lookback_code = """
+def on_rebalance(snapshot):
+    symbols = list(snapshot.bars.keys())
+    if any(len(snapshot.bars[s]) < 15 for s in symbols):
+        return {}
+    weight = 1.0 / len(symbols)
+    return {s: weight for s in symbols}
+"""
+    # `lookback_days=5` isn't enough to cover the strategy's own 15-bar need on day one, so the
+    # first several rebalance days return empty weights before the strategy has enough history --
+    # this should be trimmed off the front of the series/diagnostics rather than baked in as a
+    # flat prefix.
+    resp = client.post(
+        "/api/backtest/run",
+        json={
+            "code": lookback_code,
+            "symbols": ["AAA", "BBB"],
+            "benchmark_symbol": "SPY",
+            "start": "2024-01-01",
+            "end": "2024-02-15",
+            "lookback_days": 5,
+        },
+    )
+    body = resp.json()
+    assert body["ok"] is True
+    diag = body["diagnostics"]
+    assert diag["first_active_date"] is not None
+    assert diag["first_active_date"] > "2024-01-01"
+    assert len(body["series"]) > 0
+    # The reported series starts at or after the trimmed signal date (execution lags signal by
+    # two trading days per the engine's timing model), never at the original requested `start`.
+    assert body["series"][0]["date"] >= diag["first_active_date"]
+    assert body["series"][0]["date"] > "2024-01-01"
+
+
 def test_run_backtest_uses_code_declared_warmup_days_automatically(client: TestClient):
     warmup_code = """
 WARMUP_DAYS = 30
@@ -143,6 +224,68 @@ def on_rebalance(snapshot):
     body = resp.json()
     assert body["ok"] is True
     assert body["diagnostics"]["effective_lookback_days"] == 30
+
+
+def test_run_backtest_report_pdf_returns_pdf_bytes(client: TestClient):
+    resp = client.post(
+        "/api/backtest/run/report/pdf",
+        json={
+            "code": EQUAL_WEIGHT_CODE,
+            "symbols": ["AAA", "BBB"],
+            "benchmark_symbol": "SPY",
+            "start": "2024-01-01",
+            "end": "2024-02-15",
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "application/pdf"
+    assert resp.content[:5] == b"%PDF-"
+    assert len(resp.content) > 500
+
+
+def test_run_backtest_report_excel_returns_expected_sheets(client: TestClient):
+    resp = client.post(
+        "/api/backtest/run/report/excel",
+        json={
+            "code": EQUAL_WEIGHT_CODE,
+            "symbols": ["AAA", "BBB"],
+            "benchmark_symbol": "SPY",
+            "start": "2024-01-01",
+            "end": "2024-02-15",
+        },
+    )
+    assert resp.status_code == 200
+    assert (
+        resp.headers["content-type"]
+        == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
+    import io
+
+    import pandas as pd
+
+    sheets = pd.read_excel(io.BytesIO(resp.content), sheet_name=None)
+    assert "Run_Parameters" in sheets
+    assert "ExPost_Analytics" in sheets
+    assert "Daily_Series" in sheets
+    assert "Historical_Asset_Weights" in sheets
+
+
+def test_run_backtest_report_pdf_returns_400_on_strategy_error(client: TestClient):
+    bad_code = """
+def on_rebalance(snapshot):
+    raise ValueError("boom")
+"""
+    resp = client.post(
+        "/api/backtest/run/report/pdf",
+        json={
+            "code": bad_code,
+            "symbols": ["AAA", "BBB"],
+            "benchmark_symbol": "SPY",
+            "start": "2024-01-01",
+            "end": "2024-02-15",
+        },
+    )
+    assert resp.status_code == 400
 
 
 def test_run_backtest_compares_against_additional_benchmarks(client: TestClient):

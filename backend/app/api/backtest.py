@@ -1,7 +1,7 @@
 from collections.abc import Callable
 from datetime import date
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, model_validator
 
 from app.analytics.costs import CostModel
@@ -9,19 +9,25 @@ from app.analytics.ex_post import compute_metrics
 from app.api.schemas import (
     BenchmarkComparison,
     CostTotals,
+    FactorCorrelation,
     LeveragePoint,
+    LiquidityPoint,
     Metrics,
     SectorAttribution,
     build_leverage_series,
     compute_benchmark_comparisons,
+    compute_factor_correlations,
+    compute_liquidity,
     compute_sector_attribution,
+    compute_sector_exposure_over_time,
 )
 from app.core.jobs import create_job, get_job, run_in_background
 from app.core.risk_free_rates import effective_risk_free_rate
 from app.core.settings_store import default_cost_model, load_settings
 from app.data.default_feed import default_feed
-from app.engine.backtest import BacktestEngine, universe_data_key
+from app.engine.backtest import BacktestEngine, BacktestResult, universe_data_key
 from app.engine.runner import CodeStrategy, StrategyRunError, compile_on_rebalance
+from app.reporting.tear_sheet import TearSheetData, render_excel, render_pdf
 
 router = APIRouter(prefix="/backtest", tags=["backtest"])
 
@@ -67,6 +73,10 @@ class Diagnostics(BaseModel):
     elapsed_seconds: float
     empty_weight_days: int
     effective_lookback_days: int
+    # Set only when a leading warmup shortfall at the start of the window was trimmed off --
+    # see BacktestEngine.run's "trim leading warmup" step. `None` means the series starts
+    # exactly at the requested `start`.
+    first_active_date: str | None = None
 
 
 class RunBacktestResponse(BaseModel):
@@ -78,6 +88,16 @@ class RunBacktestResponse(BaseModel):
     leverage_series: list[LeveragePoint] = []
     additional_benchmarks: list[BenchmarkComparison] = []
     sector_attribution: dict[str, SectorAttribution] = {}
+    # {date_iso: {sector: portfolio_weight}} -- style-drift monitoring, see docs/FUTURE_IDEAS.md
+    # #12. Unlike `sector_attribution` above (a single end-of-window allocation/selection split),
+    # this is the full time series so drift away from a starting sector mix is visible.
+    sector_exposure_over_time: dict[str, dict[str, float]] = {}
+    # Days to fully exit the final rebalance's positions at 3% of trailing 30-day ADV per name --
+    # see docs/FUTURE_IDEAS.md #11.
+    liquidity: list[LiquidityPoint] = []
+    # Correlation of net returns to a basket of factor/style proxy ETFs -- crowding risk, see
+    # docs/FUTURE_IDEAS.md #13.
+    factor_correlations: list[FactorCorrelation] = []
     diagnostics: Diagnostics | None = None
     error: str | None = None
 
@@ -85,6 +105,18 @@ class RunBacktestResponse(BaseModel):
 def _run_backtest(
     request: RunBacktestRequest, progress_cb: Callable[[int, int], None] | None = None
 ) -> RunBacktestResponse:
+    response, _result, _bars_by_symbol = _run_backtest_internal(request, progress_cb)
+    return response
+
+
+def _run_backtest_internal(
+    request: RunBacktestRequest, progress_cb: Callable[[int, int], None] | None = None
+) -> tuple[RunBacktestResponse, BacktestResult | None, dict | None]:
+    """Same computation `_run_backtest` does, but also hands back the raw engine `result` and
+    `bars_by_symbol` -- the report endpoints (`/report/pdf`, `/report/excel`) need
+    `weights_history` and per-symbol price/dividend bars that the JSON response never carries,
+    to avoid re-running (and re-fetching) the whole backtest a second time just to build a
+    report from the same run."""
     settings = load_settings()
     cost_model = request.cost_model or default_cost_model(settings)
 
@@ -118,9 +150,9 @@ def _run_backtest(
             progress_cb=progress_cb,
         )
     except StrategyRunError as exc:
-        return RunBacktestResponse(ok=False, error=str(exc))
+        return RunBacktestResponse(ok=False, error=str(exc)), None, None
     except Exception as exc:  # noqa: BLE001 - surface engine/data errors to the caller
-        return RunBacktestResponse(ok=False, error=str(exc))
+        return RunBacktestResponse(ok=False, error=str(exc)), None, None
 
     gross_cum = (1 + result.portfolio_returns.fillna(0)).cumprod() - 1
     net_cum = (1 + result.net_returns.fillna(0)).cumprod() - 1
@@ -155,8 +187,12 @@ def _run_backtest(
     sector_attribution = compute_sector_attribution(
         default_feed, request.universe_index, result.weights_history, request.start, request.end, bars_by_symbol
     )
+    sector_exposure_over_time = compute_sector_exposure_over_time(result.weights_history)
+    final_nav = float(result.nav.iloc[-1]) if len(result.nav) else 0.0
+    liquidity = compute_liquidity(result.weights_history, final_nav, bars_by_symbol or {})
+    factor_correlations = compute_factor_correlations(default_feed, result.net_returns)
 
-    return RunBacktestResponse(
+    response = RunBacktestResponse(
         ok=True,
         series=series,
         gross_metrics=gross_metrics,
@@ -165,12 +201,17 @@ def _run_backtest(
         leverage_series=leverage_series,
         additional_benchmarks=additional_benchmarks,
         sector_attribution=sector_attribution,
+        sector_exposure_over_time=sector_exposure_over_time,
+        liquidity=liquidity,
+        factor_correlations=factor_correlations,
         diagnostics=Diagnostics(
             elapsed_seconds=result.elapsed_seconds,
             empty_weight_days=result.empty_weight_days,
             effective_lookback_days=result.effective_lookback_days,
+            first_active_date=str(result.first_active_date) if result.first_active_date else None,
         ),
     )
+    return response, result, bars_by_symbol
 
 
 @router.post("/run", response_model=RunBacktestResponse)
@@ -212,4 +253,52 @@ def get_backtest_status(job_id: str) -> BacktestJobStatus:
         total=job.total,
         result=job.result,
         error=job.error,
+    )
+
+
+def _build_tear_sheet_data(
+    request: RunBacktestRequest, response: RunBacktestResponse, result, bars_by_symbol: dict | None
+) -> TearSheetData:
+    return TearSheetData(
+        name="Strategy Backtest",
+        benchmark_label=request.benchmark_symbol,
+        start=request.start,
+        end=request.end,
+        gross_returns=result.portfolio_returns,
+        net_returns=result.net_returns,
+        benchmark_returns=result.benchmark_returns,
+        gross_metrics=response.gross_metrics.model_dump() if response.gross_metrics else {},
+        net_metrics=response.net_metrics.model_dump() if response.net_metrics else {},
+        cost_totals=response.cost_totals.model_dump() if response.cost_totals else None,
+        weights_history=result.weights_history,
+        bars_by_symbol=bars_by_symbol or {},
+        sector_attribution={k: v.model_dump() for k, v in response.sector_attribution.items()},
+        liquidity=[p.model_dump() for p in response.liquidity],
+        factor_correlations=[f.model_dump() for f in response.factor_correlations],
+    )
+
+
+@router.post("/run/report/pdf")
+def export_backtest_report_pdf(request: RunBacktestRequest) -> Response:
+    response, result, bars_by_symbol = _run_backtest_internal(request)
+    if not response.ok or result is None:
+        raise HTTPException(status_code=400, detail=response.error or "Backtest failed.")
+    pdf_bytes = render_pdf(_build_tear_sheet_data(request, response, result, bars_by_symbol))
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": "attachment; filename=tear_sheet.pdf"},
+    )
+
+
+@router.post("/run/report/excel")
+def export_backtest_report_excel(request: RunBacktestRequest) -> Response:
+    response, result, bars_by_symbol = _run_backtest_internal(request)
+    if not response.ok or result is None:
+        raise HTTPException(status_code=400, detail=response.error or "Backtest failed.")
+    xlsx_bytes = render_excel(_build_tear_sheet_data(request, response, result, bars_by_symbol))
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": "attachment; filename=tear_sheet.xlsx"},
     )

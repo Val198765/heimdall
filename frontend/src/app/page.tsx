@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { apiGet, apiPost } from "@/lib/api";
+import { apiGet, apiPost, downloadFile } from "@/lib/api";
 import { BacktestResultPanel, buildChartSeries, type BacktestResultShape } from "./components/BacktestResultPanel";
 import { MultiSeriesChart } from "./components/MultiSeriesChart";
 import { StatTile } from "./components/StatTile";
@@ -37,21 +37,19 @@ export default function Home() {
   const [start, setStart] = useState("2024-08-01");
   const [end, setEnd] = useState("2025-07-20");
 
-  const runBacktest = async (strategyId: string) => {
+  const buildBacktestRequest = (strategyId: string) => {
     const strategy = library.find((s) => s.id === strategyId);
     const body =
       strategyId === DEMO_STRATEGY_ID || !strategy
         ? { code: DEFAULT_CODE, symbols: ["AAPL", "MSFT"], universe_index: null }
         : { code: strategy.code, symbols: strategy.symbols, universe_index: strategy.universe_index };
+    return { ...body, benchmark_symbol: benchmark, start, end };
+  };
 
+  const runBacktest = async (strategyId: string) => {
     setLoading(true);
     try {
-      const res = await apiPost<BacktestResultShape>("/backtest/run", {
-        ...body,
-        benchmark_symbol: benchmark,
-        start,
-        end,
-      });
+      const res = await apiPost<BacktestResultShape>("/backtest/run", buildBacktestRequest(strategyId));
       setResult(res);
     } catch (e) {
       setResult({ ok: false, series: [], gross_metrics: null, net_metrics: null, cost_totals: null, leverage_series: [], error: String(e) });
@@ -165,7 +163,12 @@ export default function Home() {
 
       {result?.ok && (
         <div className="panel p-4">
-          <BacktestResultPanel result={result} showChart={false} />
+          <BacktestResultPanel
+            result={result}
+            showChart={false}
+            onExportPdf={() => downloadFile("/backtest/run/report/pdf", buildBacktestRequest(selectedId), "tear_sheet.pdf")}
+            onExportExcel={() => downloadFile("/backtest/run/report/excel", buildBacktestRequest(selectedId), "tear_sheet.xlsx")}
+          />
         </div>
       )}
 

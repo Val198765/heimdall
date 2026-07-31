@@ -124,6 +124,18 @@ type ExPostPerformanceResponse = {
   error: string | null;
 };
 
+type BlotterTrade = { symbol: string; side: string; quantity: number; price: number; market_value: number };
+type BlotterEntry = {
+  id: string;
+  timestamp: string;
+  portfolio_id: string;
+  portfolio_name: string;
+  target_weights: Record<string, number>;
+  trades: BlotterTrade[];
+  net_liquidation: number;
+};
+type BlotterResponse = { ok: boolean; entries: BlotterEntry[]; error: string | null };
+
 const WINDOW_ORDER = ["1M", "3M", "6M", "1Y"];
 
 const REFRESH_MS = 15_000;
@@ -222,6 +234,14 @@ export default function LiveTradingPage() {
       .catch(() => setOrders([]));
   }, []);
 
+  const [blotter, setBlotter] = useState<BlotterEntry[]>([]);
+
+  const refreshBlotter = useCallback(() => {
+    apiGet<BlotterResponse>("/live/blotter")
+      .then((res) => setBlotter(res.ok ? res.entries : []))
+      .catch(() => setBlotter([]));
+  }, []);
+
   const [performance, setPerformance] = useState<ExPostPerformanceResponse | null>(null);
   const [performanceLoading, setPerformanceLoading] = useState(true);
   const [performanceBenchmark, setPerformanceBenchmark] = useState("SPY");
@@ -241,6 +261,7 @@ export default function LiveTradingPage() {
     refreshAccount();
     refreshOrders();
     refreshPerformance("SPY");
+    refreshBlotter();
     apiGet<SavedPortfolio[]>("/portfolio-library")
       .then(setPortfolios)
       .catch(() => setPortfolios([]));
@@ -254,7 +275,7 @@ export default function LiveTradingPage() {
       clearInterval(dataTimer);
       clearInterval(clockTimer);
     };
-  }, [refreshAccount, refreshOrders, refreshPerformance]);
+  }, [refreshAccount, refreshOrders, refreshPerformance, refreshBlotter]);
 
   const selectedPortfolio = portfolios.find((p) => p.id === selectedPortfolioId) ?? null;
 
@@ -292,6 +313,7 @@ export default function LiveTradingPage() {
       setConfirmText("");
       refreshAccount();
       refreshOrders();
+      refreshBlotter();
     } catch (e) {
       setSubmitResult({ ...EMPTY_REBALANCE, error: String(e) });
     } finally {
@@ -816,6 +838,62 @@ export default function LiveTradingPage() {
                 ))}
               </tbody>
             </table>
+          </div>
+        )}
+      </div>
+
+      <div className="panel mt-4 p-4">
+        <div className="mb-2 flex items-center justify-between">
+          <div className="panel-label">Trade Blotter (audit trail)</div>
+          <button onClick={refreshBlotter} className="text-[11px]" style={{ color: "var(--series-1)" }}>
+            Refresh
+          </button>
+        </div>
+        <p className="mb-2 text-[11px]" style={{ color: "var(--text-muted)" }}>
+          Every live rebalance actually submitted, most recent first — read-only, durable
+          regardless of what IBKR&apos;s own account history shows. Preview calls never appear
+          here since nothing was placed.
+        </p>
+        {blotter.length === 0 ? (
+          <p className="text-[12px]" style={{ color: "var(--text-muted)" }}>No submissions recorded yet.</p>
+        ) : (
+          <div className="grid gap-3">
+            {blotter.map((entry) => (
+              <div key={entry.id} className="border-t pt-2" style={{ borderColor: "var(--gridline)" }}>
+                <div className="mb-1 flex items-baseline justify-between text-[12px]">
+                  <span style={{ color: "var(--text-primary)" }}>{entry.portfolio_name}</span>
+                  <span className="tabular text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    {new Date(entry.timestamp).toLocaleString()} · NAV {money(entry.net_liquidation)}
+                  </span>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-[11.5px]">
+                    <thead>
+                      <tr className="tabular text-left" style={{ color: "var(--text-muted)" }}>
+                        <th className="pb-1 font-normal">Symbol</th>
+                        <th className="pb-1 font-normal">Side</th>
+                        <th className="pb-1 font-normal text-right">Qty</th>
+                        <th className="pb-1 font-normal text-right">Price</th>
+                        <th className="pb-1 font-normal text-right">Market Value</th>
+                      </tr>
+                    </thead>
+                    <tbody className="tabular">
+                      {entry.trades.map((t, i) => (
+                        <tr key={`${entry.id}-${t.symbol}-${i}`} className="border-t" style={{ borderColor: "var(--gridline)" }}>
+                          <td className="py-0.5">{t.symbol}</td>
+                          <td className="py-0.5" style={{ color: t.side === "BUY" ? "var(--status-good)" : "var(--status-critical)" }}>
+                            {t.side}
+                          </td>
+                          <td className="py-0.5 text-right">{t.quantity}</td>
+                          <td className="py-0.5 text-right">{moneyPrecise(t.price)}</td>
+                          <td className="py-0.5 text-right">{money(t.market_value)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            ))}
           </div>
         )}
       </div>

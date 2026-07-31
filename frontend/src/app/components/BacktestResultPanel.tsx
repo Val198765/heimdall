@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { MultiSeriesChart, type NamedSeries } from "./MultiSeriesChart";
 import { StatTile } from "./StatTile";
 import { WaterfallChart, type WaterfallItem } from "./WaterfallChart";
@@ -11,6 +11,7 @@ export type Metrics = {
   active_return_annualized: number | null;
   hit_rate: number | null;
   max_drawdown: number | null;
+  max_drawdown_duration_days?: number | null;
   ulcer_index?: number | null;
   sharpe: number | null;
   benchmark_sharpe?: number | null;
@@ -28,6 +29,9 @@ export type Metrics = {
   appraisal_ratio?: number | null;
   correlation?: number | null;
   r_squared?: number | null;
+  treynor_ratio?: number | null;
+  m2_absolute?: number | null;
+  m2_alpha?: number | null;
 };
 
 export type CostTotals = {
@@ -69,6 +73,20 @@ export type Diagnostics = {
   elapsed_seconds: number;
   empty_weight_days: number;
   effective_lookback_days: number;
+  first_active_date?: string | null;
+};
+
+export type LiquidityPoint = {
+  symbol: string;
+  weight: number;
+  days_to_liquidate: number | null;
+};
+
+export type FactorCorrelation = {
+  symbol: string;
+  factor_name: string;
+  correlation: number | null;
+  rolling_correlation: { date: string; value: number }[];
 };
 
 export type BacktestResultShape = {
@@ -80,6 +98,9 @@ export type BacktestResultShape = {
   leverage_series: LeveragePoint[];
   additional_benchmarks?: BenchmarkComparison[];
   sector_attribution?: Record<string, SectorAttribution>;
+  sector_exposure_over_time?: Record<string, Record<string, number>>;
+  liquidity?: LiquidityPoint[];
+  factor_correlations?: FactorCorrelation[];
   diagnostics?: Diagnostics | null;
   error: string | null;
 };
@@ -127,6 +148,7 @@ const EX_POST_METRIC_CATEGORIES: MetricCategory[] = [
       { key: "omega", label: "Omega", format: "num", goodDelta: "positive" },
       { key: "information_ratio", label: "Information Ratio", format: "num", goodDelta: "positive" },
       { key: "appraisal_ratio", label: "Appraisal Ratio", format: "num", goodDelta: "positive" },
+      { key: "treynor_ratio", label: "Treynor Ratio", format: "num", goodDelta: "positive" },
     ],
   },
   {
@@ -147,12 +169,27 @@ const EX_POST_METRIC_CATEGORIES: MetricCategory[] = [
         goodDelta: "positive",
         baseTone: (v) => (v != null ? (v > 0 ? "good" : "bad") : undefined),
       },
+      {
+        key: "m2_alpha",
+        label: "M² Alpha",
+        format: "pct",
+        goodDelta: "positive",
+        baseTone: (v) => (v != null ? (v > 0 ? "good" : "bad") : undefined),
+      },
     ],
   },
   {
     label: "Risk & Drawdown",
     metrics: [
       { key: "max_drawdown", label: "Max Drawdown", format: "pct", goodDelta: "positive", baseTone: () => "bad" },
+      {
+        key: "max_drawdown_duration_days",
+        label: "Max DD Duration (days)",
+        format: "num",
+        digits: 0,
+        goodDelta: "negative",
+        baseTone: () => "bad",
+      },
       { key: "ulcer_index", label: "Ulcer Index", format: "pct", goodDelta: "positive", baseTone: () => "bad" },
       { key: "tracking_error", label: "Tracking Error", format: "pct" },
       { key: "historical_var_95", label: "Historical VaR (95%)", format: "pct", goodDelta: "positive", baseTone: () => "bad" },
@@ -272,6 +309,11 @@ function ExPostAnalytics({ gm, nm }: { gm: Metrics; nm: Metrics }) {
   );
 }
 
+const SECTOR_COLORS = [
+  "#3987e5", "#199e70", "#c98500", "#d55181", "#9085e9",
+  "#e66767", "#5ec8d9", "#b0ae9f", "#e0c341", "#4caf7d",
+];
+
 /** Shared so a page that renders its own chart layout (Overview's chart + Layers side panel)
  * can still build the same three named series `BacktestResultPanel` would use internally. */
 export function buildChartSeries(result: BacktestResultShape, benchmarkLabel = "Benchmark"): NamedSeries[] {
@@ -290,13 +332,66 @@ export function BacktestResultPanel({
   result,
   benchmarkLabel = "Benchmark",
   showChart = true,
+  onExportPdf,
+  onExportExcel,
 }: {
   result: BacktestResultShape | null;
   benchmarkLabel?: string;
   /** Set false when the host page renders its own chart layout (e.g. Overview's chart +
    * Layers side panel) and only wants the waterfall/NAV/metrics blocks from here. */
   showChart?: boolean;
+  /** Downloads a real PDF/Excel tear sheet for the run that produced `result` -- the panel only
+   * renders the already-computed `result`, so the host page (which holds the request that
+   * produced it) owns the actual export fetch; omit either to hide that button. */
+  onExportPdf?: () => void | Promise<void>;
+  onExportExcel?: () => void | Promise<void>;
 }) {
+  const [exporting, setExporting] = useState<"pdf" | "excel" | null>(null);
+  const runExport = async (kind: "pdf" | "excel", fn: () => void | Promise<void>) => {
+    setExporting(kind);
+    try {
+      await fn();
+    } catch (e) {
+      alert(e instanceof Error ? e.message : String(e));
+    } finally {
+      setExporting(null);
+    }
+  };
+  // Hooks must run unconditionally on every render -- computed from `result` defensively (empty
+  // arrays when there's nothing to show yet) rather than guarded behind the early returns below,
+  // which used to sit before this point when these were plain `const`s.
+  //
+  // Memoized so a re-render with the same `result` (e.g. typing in the strategy-name save field,
+  // or another chart's progress ticks elsewhere on the page) doesn't hand MultiSeriesChart a new
+  // array reference -- its data-sync effect keys off series identity, so a fresh array otherwise
+  // tears down and rebuilds every lightweight-charts series on every unrelated re-render. See
+  // ENGINE_ISSUES.md §5.
+  const chartSeries = useMemo(
+    () => (result ? buildChartSeries(result, benchmarkLabel) : []),
+    [result, benchmarkLabel],
+  );
+  const navDollarSeries: NamedSeries[] = useMemo(
+    () => [
+      { name: "NAV", color: "#3987e5", points: (result?.leverage_series ?? []).map((p) => ({ date: p.date, value: p.nav })) },
+      { name: "Revolver drawn", color: "#e66767", points: (result?.leverage_series ?? []).map((p) => ({ date: p.date, value: p.revolver_draw })) },
+    ],
+    [result?.leverage_series],
+  );
+  // Style-drift monitoring (docs/FUTURE_IDEAS.md #12): one line per sector, portfolio weight
+  // over time, so a drift away from the starting sector mix is visible as a path, not just an
+  // end-of-window snapshot.
+  const sectorExposureSeries: NamedSeries[] = useMemo(() => {
+    const exposure = result?.sector_exposure_over_time;
+    if (!exposure) return [];
+    const dates = Object.keys(exposure).sort();
+    const sectors = Array.from(new Set(dates.flatMap((d) => Object.keys(exposure[d]))));
+    return sectors.map((sector, i) => ({
+      name: sector,
+      color: SECTOR_COLORS[i % SECTOR_COLORS.length],
+      points: dates.map((d) => ({ date: d, value: exposure[d][sector] ?? 0 })),
+    }));
+  }, [result?.sector_exposure_over_time]);
+
   if (!result) {
     return <p className="text-[12px]" style={{ color: "var(--text-muted)" }}>No run yet.</p>;
   }
@@ -329,20 +424,50 @@ export function BacktestResultPanel({
         })()
       : [];
 
-  const navDollarSeries: NamedSeries[] = [
-    { name: "NAV", color: "#3987e5", points: result.leverage_series.map((p) => ({ date: p.date, value: p.nav })) },
-    { name: "Revolver drawn", color: "#e66767", points: result.leverage_series.map((p) => ({ date: p.date, value: p.revolver_draw })) },
-  ];
-
   const diag = result.diagnostics;
   const emptyDayShare = diag && diag.empty_weight_days > 0 ? diag.empty_weight_days / (result.series.length || 1) : 0;
 
   return (
     <div className="grid gap-4">
+      <div className="no-print flex justify-end gap-2">
+        {onExportPdf && (
+          <button
+            onClick={() => runExport("pdf", onExportPdf)}
+            disabled={exporting !== null}
+            className="rounded px-2.5 py-1 text-[11px] font-medium"
+            style={{ background: "var(--panel-raised)", color: "var(--text-secondary)" }}
+            title="Download a PDF tear sheet for this run"
+          >
+            {exporting === "pdf" ? "Exporting…" : "Export PDF"}
+          </button>
+        )}
+        {onExportExcel && (
+          <button
+            onClick={() => runExport("excel", onExportExcel)}
+            disabled={exporting !== null}
+            className="rounded px-2.5 py-1 text-[11px] font-medium"
+            style={{ background: "var(--panel-raised)", color: "var(--text-secondary)" }}
+            title="Download an Excel workbook (daily series, weights, contributions) for this run"
+          >
+            {exporting === "excel" ? "Exporting…" : "Export Excel"}
+          </button>
+        )}
+      </div>
+      {/* Print-only: the nav header showing app/section name is hidden in print (see
+       * globals.css), so the tear sheet needs its own dated title to stand alone as a document. */}
+      <div className="hidden text-[11px] print:block" style={{ color: "#000" }}>
+        Heimdall — Backtest Tear Sheet — generated {new Date().toLocaleDateString()}
+      </div>
       {diag && (
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[10.5px]" style={{ color: "var(--text-muted)" }}>
           <span>Ran in {diag.elapsed_seconds.toFixed(1)}s</span>
           {diag.effective_lookback_days > 0 && <span>· {diag.effective_lookback_days}d warmup buffer applied</span>}
+          {diag.first_active_date && (
+            <span>
+              · series starts {diag.first_active_date} — leading days trimmed for insufficient
+              warmup history before then
+            </span>
+          )}
           {diag.empty_weight_days > 0 && (
             <span style={{ color: emptyDayShare > 0.2 ? "var(--status-critical)" : "var(--text-muted)" }}>
               · {diag.empty_weight_days} of {result.series.length} rebalance days returned empty
@@ -353,7 +478,7 @@ export function BacktestResultPanel({
           )}
         </div>
       )}
-      {showChart && <MultiSeriesChart series={buildChartSeries(result, benchmarkLabel)} height={220} />}
+      {showChart && <MultiSeriesChart series={chartSeries} height={220} />}
 
       {result.cost_totals && (
         <div className="grid gap-4 lg:grid-cols-2">
@@ -448,6 +573,107 @@ export function BacktestResultPanel({
             cache (<code className="tabular">scripts/sync_norgate_cache.py --sync-classifications</code>).
             Benchmark weights are equal-weighted across the index&apos;s point-in-time constituents —
             Norgate&apos;s membership data doesn&apos;t disclose actual cap weights.
+          </p>
+        </div>
+      )}
+
+      {sectorExposureSeries.length > 0 && (
+        <div>
+          <div className="panel-label mb-3">Sector Exposure Drift</div>
+          <MultiSeriesChart series={sectorExposureSeries} height={200} valueFormat="percent" />
+          <p className="mt-2 text-[11px]" style={{ color: "var(--text-muted)" }}>
+            Portfolio sector weight at each rebalance — watch for a tilt drifting away from where
+            it started, the standard institutional style-drift check. Requires a synced GICS
+            classification cache.
+          </p>
+        </div>
+      )}
+
+      {result.liquidity && result.liquidity.length > 0 && (
+        <div>
+          <div className="panel-label mb-3">Liquidity — Days to Exit at 3% of 30-Day ADV</div>
+          <div className="overflow-auto text-[12px]">
+            <table className="w-full text-left">
+              <thead>
+                <tr className="panel-label">
+                  <th className="pb-1.5 pr-4">Symbol</th>
+                  <th className="pb-1.5 pr-4">Weight (final)</th>
+                  <th className="pb-1.5">Days to Liquidate</th>
+                </tr>
+              </thead>
+              <tbody>
+                {[...result.liquidity]
+                  .sort((a, b) => (b.days_to_liquidate ?? 0) - (a.days_to_liquidate ?? 0))
+                  .map((p) => (
+                    <tr key={p.symbol} className="border-t" style={{ borderColor: "var(--gridline)" }}>
+                      <td className="py-1 pr-4" style={{ color: "var(--text-primary)" }}>{p.symbol}</td>
+                      <td className="tabular py-1 pr-4" style={{ color: "var(--text-secondary)" }}>
+                        {pct(p.weight, 1)}
+                      </td>
+                      <td
+                        className="tabular py-1"
+                        style={{
+                          color:
+                            p.days_to_liquidate === null
+                              ? "var(--text-muted)"
+                              : p.days_to_liquidate > 5
+                                ? "var(--status-critical)"
+                                : "var(--text-secondary)",
+                        }}
+                      >
+                        {p.days_to_liquidate === null ? "—" : p.days_to_liquidate.toFixed(1)}
+                      </td>
+                    </tr>
+                  ))}
+              </tbody>
+            </table>
+          </div>
+          <p className="mt-2 text-[11px]" style={{ color: "var(--text-muted)" }}>
+            Days to fully exit the final rebalance&apos;s position in each name, capped at 3% of
+            its own trailing 30-day average daily volume per day — a conservative institutional
+            default, and a different question from the cost model&apos;s slippage bps (which
+            prices market impact, not time).
+          </p>
+        </div>
+      )}
+
+      {result.factor_correlations && result.factor_correlations.length > 0 && (
+        <div>
+          <div className="panel-label mb-3">Correlation &amp; Crowding Risk (vs. factor proxy ETFs)</div>
+          <div className="overflow-auto text-[12px]">
+            <table className="w-full text-left">
+              <thead>
+                <tr className="panel-label">
+                  <th className="pb-1.5 pr-4">Factor</th>
+                  <th className="pb-1.5 pr-4">Proxy</th>
+                  <th className="pb-1.5">Correlation (full window)</th>
+                </tr>
+              </thead>
+              <tbody>
+                {result.factor_correlations.map((f) => (
+                  <tr key={f.symbol} className="border-t" style={{ borderColor: "var(--gridline)" }}>
+                    <td className="py-1 pr-4" style={{ color: "var(--text-primary)" }}>{f.factor_name}</td>
+                    <td className="tabular py-1 pr-4" style={{ color: "var(--text-secondary)" }}>{f.symbol}</td>
+                    <td
+                      className="tabular py-1"
+                      style={{
+                        color:
+                          f.correlation !== null && Math.abs(f.correlation) > 0.7
+                            ? "var(--status-critical)"
+                            : "var(--text-secondary)",
+                      }}
+                    >
+                      {num(f.correlation)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <p className="mt-2 text-[11px]" style={{ color: "var(--text-muted)" }}>
+            High correlation to a widely-held single-factor ETF is a crowding flag — this
+            strategy may be a relabeled bet on a factor everyone already owns, adding less
+            diversification value than a standalone Sharpe number suggests.
           </p>
         </div>
       )}

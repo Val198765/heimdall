@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import uuid
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, model_validator
 
@@ -23,6 +24,13 @@ class SavedPortfolioSleeve(BaseModel):
     # Only meaningful with `universe_index` -- see BacktestEngine.run's docstring. Off by
     # default (today's behavior: a departed name simply disappears from view the day it leaves).
     enforce_membership_eligibility: bool = False
+    # Purely an organizational tag -- "this is the market/passive core" vs. "this is an active
+    # bet" -- for display grouping in Portfolio Builder and Risk & Optimization. Doesn't change
+    # how the sleeve is backtested, blended, or optimized (every sleeve, beta or alpha, is still
+    # its own flat line item to the optimizer -- see `SavedPortfolio`'s one-beta-max validator
+    # for the only rule this tag enforces). Defaults to "alpha" so existing saved portfolios
+    # remain valid with no beta layer at all.
+    layer_type: Literal["beta", "alpha"] = "alpha"
 
     @model_validator(mode="after")
     def _exactly_one_universe_source(self) -> "SavedPortfolioSleeve":
@@ -39,6 +47,16 @@ class SavedPortfolio(BaseModel):
     benchmark_symbol: str
     compare_benchmark_symbols: list[str] = []
     sleeves: list[SavedPortfolioSleeve]
+
+    @model_validator(mode="after")
+    def _at_most_one_beta_layer(self) -> "SavedPortfolio":
+        beta_count = sum(1 for s in self.sleeves if s.layer_type == "beta")
+        if beta_count > 1:
+            raise ValueError(
+                f"A portfolio can have at most one beta layer (the market/passive core); "
+                f"got {beta_count}. Mark the others as alpha layers instead."
+            )
+        return self
 
 
 def _load_all() -> list[SavedPortfolio]:

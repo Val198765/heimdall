@@ -5,14 +5,15 @@ sleeve returns (asset-level return characteristics); the cost model is applied a
 the resulting blended portfolio, same as Portfolio Builder — one MER/financing line for the
 whole fund, not per sleeve."""
 
+from collections.abc import Callable
 from datetime import date
 
 import pandas as pd
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, model_validator
 
-from app.analytics.black_litterman import blend_views, equilibrium_returns
 from app.analytics.costs import CostModel
+from app.analytics.crowding import DEFAULT_FACTOR_PROXIES
 from app.analytics.ex_ante import forecast_tracking_error, forecast_var, shrinkage_covariance
 from app.analytics.ex_post import compute_metrics
 from app.analytics.fundamental_law import (
@@ -28,6 +29,7 @@ from app.analytics.optimizer import (
     resampled_frontier,
 )
 from app.analytics.stress_testing import run_stress_tests
+from app.analytics.treynor_black import MARKET_FACTOR_NAME, core_allocation, factor_adjusted_alpha
 from app.analytics.walk_forward import walk_forward_optimize
 from app.api.schemas import (
     BenchmarkComparison,
@@ -37,14 +39,23 @@ from app.api.schemas import (
     build_leverage_series,
     compute_benchmark_comparisons,
 )
+from app.core.jobs import create_job, get_job, run_in_background
 from app.core.risk_free_rates import effective_risk_free_rate
 from app.core.settings_store import default_cost_model, load_settings
 from app.data.default_feed import default_feed
 from app.data.feed import get_eod_bars_bulk
 from app.engine.backtest import BacktestResult, apply_cost_model
 from app.engine.runner import StrategyRunError
-from app.engine.sleeves import SleeveSpec, blend_sleeves, compute_sleeve_returns, sleeve_returns_frame
+from app.engine.sleeves import (
+    SleeveSpec,
+    blend_sleeves,
+    blended_weights_history,
+    compute_sleeve_returns,
+    merged_bars_by_symbol,
+    sleeve_returns_frame,
+)
 from app.engine.weighting import VALID_OPTIMIZE_MODES, solve_sleeve_weights
+from app.reporting.tear_sheet import TearSheetData, render_excel, render_pdf
 
 router = APIRouter(prefix="/risk", tags=["risk"])
 
@@ -60,6 +71,12 @@ class SleeveBoundsInput(BaseModel):
     # Only meaningful with `universe_index` -- see BacktestEngine.run's docstring. Off by
     # default (today's behavior: a departed name simply disappears from view the day it leaves).
     enforce_membership_eligibility: bool = False
+    # Purely informational for every mode except "treynor_black" (matches the same tag on
+    # SavedPortfolioSleeve, see core/portfolio_store.py) -- under treynor_black, a sleeve tagged
+    # "beta" is excluded from the active-alpha solve and its weight is set from the
+    # beta-neutralizing core allocation instead of the (meaningless, for a benchmark-identical
+    # sleeve) active-weight solve. See engine/weighting.py::solve_sleeve_weights.
+    layer_type: str = "alpha"
 
     @model_validator(mode="after")
     def _exactly_one_universe_source(self) -> "SleeveBoundsInput":
@@ -86,6 +103,11 @@ class OptimizeRequest(BaseModel):
     #    fully invested to max_gross_leverage (min_variance_weights).
     #  - "custom": run a user-supplied `weighting_code` script (see engine/weighting.py) --
     #    the escape hatch for anything the four presets above can't express.
+    #  - "treynor_black": regress each sleeve's returns on a factor basket (the benchmark as the
+    #    market factor, plus `factor_proxies` below), solve active weights that maximize the
+    #    resulting factor-adjusted alpha subject to a residual tracking-error budget
+    #    (`target_tracking_error`), and report a beta-neutralizing core-allocation diagnostic --
+    #    see analytics/treynor_black.py. Replaces Black-Litterman.
     optimize_mode: str = "risk_aversion"
     risk_aversion: float = 3.0
     target_tracking_error: float | None = None
@@ -96,14 +118,10 @@ class OptimizeRequest(BaseModel):
     weighting_code: str | None = None
     cost_model: CostModel | None = None
     compare_benchmark_symbols: list[str] = []
-    # Black-Litterman: when `sleeve_views` is non-empty, the return estimate fed into whichever
-    # objective (risk_aversion / target_tracking_error) is chosen above switches from the raw
-    # sample mean to the Black-Litterman posterior -- see analytics/black_litterman.py. Each
-    # view is an annualized expected-return override for one sleeve (e.g. 0.03 for "+3%/yr");
-    # `view_confidence` (0-1, default 0.5) sets how strongly that view pulls away from the
-    # equilibrium prior. A sleeve absent from `sleeve_views` keeps its equilibrium return.
-    sleeve_views: dict[str, float] = {}
-    view_confidence: dict[str, float] = {}
+    # Only used when optimize_mode == "treynor_black": {symbol: factor_name} style-proxy basket
+    # to regress sleeve returns against, alongside the benchmark as the market factor. Defaults
+    # to the same liquid factor-ETF basket the crowding check uses (analytics/crowding.py).
+    factor_proxies: dict[str, str] | None = None
     # Michaud resampling: bootstrap-resample the sleeve return history and re-solve the
     # mean-variance objective many times, averaging the resulting weights -- a robustness check
     # against how much the point-estimate allocation above is estimation noise vs. signal. Off
@@ -153,10 +171,21 @@ class ResampledWeight(BaseModel):
     resampled_std: float
 
 
+class TreynorBlackSleeveResult(BaseModel):
+    """Only populated when `optimize_mode == "treynor_black"` -- see analytics/treynor_black.py.
+    `alpha_annualized` is what's left of each sleeve's return after both market beta and style
+    exposure are regressed out; `market_beta` is its loading on the benchmark specifically (the
+    coefficient `core_weight` neutralizes against)."""
+
+    sleeve: str
+    alpha_annualized: float
+    market_beta: float
+    active_weight: float
+
+
 class OptimizeResponse(BaseModel):
     ok: bool
     mode: str = "mean_variance"
-    return_model: str = "sample_mean"
     weights: dict[str, float] = {}
     expected_return_annualized: float = 0.0
     volatility_annualized: float = 0.0
@@ -173,6 +202,8 @@ class OptimizeResponse(BaseModel):
     additional_benchmarks: list[BenchmarkComparison] = []
     stress_tests: list[StressTestResult] = []
     resampled_weights: list[ResampledWeight] = []
+    treynor_black: list[TreynorBlackSleeveResult] = []
+    treynor_black_core_weight: float | None = None
     error: str | None = None
 
 
@@ -213,12 +244,46 @@ def _sleeve_fundamental_law(
     return out
 
 
-@router.post("/optimize", response_model=OptimizeResponse)
-def optimize_portfolio(request: OptimizeRequest) -> OptimizeResponse:
+def _factor_returns_frame(
+    benchmark_returns: pd.Series, proxies: dict[str, str], index: pd.Index
+) -> pd.DataFrame:
+    """Builds the date x factor DataFrame `treynor_black.factor_adjusted_alpha` regresses sleeve
+    returns against: `benchmark_returns` as the `MARKET_FACTOR_NAME` column (the market factor),
+    plus one column per `proxies` symbol (its factor name, e.g. "Momentum"), all reindexed to
+    `index` and missing days filled with 0 -- same convention `sleeve_returns_frame` uses.
+    Silently skips a proxy with no overlapping price data, same convention
+    `compute_benchmark_comparisons`/`crowding.factor_correlations` use for a bad extra symbol."""
+    columns: dict[str, pd.Series] = {MARKET_FACTOR_NAME: benchmark_returns.reindex(index).fillna(0.0)}
+    symbols = list(proxies.keys())
+    bars = get_eod_bars_bulk(default_feed, symbols, index.min().date(), index.max().date())
+    for symbol, factor_name in proxies.items():
+        df = bars.get(symbol)
+        if df is None or df.empty or "close" not in df.columns:
+            continue
+        dividend = df["dividend"] if "dividend" in df.columns else 0.0
+        proxy_returns = ((df["close"].diff() + dividend) / df["close"].shift(1)).reindex(index)
+        columns[factor_name] = proxy_returns.fillna(0.0)
+    return pd.DataFrame(columns, index=index)
+
+
+def _optimize_portfolio(
+    request: OptimizeRequest, progress_cb: Callable[[int, int], None] | None = None
+) -> OptimizeResponse:
+    response, _sleeve_results, _weights, _data_cache = _optimize_portfolio_internal(request, progress_cb)
+    return response
+
+
+def _optimize_portfolio_internal(
+    request: OptimizeRequest, progress_cb: Callable[[int, int], None] | None = None
+) -> tuple[OptimizeResponse, dict | None, pd.Series | None, dict | None]:
+    """Same computation `_optimize_portfolio` does, but also hands back the per-sleeve
+    `BacktestResult`s, the solved weights, and the `data_cache` -- the report endpoints need
+    `weights_history`/price bars beyond what the JSON response carries."""
     if not request.sleeves:
-        return OptimizeResponse(ok=False, error="Add at least one sleeve.")
+        return OptimizeResponse(ok=False, error="Add at least one sleeve."), None, None, None
 
     settings = load_settings()
+    data_cache: dict = {}
 
     try:
         sleeve_results, benchmark_returns = compute_sleeve_returns(
@@ -234,11 +299,13 @@ def optimize_portfolio(request: OptimizeRequest) -> OptimizeResponse:
             request.end,
             default_feed,
             rebalance_frequency=settings.rebalance_frequency,
+            progress_cb=progress_cb,
+            data_cache=data_cache,
         )
     except StrategyRunError as exc:
-        return OptimizeResponse(ok=False, error=str(exc))
+        return OptimizeResponse(ok=False, error=str(exc)), None, None, None
     except Exception as exc:  # noqa: BLE001 - surface engine/data errors to the caller
-        return OptimizeResponse(ok=False, error=str(exc))
+        return OptimizeResponse(ok=False, error=str(exc)), None, None, None
 
     returns_frame = sleeve_returns_frame(sleeve_results)
     mu = returns_frame.mean()
@@ -250,24 +317,42 @@ def optimize_portfolio(request: OptimizeRequest) -> OptimizeResponse:
     # sample covariance mean-variance mode still uses (see analytics/ex_ante.py).
     ex_ante_cov = shrinkage_covariance(returns_frame) if len(returns_frame) >= 2 else sample_cov
 
-    # Black-Litterman: swap the sample-mean return estimate for the Bayesian blend of the
-    # equilibrium (reverse-optimized from an equal sleeve weighting -- this terminal has no
-    # market-cap weighting for sleeves) and any PM-supplied views, before either optimizer mode
-    # runs (see analytics/black_litterman.py).
-    return_model = "sample_mean"
-    if request.sleeve_views:
-        equal_market_weights = pd.Series(1.0 / len(bounds), index=list(bounds.keys()))
-        equilibrium = equilibrium_returns(ex_ante_cov, equal_market_weights, request.risk_aversion)
-        views_annualized = request.sleeve_views
-        views_daily = {name: value / 252 for name, value in views_annualized.items()}
-        mu = blend_views(equilibrium, views_daily, request.view_confidence, ex_ante_cov)
-        return_model = "black_litterman"
-
     mode = request.optimize_mode
     if mode not in VALID_OPTIMIZE_MODES:
-        return OptimizeResponse(ok=False, error=f"Unknown optimize_mode: {mode!r}")
+        return OptimizeResponse(ok=False, error=f"Unknown optimize_mode: {mode!r}"), None, None, None
     if mode == "custom" and not request.weighting_code:
-        return OptimizeResponse(ok=False, error="optimize_mode 'custom' requires `weighting_code`.")
+        return (
+            OptimizeResponse(ok=False, error="optimize_mode 'custom' requires `weighting_code`."),
+            None, None, None,
+        )
+
+    # Treynor-Black: regress sleeve returns on the benchmark (market factor) plus a style-proxy
+    # basket, then swap the sample-mean return estimate for the resulting factor-adjusted alpha
+    # -- what's left of each sleeve's return once known beta/style exposure is stripped out --
+    # before the active-weight solve runs (see analytics/treynor_black.py). `mu` is replaced the
+    # same way Black-Litterman used to replace it, so downstream `portfolio_stats`/
+    # `efficient_frontier` stay coherent with whichever weights get chosen.
+    treynor_black_diagnostics: list[TreynorBlackSleeveResult] = []
+    treynor_black_core_weight: float | None = None
+    factor_returns: pd.DataFrame | None = None
+    beta_sleeve_names = frozenset(s.name for s in request.sleeves if s.layer_type == "beta")
+    if mode == "treynor_black":
+        if len(beta_sleeve_names) > 1:
+            return (
+                OptimizeResponse(
+                    ok=False,
+                    error=(
+                        f"Treynor-Black supports at most one beta-layer sleeve; got "
+                        f"{len(beta_sleeve_names)} ({', '.join(sorted(beta_sleeve_names))})."
+                    ),
+                ),
+                None, None, None,
+            )
+        proxies = request.factor_proxies if request.factor_proxies is not None else DEFAULT_FACTOR_PROXIES
+        factor_returns = _factor_returns_frame(benchmark_returns, proxies, returns_frame.index)
+        alpha, betas, _residuals = factor_adjusted_alpha(returns_frame, factor_returns)
+        mu = alpha
+        market_betas = betas[MARKET_FACTOR_NAME]
 
     try:
         weights = solve_sleeve_weights(
@@ -276,9 +361,31 @@ def optimize_portfolio(request: OptimizeRequest) -> OptimizeResponse:
             target_tracking_error=request.target_tracking_error or 0.10,
             target_volatility=request.target_volatility or 0.10,
             weighting_code=request.weighting_code,
+            factor_returns=factor_returns,
+            beta_sleeve_names=beta_sleeve_names,
         )
     except StrategyRunError as exc:
-        return OptimizeResponse(ok=False, error=str(exc))
+        return OptimizeResponse(ok=False, error=str(exc)), None, None, None
+
+    if mode == "treynor_black":
+        # Must match what `solve_sleeve_weights` used internally to set the beta sleeve's own
+        # weight (see engine/weighting.py) -- computed from *active* (non-beta) sleeves only.
+        # Including the beta sleeve's own just-assigned weight here would be circular: it would
+        # be neutralizing the beta sleeve's beta against itself instead of neutralizing the
+        # active sleeves' aggregate beta against the passive core.
+        active_names = [n for n in bounds if n not in beta_sleeve_names]
+        treynor_black_core_weight = core_allocation(
+            weights.reindex(active_names), market_betas.reindex(active_names)
+        )
+        treynor_black_diagnostics = [
+            TreynorBlackSleeveResult(
+                sleeve=name,
+                alpha_annualized=float(mu.get(name, 0.0)) * 252,
+                market_beta=float(market_betas.get(name, 0.0)),
+                active_weight=float(weights.get(name, 0.0)),
+            )
+            for name in bounds
+        ]
 
     expected_return, volatility = portfolio_stats(weights, mu, sample_cov)
 
@@ -300,6 +407,8 @@ def optimize_portfolio(request: OptimizeRequest) -> OptimizeResponse:
             target_tracking_error=request.target_tracking_error or 0.10,
             target_volatility=request.target_volatility or 0.10,
             weighting_code=request.weighting_code,
+            factor_returns=factor_returns,
+            beta_sleeve_names=beta_sleeve_names,
         )
     except StrategyRunError:
         # Best-effort for "custom": if the script errors under relaxed inputs, there's no
@@ -378,10 +487,9 @@ def optimize_portfolio(request: OptimizeRequest) -> OptimizeResponse:
         default_feed, request.compare_benchmark_symbols, net_returns, risk_free
     )
 
-    return OptimizeResponse(
+    response = OptimizeResponse(
         ok=True,
         mode=mode,
-        return_model=return_model,
         weights=weights.to_dict(),
         expected_return_annualized=expected_return * 252,
         volatility_annualized=volatility * (252**0.5),
@@ -405,6 +513,108 @@ def optimize_portfolio(request: OptimizeRequest) -> OptimizeResponse:
         additional_benchmarks=additional_benchmarks,
         stress_tests=[StressTestResult(**s) for s in stress_tests],
         resampled_weights=resampled_weights,
+        treynor_black=treynor_black_diagnostics,
+        treynor_black_core_weight=treynor_black_core_weight,
+    )
+    return response, sleeve_results, weights, data_cache
+
+
+@router.post("/optimize", response_model=OptimizeResponse)
+def optimize_portfolio(request: OptimizeRequest) -> OptimizeResponse:
+    return _optimize_portfolio(request)
+
+
+class StartOptimizeResponse(BaseModel):
+    job_id: str
+
+
+class OptimizeJobStatus(BaseModel):
+    status: str  # running | done | error
+    completed: int = 0
+    total: int = 0
+    result: OptimizeResponse | None = None
+    error: str | None = None
+
+
+@router.post("/optimize/start", response_model=StartOptimizeResponse)
+def start_optimize_portfolio(request: OptimizeRequest) -> StartOptimizeResponse:
+    """Kicks off the sleeve-return computation + optimization on a background thread and returns
+    immediately with a job id. Progress is per-sleeve ("sleeve i of N") for the same reason as
+    `/portfolio/backtest/start` -- sleeve return computation (via `compute_sleeve_returns`) is
+    the dominant, sequential cost here too; the optimizer solve, stress tests, and (if enabled)
+    Michaud resampling that follow it are a tail after the bar hits 100%, same as
+    `/backtest/run/start`'s post-100% attribution tail -- see ENGINE_ISSUES.md."""
+    job = create_job()
+    run_in_background(job, lambda progress_cb: _optimize_portfolio(request, progress_cb))
+    return StartOptimizeResponse(job_id=job.id)
+
+
+@router.get("/optimize/{job_id}", response_model=OptimizeJobStatus)
+def get_optimize_status(job_id: str) -> OptimizeJobStatus:
+    job = get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found (it may have expired).")
+    return OptimizeJobStatus(
+        status=job.status,
+        completed=job.completed,
+        total=job.total,
+        result=job.result,
+        error=job.error,
+    )
+
+
+def _build_tear_sheet_data(
+    request: OptimizeRequest, response: OptimizeResponse, sleeve_results: dict, weights: pd.Series, data_cache: dict
+) -> TearSheetData:
+    blended_gross, _turnover, _leverage, _long, _short = blend_sleeves(sleeve_results, weights)
+    benchmark_returns = next(iter(sleeve_results.values())).benchmark_returns.reindex(blended_gross.index).fillna(0)
+    # Reconstruct net daily returns from the response's net cumulative series (the internal
+    # per-day net-return series isn't itself returned by `_optimize_portfolio_internal`, only
+    # its cumulative form) -- a simple pct_change of (1 + cumulative) recovers it exactly.
+    net_cum = pd.Series({pd.Timestamp(p.date): p.blended_net_cum_return for p in response.series}).sort_index()
+    net_returns = (1 + net_cum).pct_change()
+    if len(net_cum) > 0:
+        net_returns.iloc[0] = net_cum.iloc[0]
+
+    return TearSheetData(
+        name=f"Optimized Portfolio ({response.mode})",
+        benchmark_label=request.benchmark_symbol,
+        start=request.start,
+        end=request.end,
+        gross_returns=blended_gross,
+        net_returns=net_returns,
+        benchmark_returns=benchmark_returns,
+        gross_metrics=response.gross_metrics.model_dump() if response.gross_metrics else {},
+        net_metrics=response.net_metrics.model_dump() if response.net_metrics else {},
+        cost_totals=response.cost_totals.model_dump() if response.cost_totals else None,
+        weights_history=blended_weights_history(sleeve_results, weights),
+        bars_by_symbol=merged_bars_by_symbol(data_cache),
+    )
+
+
+@router.post("/optimize/report/pdf")
+def export_optimize_report_pdf(request: OptimizeRequest) -> Response:
+    response, sleeve_results, weights, data_cache = _optimize_portfolio_internal(request)
+    if not response.ok or sleeve_results is None:
+        raise HTTPException(status_code=400, detail=response.error or "Optimization failed.")
+    pdf_bytes = render_pdf(_build_tear_sheet_data(request, response, sleeve_results, weights, data_cache))
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": "attachment; filename=tear_sheet.pdf"},
+    )
+
+
+@router.post("/optimize/report/excel")
+def export_optimize_report_excel(request: OptimizeRequest) -> Response:
+    response, sleeve_results, weights, data_cache = _optimize_portfolio_internal(request)
+    if not response.ok or sleeve_results is None:
+        raise HTTPException(status_code=400, detail=response.error or "Optimization failed.")
+    xlsx_bytes = render_excel(_build_tear_sheet_data(request, response, sleeve_results, weights, data_cache))
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": "attachment; filename=tear_sheet.xlsx"},
     )
 
 
@@ -463,6 +673,10 @@ def walk_forward(request: WalkForwardRequest) -> WalkForwardResponse:
         return WalkForwardResponse(ok=False, error=f"Unknown optimize_mode: {request.optimize_mode!r}")
     if request.optimize_mode == "custom" and not request.weighting_code:
         return WalkForwardResponse(ok=False, error="optimize_mode 'custom' requires `weighting_code`.")
+    if request.optimize_mode == "treynor_black":
+        return WalkForwardResponse(
+            ok=False, error="optimize_mode 'treynor_black' is not supported for walk-forward."
+        )
     if request.train_window_days <= 1 or request.test_window_days <= 0:
         return WalkForwardResponse(ok=False, error="train_window_days and test_window_days must be positive.")
 

@@ -36,26 +36,14 @@ built-in scenarios (rate +100bp, equity -20%/-30%, vol spike to 40%) to start, p
 until real historical depth is available. Surface as a new panel in Risk & Optimization: pick a
 scenario, see the projected P&L impact on the currently optimized allocation.
 
-## 2. Black-Litterman view-based allocation
+## 2. Black-Litterman view-based allocation — superseded by #16 (2026-07-29)
 
-**What**: Instead of the optimizer only ever inferring expected returns from historical sleeve
-performance (`mu = returns_frame.mean()`), let a PM express *views* ("I think Tech will
-outperform by 3%, with this much confidence") and blend them with the market-implied
-equilibrium return via Black-Litterman's Bayesian combination — the standard way institutional
-managers (per research, notably at firms like Goldman Sachs and BlackRock) fold discretionary
-conviction into a systematic optimizer without letting pure historical noise dominate.
-
-**Why it fits here specifically**: this terminal already separates alpha sleeves from a beta
-benchmark architecturally — Black-Litterman's "equilibrium return implied by market-cap weights"
-concept maps naturally onto "the beta benchmark's implied return," with sleeve-level views as
-the active tilts.
-
-**Plan**: `analytics/black_litterman.py`: `equilibrium_returns(benchmark_cov, market_weights,
-risk_aversion) -> pd.Series`, `blend_views(equilibrium, views, view_uncertainty, cov) ->
-pd.Series` (the standard BL posterior mean formula). Wire as a third mode in `/risk/optimize`
-alongside `risk_aversion` and `target_tracking_error`, where a sleeve's "view" is an optional
-expected-return override with a confidence the PM sets, rather than trusting the sample mean
-blindly.
+Shipped 2026-07-26 as a `return_model` toggle, then removed and replaced by the generalized
+Treynor-Black combination (#16 below) on 2026-07-29: Treynor-Black needed no market-cap
+equilibrium workaround (this terminal's sleeves already are the active bets, the benchmark
+already is the passive core) and produces its own weights + skill diagnostics (alpha, beta,
+residual risk) instead of just an alternate expected-return estimate. See
+`docs/ROADMAP.md` §M and `analytics/treynor_black.py`.
 
 ## 3. Michaud resampled efficient frontier
 
@@ -171,16 +159,198 @@ retail-accessible but institutional-capable API) before this can move past the p
 - Multi-benchmark comparison (compare a sleeve against more than one benchmark at once) —
   currently every endpoint takes exactly one `benchmark_symbol`.
 
+## 11. Days-to-liquidate (3% of 30-day ADV)
+
+**What**: per-position (and portfolio-level, worst-case-position) estimated days required to
+exit at a capped participation rate — the industry-standard convention is "no more than X% of a
+name's own trailing average daily volume per day," commonly 3% for a liquidity-conscious
+institutional book (more aggressive desks run 10-20%, but 3% is the conservative default worth
+shipping first). `days_to_liquidate = position_shares / (0.03 * ADV_30d_shares)`.
+
+**Why**: this is one of the first questions any institutional allocator asks in due diligence —
+"if I need my money back, how fast can you actually get out without moving the market against
+yourself?" It's a different question from the cost model's slippage bps (which prices *impact*
+of a given trade) — this prices *time*, which matters independently (a redemption notice period,
+a risk-limit breach that needs unwinding fast, a fund closure). None of the existing analytics
+(cost model, stress testing) answer it today.
+
+**Data check, confirmed available**: `volume` is already a synced column in the Norgate feed/cache
+(`backend/app/data/norgate_feed.py`, `"Volume": "volume"`) — no new sync needed, unlike #4's GICS
+classifications which needed a new `--sync-classifications` mode.
+
+**Plan**: `analytics/liquidity.py::days_to_liquidate(weights, nav, bars_by_symbol, participation_rate=0.03, adv_window=30) -> dict[str, float]` —
+for each held symbol, compute trailing `adv_window`-day average `volume`, convert the position's
+dollar weight to a share count via NAV and the symbol's current price, divide by
+`participation_rate * ADV`. Surface as a new column in whatever per-position weight/holdings view
+exists (Portfolio Builder's sleeve view, or a new panel), plus a portfolio-level summary stat
+("worst single-name days-to-liquidate" and "% of NAV liquidatable within 5 days" are the two
+numbers a PM/allocator actually wants at a glance). Cheap: one rolling-mean per symbol, no
+optimizer or covariance work involved — a good candidate for the "quick, high-value" tier.
+
+## 12. Factor exposure drift monitoring
+
+**What**: track a sleeve's or blended portfolio's style/sector tilts *over time* across
+rebalances — not just the single point-in-time Brinson-Fachler snapshot (#4, shipped) or the
+single-period ex-ante risk figures, but a time series showing whether the book's actual exposures
+are holding steady or drifting away from what was pitched/expected.
+
+**Why**: "style drift" (a value manager quietly becoming a growth manager, a market-neutral book
+accumulating net beta) is one of the most common institutional red flags, and it's invisible in a
+single end-of-window backtest summary — it only shows up by looking at the *path*, not the
+endpoint. An allocator running ongoing due diligence on an existing manager checks this
+continuously; this terminal currently has no time-series exposure view at all, only end-of-window
+aggregates.
+
+**Plan**: reuse the sector weights already computed per rebalance day inside
+`brinson_fachler_over_time`'s inputs (`weights_history` + `sector_map`) rather than building a new
+data path — `analytics/attribution.py::sector_exposure_over_time(weights_history, sector_map) ->
+pd.DataFrame` (sector x day matrix of portfolio weight, cheap: a single `groupby(sector_of).sum()`
+per day, same vectorization pattern already used in `brinson_fachler_over_time`). For a factor
+(not just sector) view, correlate the sleeve's daily returns on a rolling window against a small
+basket of style-proxy ETFs/indices (see #13 below — the two ideas share the same "rolling
+correlation to a reference basket" machinery, worth building once and reusing). Surface as a
+stacked-area or line chart per sector/factor over the backtest window, flagging (visually, e.g. a
+threshold band) when a tilt moves outside some tolerance band from its start-of-window value.
+
+## 13. Correlation & crowding risk vs. known factor indices
+
+**What**: rolling correlation of a sleeve's (or blended portfolio's) daily returns against a small
+basket of known factor/style benchmarks — Momentum, Value, Quality, Low-Vol, Size — to answer "is
+this strategy actually doing something differentiated, or is it just a relabeled bet on a factor
+everyone already owns?"
+
+**Why**: this is the standard "crowding" question an allocator building a multi-manager book asks
+before adding a new sleeve — a manager with a great standalone Sharpe who turns out to be 0.9
+correlated with a widely-held factor index adds far less diversification value than the headline
+number suggests, and crowded factor trades are also the ones most prone to synchronized unwinds
+(the August 2007 quant crash is the canonical cautionary example). This terminal already computes
+correlation/R² against the *chosen benchmark* (`ex_post.py`'s `correlation`/`r_squared`, shipped)
+but nothing against a broader factor-index basket independent of whatever single benchmark a run
+happens to specify.
+
+**Plan**: a small hardcoded (initially) basket of proxy ETFs already coverable by the existing
+Norgate symbol sync — e.g. `MTUM` (momentum), `VLUE` (value), `QUAL` (quality), `USMV` (low-vol),
+`IWM`/`IWB` (size) — no new data source needed, same `compare_benchmark_symbols` mechanism
+`/backtest/run` etc. already has for arbitrary extra symbols. `analytics/crowding.py::factor_correlations(returns, factor_returns_frame, window=63) -> pd.DataFrame` —
+rolling (not just full-window point-estimate) correlation per factor, since a static full-window
+number can hide a strategy that only recently became crowded. Surface as a small correlation
+table (full-window) plus an optional rolling-correlation chart, in the same
+"Additional Benchmark Comparisons" family already in `BacktestResultPanel` rather than a wholly
+separate UI section.
+
+## 14. Formal tear sheet / PM letter export
+
+**What**: a one-click, print/PDF-ready export of the standard institutional performance
+tear sheet — the stat block (returns, Sharpe, IR, drawdown, the ex-post metrics already
+computed), the equity curve, the cost waterfall, sector attribution — bundled into a document a
+PM can actually hand to an LP or send in a quarterly letter, instead of only ever living in the
+interactive UI.
+
+**Why**: every institutional platform surveyed (Bloomberg PORT, Aladdin) treats a formatted,
+shareable report as a first-class deliverable, not an afterthought — the numbers this terminal
+already computes are institutional-grade, but they're currently only consumable by someone
+looking at the screen. LP reporting, board decks, and compliance recordkeeping all need a static,
+dated artifact, not a live dashboard.
+
+**Plan**: two viable approaches, worth deciding rather than defaulting silently:
+1. **Browser print stylesheet** — a `@media print` CSS pass on the existing result panels (hide
+   nav/controls, force light background, paginate sensibly) plus a "Print / Save as PDF" button
+   that calls `window.print()`. Zero new dependencies, works with data already on the page,
+   but limited layout control and no server-side archival copy.
+2. **Server-generated PDF** — a new `/reports/tear-sheet` endpoint that takes a backtest/blend
+   result and renders a fixed-layout PDF (e.g. via `weasyprint` rendering an HTML/Jinja template,
+   or a charting library that emits static images server-side for the equity curve). More work,
+   but produces an archivable file independent of the browser and a consistent look regardless of
+   what the live UI currently renders.
+Start with (1) as the fast, low-risk version; revisit (2) if a durable/archival copy becomes an
+actual requirement (which likely also means #15's blotter, below, since both want durable
+records).
+
+## 15. Trade blotter / audit trail persistence
+
+**What**: a durable, append-only record of every rebalance decision made — target weights
+computed, symbols/quantities implied, timestamp, which strategy/sleeve/portfolio produced it —
+persisted to disk/DB rather than existing only transiently in an API response.
+
+**Why**: two distinct needs converge here. First, compliance/audit: any real fund needs to be able
+to answer "what did the book look like on date X, and why" after the fact, not just reconstruct it
+by re-running a backtest (which assumes the code and data haven't changed since). Second, and now
+more urgent given the IBKR paper-trading connection that just shipped (`Add IBKR paper-trading
+connection, holdings-aware rebalancing, and Live Trading terminal`): live trading actually places
+orders with real (if paper) consequences, and currently has no persisted record separate from
+whatever IBKR's own account history shows — a post-mortem on "why did the live adapter do X on
+date Y" currently has nowhere durable to look on this side of the integration.
+
+**Plan**: extend the existing lightweight JSON-file persistence pattern this codebase already uses
+for the strategy/portfolio/weighting-script libraries (`backend/data/*.json` via
+`core/*_store.py`) rather than introducing a new database dependency — `core/blotter_store.py`
+append-only, one entry per rebalance decision: `{timestamp, source (backtest/live), strategy_id,
+portfolio_id, target_weights, implied_orders, nav_at_decision}`. Write a blotter entry from
+`BacktestEngine.run` when running in live mode (not backtest, to avoid bloating it with every
+historical backtest run — a `record_blotter: bool` flag) and from the live execution adapter
+(`live/execution.py` — the natural integration point for this, since it's the layer that already
+knows what orders it actually placed). Surface as a simple paginated table in a new
+`/live` blotter panel or Settings sub-page: date, source, symbol, target weight → resulting
+order. Read-only from the UI (no edit/delete — audit trails should not be mutable by design).
+
+## 16. Generalized (multi-factor) Treynor-Black active/passive combination — done (2026-07-29)
+
+**What**: combine a passive core holding (the benchmark layer) with *several* actively-managed
+sleeves at once, weighted by a closed-form solve over factor-adjusted alpha and residual risk —
+the generalized, multi-sleeve extension of the classical single-asset Treynor-Black model.
+Plain single-asset Treynor-Black breaks the moment there's more than one active sleeve (which is
+the normal case here, not the exception): it assumes sleeve residuals are uncorrelated, and it has
+no way to tell genuine stock-picking skill apart from an unhedged style tilt (a "high-alpha" L/S
+sleeve that's secretly just an unhedged small-cap momentum bet).
+
+**Why this is a better fit than plain Treynor-Black or Black-Litterman for this codebase
+specifically**: this terminal's alpha/beta architecture (`README.md`'s "Why" section) already
+maps the passive core onto the benchmark layer and each sleeve onto an active bet — no market-cap
+equilibrium workaround needed (Black-Litterman's approach, and the reason `black_litterman.py`
+needed the equal-weighting proxy in the first place). The generalized version's required pieces are
+mostly already shipped or straightforward extensions of what's shipped:
+- **Factor-adjusted alpha** (Step 1): regress each sleeve's returns on a factor basket instead of
+  reading `mu = returns_frame.mean()` at face value — the same proxy-ETF basket #13's crowding
+  check already fetches (Momentum/Value/Quality/Low-Vol/Size) is a reasonable starting factor set,
+  no new data source needed.
+- **Residual covariance `Σ_ε`** (Step 2): `analytics/ex_ante.py`'s Ledoit-Wolf shrinkage
+  covariance is already the right shape of estimator, just needs to run on regression residuals
+  instead of raw returns.
+- **Unconstrained active weights `w_A = Σ_ε⁻¹ α`** (Step 3): a straightforward `numpy.linalg.solve`
+  call, mechanically similar to what `mean_variance_weights` already does.
+- **Rescale to a tracking-error budget** (Step 4.1): `target_tracking_error` mode already does
+  conceptually the same rescaling step against forecasted TE.
+- **Neutralize aggregate active beta against the core allocation** (Step 4.2): new — `w_core = 1 -
+  Σ w_k * β_k` using each sleeve's factor-model market beta from Step 1.
+
+Handles the sleeve types Simple Treynor-Black can't: market-neutral L/S (β≈0, ignored cleanly
+since the formula only cares about α/residual risk), short-only equity (negative β but positive α
+still gets allocated correctly), and correlated active bets (two sleeves both stock-picking inside
+tech get the correlation-aware haircut `Σ_ε⁻¹` naturally applies, instead of over-concentrating).
+
+**Shipped**: `analytics/treynor_black.py` implements exactly this plan —
+`factor_adjusted_alpha(sleeve_returns, factor_returns) -> (alpha, betas, residuals)` (OLS per
+sleeve against the benchmark as the market factor plus `crowding.DEFAULT_FACTOR_PROXIES`),
+`residual_covariance(residuals) -> pd.DataFrame` (Ledoit-Wolf shrinkage reused from
+`ex_ante.py`), `optimal_active_weights(alpha, residual_cov, bounds, max_gross_leverage,
+target_tracking_error) -> pd.Series` (Steps 3-4.1, implemented as a thin wrapper over
+`optimizer.risk_budgeted_weights`), `core_allocation(active_weights, market_betas) -> float`
+(Step 4.2, reported as a diagnostic — there's no synthetic benchmark-holding slot in the sleeve
+weights dict to actually invest it in). Wired as a fifth `optimize_mode` (`"treynor_black"`) in
+`/risk/optimize`, replacing Black-Litterman (#2) entirely — not available for the walk-forward
+endpoint yet (same scope Black-Litterman had).
+
 ---
 
 ## Suggested sequencing
 
 | Tier | Items | Why here |
 |---|---|---|
-| Quick, high-value, low-risk | #7 (deeper ex-post metrics), #10 (consistency fixes), #8 (API tests + CI) | Mechanical, additive, no architecture change, meaningfully de-risks everything already shipped |
-| Medium build | #6 (effective breadth), #2 (Black-Litterman), #3 (Michaud resampling) | Extend the Fundamental Law / risk-budgeting work already in place, moderate new code |
-| Larger build, needs new data | #4 (GICS sync + Brinson-Fachler), #5 (factor risk model), #1 (stress testing) | Needs a new data sync (#4) or a materially new analytics module (#1, #5) |
-| Biggest, needs an external decision | #9 (live execution) | Blocked on choosing a broker/API before any code is worth writing |
+| Quick, high-value, low-risk | #7 (deeper ex-post metrics), #10 (consistency fixes), #8 (API tests + CI), #11 (days-to-liquidate) | Mechanical, additive, no architecture change, no new data sync needed |
+| Medium build | #6 (effective breadth), #2 (Black-Litterman), #3 (Michaud resampling), #13 (correlation & crowding) | Extend the Fundamental Law / risk-budgeting work already in place, moderate new code |
+| Larger build, needs new data | #4 (GICS sync + Brinson-Fachler), #5 (factor risk model), #1 (stress testing), #12 (factor drift monitoring) | Needs a new data sync (#4) or a materially new analytics module (#1, #5, #12) |
+| Reporting / durability, needs a product decision | #14 (tear sheet export), #15 (trade blotter) | Both are "make what's already computed durable/shareable" rather than new analytics — #15 is higher-urgency now that live IBKR trading exists |
+| Biggest, needs an external decision | #9 (live execution) | Mostly done — IBKR paper-trading connection now shipped (see ROADMAP.md); remaining gap is hardening, not the broker decision |
 
 Sources consulted: [Bloomberg PORT / Aladdin / BarraOne feature comparison](https://gitnux.org/best/institutional-portfolio-management-software/),
 [Brinson-Fachler attribution](https://www.neoxam.com/datahub/performance-attribution-brinson-fachler-method-explained/),

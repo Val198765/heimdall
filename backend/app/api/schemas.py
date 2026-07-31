@@ -6,8 +6,10 @@ from __future__ import annotations
 import pandas as pd
 from pydantic import BaseModel
 
-from app.analytics.attribution import brinson_fachler_over_time
+from app.analytics.attribution import brinson_fachler_over_time, sector_exposure_over_time
+from app.analytics.crowding import DEFAULT_FACTOR_PROXIES, factor_correlations
 from app.analytics.ex_post import compute_metrics
+from app.analytics.liquidity import DEFAULT_ADV_WINDOW_DAYS, DEFAULT_PARTICIPATION_RATE, days_to_liquidate
 from app.data.cache_feed import read_sector_map
 from app.data.feed import DataFeed, get_constituents_frame, get_eod_bars_bulk
 
@@ -18,6 +20,7 @@ class Metrics(BaseModel):
     active_return_annualized: float | None
     hit_rate: float | None
     max_drawdown: float | None
+    max_drawdown_duration_days: int | None = None
     ulcer_index: float | None = None
     sharpe: float | None
     benchmark_sharpe: float | None
@@ -35,6 +38,9 @@ class Metrics(BaseModel):
     appraisal_ratio: float | None = None
     correlation: float | None = None
     r_squared: float | None = None
+    treynor_ratio: float | None = None
+    m2_absolute: float | None = None
+    m2_alpha: float | None = None
 
 
 class CostTotals(BaseModel):
@@ -185,3 +191,76 @@ def compute_sector_attribution(
         weights_history, benchmark_weights_history, forward_returns, sector_map
     )
     return {sector: SectorAttribution(**effects) for sector, effects in totals.items()}
+
+
+def compute_sector_exposure_over_time(
+    weights_history: pd.DataFrame,
+) -> dict[str, dict[str, float]]:
+    """Portfolio sector weight per rebalance day, for style-drift monitoring -- see
+    `analytics/attribution.py::sector_exposure_over_time`. Unlike `compute_sector_attribution`,
+    doesn't require `universe_index` (no benchmark basket needed, just the portfolio's own
+    weights), so this works for a fixed-symbol-list run too. Returns `{}` when no classification
+    cache has been synced, same "not synced yet" fallback convention used elsewhere."""
+    if weights_history.empty:
+        return {}
+    sector_map = read_sector_map()
+    if not sector_map:
+        return {}
+    return sector_exposure_over_time(weights_history, sector_map)
+
+
+class LiquidityPoint(BaseModel):
+    symbol: str
+    weight: float
+    days_to_liquidate: float | None
+
+
+def compute_liquidity(
+    weights_history: pd.DataFrame,
+    nav: float,
+    bars_by_symbol: dict[str, pd.DataFrame],
+    participation_rate: float = DEFAULT_PARTICIPATION_RATE,
+    adv_window: int = DEFAULT_ADV_WINDOW_DAYS,
+) -> list[LiquidityPoint]:
+    """Days-to-liquidate for the portfolio's *final* (most recent) weights -- "if I needed to
+    exit this book today, how long would it take" is inherently an as-of-now question, not a
+    time series like sector exposure. See `analytics/liquidity.py`."""
+    if weights_history.empty or nav <= 0:
+        return []
+    final_weights = weights_history.iloc[-1].to_dict()
+    dtl = days_to_liquidate(final_weights, nav, bars_by_symbol, participation_rate, adv_window)
+    return [
+        LiquidityPoint(symbol=symbol, weight=weight, days_to_liquidate=dtl.get(symbol))
+        for symbol, weight in final_weights.items()
+        if weight != 0
+    ]
+
+
+class FactorCorrelationPoint(BaseModel):
+    date: str
+    value: float
+
+
+class FactorCorrelation(BaseModel):
+    symbol: str
+    factor_name: str
+    correlation: float | None
+    rolling_correlation: list[FactorCorrelationPoint]
+
+
+def compute_factor_correlations(
+    feed: DataFeed, net_returns: pd.Series, proxies: dict[str, str] | None = None
+) -> list[FactorCorrelation]:
+    """Crowding check: correlation of the strategy's realized net returns against a basket of
+    factor/style proxy ETFs. See `analytics/crowding.py`."""
+    proxies = proxies if proxies is not None else DEFAULT_FACTOR_PROXIES
+    results = factor_correlations(feed, net_returns, proxies)
+    return [
+        FactorCorrelation(
+            symbol=r["symbol"],
+            factor_name=r["factor_name"],
+            correlation=r["correlation"],
+            rolling_correlation=[FactorCorrelationPoint(**p) for p in r["rolling_correlation"]],
+        )
+        for r in results
+    ]

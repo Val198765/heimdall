@@ -9,13 +9,13 @@ no combo/options support. Just what a daily MOC rebalance needs.
 
 from __future__ import annotations
 
-import random
 from dataclasses import dataclass
 
 from ib_async import IB, Order, Stock, Trade
 from ib_async.objects import UNSET_DOUBLE
 
 from app.core.config import settings
+from app.live import client_id_pool
 
 # Ports IBKR reserves for paper accounts (IB Gateway and TWS respectively). Anything else --
 # notably 4001/7496, the live-account ports -- is refused by the paper-only guard in
@@ -63,18 +63,30 @@ class IBKRClient:
         # request here (account read, preview, submit) opens and closes its own short-lived
         # connection, and the UI polls account/orders on a timer while a preview/submit may be
         # in flight at the same moment, a fixed clientId collides with itself ("clientId already
-        # in use") under any real concurrency. A fresh random id per connection sidesteps this
-        # without needing to serialize requests through a shared connection. `settings
-        # .ibkr_client_id` is still honored when a caller explicitly passes `client_id`.
-        self.client_id = client_id if client_id is not None else random.randint(1000, 9999)
+        # in use") under any real concurrency. Checking one out of a small reusable pool (see
+        # `client_id_pool.py`) sidesteps that collision without needing to serialize requests
+        # through a shared connection, while keeping IB Gateway's connected-clients list bounded
+        # instead of growing by one for every request the session ever makes. An explicitly
+        # passed `client_id` bypasses the pool entirely (e.g. a caller that wants a fixed id).
+        self._pooled = client_id is None
+        self.client_id = client_id if client_id is not None else client_id_pool.acquire()
         self.ib = IB()
 
     def __enter__(self) -> "IBKRClient":
-        self.ib.connect(self.host, self.port, clientId=self.client_id)
+        try:
+            self.ib.connect(self.host, self.port, clientId=self.client_id)
+        except Exception:
+            if self._pooled:
+                client_id_pool.release(self.client_id)
+            raise
         return self
 
     def __exit__(self, *exc_info: object) -> None:
-        self.ib.disconnect()
+        try:
+            self.ib.disconnect()
+        finally:
+            if self._pooled:
+                client_id_pool.release(self.client_id)
 
     def get_account_snapshot(self) -> AccountSnapshot:
         values = {av.tag: av.value for av in self.ib.accountSummary() if av.currency in ("", "USD")}

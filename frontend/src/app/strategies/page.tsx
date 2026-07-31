@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { apiDelete, apiGet, apiPost } from "@/lib/api";
+import { apiDelete, apiGet, apiPost, downloadFile } from "@/lib/api";
 import { BacktestResultPanel, type BacktestResultShape } from "../components/BacktestResultPanel";
 import { CodeEditor } from "../components/CodeEditor";
 import type { SavedStrategy } from "../components/StrategyPicker";
@@ -93,26 +93,28 @@ export default function StrategiesPage() {
     }
   };
 
+  const buildBacktestRequest = () => ({
+    code,
+    symbols: universeMode === "symbols" ? symbols.split(",").map((s) => s.trim()).filter(Boolean) : null,
+    universe_index: universeMode === "index" ? universeIndex : null,
+    benchmark_symbol: benchmark,
+    start,
+    end,
+    whole_shares: wholeShares,
+    min_cash_pct: minCashPct / 100,
+    max_gross_leverage: maxGrossLeverage,
+    lookback_days: lookbackDays,
+    compare_benchmark_symbols: compareBenchmarks.split(",").map((s) => s.trim()).filter(Boolean),
+    enforce_membership_eligibility: universeMode === "index" ? enforceMembershipEligibility : false,
+  });
+
   const runBacktest = async () => {
     setBacktestRunning(true);
     setBacktestResult(null);
     setBacktestProgress(null);
     setOutputMode("backtest");
     try {
-      const { job_id } = await apiPost<{ job_id: string }>("/backtest/run/start", {
-        code,
-        symbols: universeMode === "symbols" ? symbols.split(",").map((s) => s.trim()).filter(Boolean) : null,
-        universe_index: universeMode === "index" ? universeIndex : null,
-        benchmark_symbol: benchmark,
-        start,
-        end,
-        whole_shares: wholeShares,
-        min_cash_pct: minCashPct / 100,
-        max_gross_leverage: maxGrossLeverage,
-        lookback_days: lookbackDays,
-        compare_benchmark_symbols: compareBenchmarks.split(",").map((s) => s.trim()).filter(Boolean),
-        enforce_membership_eligibility: universeMode === "index" ? enforceMembershipEligibility : false,
-      });
+      const { job_id } = await apiPost<{ job_id: string }>("/backtest/run/start", buildBacktestRequest());
 
       // Poll the job instead of holding one long request open -- a full S&P 500 daily-rebalance
       // run can take a while, and this way the UI can show real per-day progress.
@@ -194,6 +196,16 @@ export default function StrategiesPage() {
         <div className="panel p-3">
           <div className="panel-label mb-2">Code</div>
           <CodeEditor value={code} onChange={setCode} height={320} />
+
+          <p className="mt-2 text-[10.5px] leading-snug" style={{ color: "var(--text-muted)" }}>
+            Tip: <code className="tabular">on_rebalance</code> runs once per symbol per rebalance
+            day, in plain interpreted Python -- the engine can&apos;t vectorize your own loop body
+            for you. Chained pandas calls per symbol (e.g.{" "}
+            <code className="tabular">.tail().pct_change().dropna().std()</code>) measured 15-45x
+            slower than the same calculation done with a couple of{" "}
+            <code className="tabular">.iloc[scalar]</code> lookups or raw numpy, at the same
+            universe size. Worth rewriting a hot per-symbol loop this way if a backtest feels slow.
+          </p>
 
           <div className="mt-3 border-t pt-3" style={{ borderColor: "var(--border)" }}>
             <div className="mb-2 flex gap-2">
@@ -424,7 +436,12 @@ export default function StrategiesPage() {
 
           {outputMode === "backtest" && (
             <div className="max-h-[36rem] overflow-auto">
-              <BacktestResultPanel result={backtestResult} benchmarkLabel={`Benchmark (${benchmark})`} />
+              <BacktestResultPanel
+                result={backtestResult}
+                benchmarkLabel={`Benchmark (${benchmark})`}
+                onExportPdf={() => downloadFile("/backtest/run/report/pdf", buildBacktestRequest(), "tear_sheet.pdf")}
+                onExportExcel={() => downloadFile("/backtest/run/report/excel", buildBacktestRequest(), "tear_sheet.xlsx")}
+              />
             </div>
           )}
         </div>

@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { apiDelete, apiGet, apiPost } from "@/lib/api";
+import { apiDelete, apiGet, apiPost, downloadFile } from "@/lib/api";
 import { AllocationDial } from "../components/AllocationDial";
 import {
   BacktestResultPanel,
@@ -19,6 +19,8 @@ import { UniversePicker } from "../components/UniversePicker";
 
 const SLEEVE_COLORS = ["#3987e5", "#199e70", "#c98500", "#d55181", "#9085e9", "#e66767"];
 
+type LayerType = "beta" | "alpha";
+
 type Sleeve = {
   id: string;
   name: string;
@@ -28,6 +30,7 @@ type Sleeve = {
   code: string;
   weight: number;
   enforceMembershipEligibility: boolean;
+  layerType: LayerType;
 };
 
 const DEFAULT_SLEEVES: Sleeve[] = [
@@ -44,6 +47,7 @@ const DEFAULT_SLEEVES: Sleeve[] = [
 `,
     weight: 0.5,
     enforceMembershipEligibility: false,
+    layerType: "alpha",
   },
   {
     id: "2",
@@ -56,6 +60,7 @@ const DEFAULT_SLEEVES: Sleeve[] = [
 `,
     weight: 0.3,
     enforceMembershipEligibility: false,
+    layerType: "alpha",
   },
 ];
 
@@ -66,6 +71,7 @@ type SavedPortfolioSleeve = {
   universe_index: string | null;
   weight: number;
   enforce_membership_eligibility?: boolean;
+  layer_type?: LayerType;
 };
 
 type SavedPortfolio = {
@@ -113,6 +119,16 @@ function toBacktestResultShape(result: BlendResponse): BacktestResultShape {
   };
 }
 
+type BlendJobStatus = {
+  status: "running" | "done" | "error";
+  completed: number;
+  total: number;
+  result: BlendResponse | null;
+  error: string | null;
+};
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 export default function PortfolioPage() {
   const [sleeves, setSleeves] = useState<Sleeve[]>(DEFAULT_SLEEVES);
   const [benchmark, setBenchmark] = useState("SPY");
@@ -120,6 +136,7 @@ export default function PortfolioPage() {
   const [start, setStart] = useState("2024-08-01");
   const [end, setEnd] = useState("2024-09-15");
   const [running, setRunning] = useState(false);
+  const [progress, setProgress] = useState<{ completed: number; total: number } | null>(null);
   const [result, setResult] = useState<BlendResponse | null>(null);
 
   const [portfolioName, setPortfolioName] = useState("");
@@ -149,6 +166,7 @@ export default function PortfolioPage() {
           universe_index: s.mode === "index" ? s.universeIndex : null,
           weight: s.weight,
           enforce_membership_eligibility: s.mode === "index" ? s.enforceMembershipEligibility : false,
+          layer_type: s.layerType,
         })),
       });
       setSaveStatus("saved");
@@ -170,6 +188,7 @@ export default function PortfolioPage() {
         code: s.code,
         weight: s.weight,
         enforceMembershipEligibility: s.enforce_membership_eligibility ?? false,
+        layerType: s.layer_type ?? "alpha",
       }))
     );
     setBenchmark(p.benchmark_symbol);
@@ -185,6 +204,19 @@ export default function PortfolioPage() {
     setSleeves((prev) => prev.map((s) => (s.id === id ? { ...s, ...patch } : s)));
   };
 
+  // At most one sleeve can be the beta (market/passive core) layer -- marking one as beta
+  // silently clears any other sleeve currently marked beta, mirroring the backend's
+  // one-beta-max validator so the UI can never build a payload the server would reject.
+  const setSleeveLayerType = (id: string, layerType: LayerType) => {
+    setSleeves((prev) =>
+      prev.map((s) => {
+        if (s.id === id) return { ...s, layerType };
+        if (layerType === "beta" && s.layerType === "beta") return { ...s, layerType: "alpha" };
+        return s;
+      })
+    );
+  };
+
   const addCustomSleeve = () => {
     setSleeves((prev) => [
       ...prev,
@@ -197,6 +229,7 @@ export default function PortfolioPage() {
         code: `def on_rebalance(snapshot):\n    return {"SPY": 1.0}\n`,
         weight: 0.2,
         enforceMembershipEligibility: false,
+        layerType: "alpha",
       },
     ]);
   };
@@ -216,6 +249,7 @@ export default function PortfolioPage() {
           code: strategy.code,
           weight: 0.2,
           enforceMembershipEligibility: false,
+          layerType: "alpha",
         },
       ];
     });
@@ -225,24 +259,54 @@ export default function PortfolioPage() {
     setSleeves((prev) => prev.filter((s) => s.id !== id));
   };
 
+  const buildBlendRequest = () => ({
+    sleeves: sleeves.map((s) => ({
+      name: s.name,
+      code: s.code,
+      symbols: s.mode === "symbols" ? s.symbols.split(",").map((x) => x.trim()).filter(Boolean) : null,
+      universe_index: s.mode === "index" ? s.universeIndex : null,
+      weight: s.weight,
+      enforce_membership_eligibility: s.mode === "index" ? s.enforceMembershipEligibility : false,
+    })),
+    benchmark_symbol: benchmark,
+    start,
+    end,
+    compare_benchmark_symbols: compareBenchmarks.split(",").map((s) => s.trim()).filter(Boolean),
+  });
+
   const run = async () => {
     setRunning(true);
+    setProgress(null);
     try {
-      const res = await apiPost<BlendResponse>("/portfolio/backtest", {
-        sleeves: sleeves.map((s) => ({
-          name: s.name,
-          code: s.code,
-          symbols: s.mode === "symbols" ? s.symbols.split(",").map((x) => x.trim()).filter(Boolean) : null,
-          universe_index: s.mode === "index" ? s.universeIndex : null,
-          weight: s.weight,
-          enforce_membership_eligibility: s.mode === "index" ? s.enforceMembershipEligibility : false,
-        })),
-        benchmark_symbol: benchmark,
-        start,
-        end,
-        compare_benchmark_symbols: compareBenchmarks.split(",").map((s) => s.trim()).filter(Boolean),
-      });
-      setResult(res);
+      const { job_id } = await apiPost<{ job_id: string }>("/portfolio/backtest/start", buildBlendRequest());
+
+      // Poll the job instead of holding one long request open -- a multi-sleeve blend is often
+      // slower than a single strategy backtest (sum of every sleeve's own cost, run
+      // sequentially), so this shows real per-sleeve progress instead of a silent wait.
+      for (;;) {
+        const status = await apiGet<BlendJobStatus>(`/portfolio/backtest/${job_id}`);
+        if (status.status === "running") {
+          setProgress({ completed: status.completed, total: status.total });
+          await sleep(400);
+          continue;
+        }
+        if (status.status === "done" && status.result) {
+          setResult(status.result);
+        } else {
+          setResult({
+            ok: false,
+            capital_allocation_leverage: 0,
+            series: [],
+            sleeve_series: {},
+            gross_metrics: null,
+            net_metrics: null,
+            cost_totals: null,
+            leverage_series: [],
+            error: status.error ?? "Blend failed.",
+          });
+        }
+        break;
+      }
     } catch (e) {
       setResult({
         ok: false,
@@ -257,6 +321,7 @@ export default function PortfolioPage() {
       });
     } finally {
       setRunning(false);
+      setProgress(null);
     }
   };
 
@@ -289,8 +354,12 @@ export default function PortfolioPage() {
             </div>
           </div>
 
-          <div className="grid gap-3">
-            {sleeves.map((sleeve, i) => (
+          {(() => {
+            const indexed = sleeves.map((sleeve, i) => ({ sleeve, i }));
+            const betaRows = indexed.filter((r) => r.sleeve.layerType === "beta");
+            const alphaRows = indexed.filter((r) => r.sleeve.layerType === "alpha");
+
+            const renderRow = ({ sleeve, i }: { sleeve: Sleeve; i: number }) => (
               <div
                 key={sleeve.id}
                 className="grid grid-cols-[160px_1fr_auto] items-center gap-3 border-t pt-3 first:border-t-0 first:pt-0"
@@ -306,11 +375,34 @@ export default function PortfolioPage() {
                   onChange={(v) => updateSleeve(sleeve.id, { weight: v })}
                 />
                 <div className="grid gap-1.5">
-                  <input
-                    className="input"
-                    value={sleeve.name}
-                    onChange={(e) => updateSleeve(sleeve.id, { name: e.target.value })}
-                  />
+                  <div className="flex items-center gap-2">
+                    <input
+                      className="input flex-1"
+                      value={sleeve.name}
+                      onChange={(e) => updateSleeve(sleeve.id, { name: e.target.value })}
+                    />
+                    <div className="flex overflow-hidden rounded" style={{ border: "1px solid var(--border)" }}>
+                      {(["beta", "alpha"] as LayerType[]).map((lt) => (
+                        <button
+                          key={lt}
+                          type="button"
+                          onClick={() => setSleeveLayerType(sleeve.id, lt)}
+                          className="px-2 py-1 text-[10.5px] font-medium uppercase tracking-wide"
+                          style={{
+                            background: sleeve.layerType === lt ? "var(--series-1)" : "var(--panel-raised)",
+                            color: sleeve.layerType === lt ? "var(--plane)" : "var(--text-secondary)",
+                          }}
+                          title={
+                            lt === "beta"
+                              ? "Market/passive core -- at most one sleeve can be the beta layer"
+                              : "An active bet -- any number of alpha layers"
+                          }
+                        >
+                          {lt}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                   {sleeve.mode === "symbols" ? (
                     <SymbolTypeahead
                       value={sleeve.symbols}
@@ -352,8 +444,27 @@ export default function PortfolioPage() {
                   Remove
                 </button>
               </div>
-            ))}
-          </div>
+            );
+
+            return (
+              <>
+                <div className="panel-label mb-2" style={{ color: "var(--text-muted)" }}>
+                  Beta Layer (market core -- at most one)
+                </div>
+                {betaRows.length > 0 ? (
+                  <div className="grid gap-3">{betaRows.map(renderRow)}</div>
+                ) : (
+                  <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    No beta layer set -- mark a sleeve &quot;beta&quot; below to designate the passive core.
+                  </p>
+                )}
+                <div className="panel-label mb-2 mt-4" style={{ color: "var(--text-muted)" }}>
+                  Alpha Layers
+                </div>
+                <div className="grid gap-3">{alphaRows.map(renderRow)}</div>
+              </>
+            );
+          })()}
 
           <button
             onClick={addCustomSleeve}
@@ -395,6 +506,24 @@ export default function PortfolioPage() {
           <button onClick={run} disabled={running} className="btn-primary mt-3">
             {running ? "Running…" : "Run blend"}
           </button>
+          {running && (
+            <div className="mt-2">
+              <div className="h-1.5 w-full overflow-hidden rounded-full" style={{ background: "var(--panel-raised)" }}>
+                <div
+                  className="h-full rounded-full transition-all"
+                  style={{
+                    background: "var(--series-1)",
+                    width: progress && progress.total > 0 ? `${Math.min(100, (progress.completed / progress.total) * 100)}%` : "8%",
+                  }}
+                />
+              </div>
+              <p className="mt-1 text-[11px] tabular" style={{ color: "var(--text-muted)" }}>
+                {progress && progress.total > 0
+                  ? `Sleeve ${progress.completed} of ${progress.total} (${Math.round((progress.completed / progress.total) * 100)}%)`
+                  : "Starting…"}
+              </p>
+            </div>
+          )}
 
           <div className="mt-4 border-t pt-3" style={{ borderColor: "var(--border)" }}>
             <div className="panel-label mb-2">Save this blend</div>
@@ -459,7 +588,12 @@ export default function PortfolioPage() {
 
       {result?.ok && (
         <div className="panel mt-4 p-4">
-          <BacktestResultPanel result={toBacktestResultShape(result)} benchmarkLabel={`Benchmark (${benchmark})`} />
+          <BacktestResultPanel
+            result={toBacktestResultShape(result)}
+            benchmarkLabel={`Benchmark (${benchmark})`}
+            onExportPdf={() => downloadFile("/portfolio/backtest/report/pdf", buildBlendRequest(), "tear_sheet.pdf")}
+            onExportExcel={() => downloadFile("/portfolio/backtest/report/excel", buildBlendRequest(), "tear_sheet.xlsx")}
+          />
         </div>
       )}
     </div>

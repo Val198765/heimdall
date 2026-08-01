@@ -36,8 +36,10 @@ from app.api.schemas import (
     BenchmarkComparison,
     CostTotals,
     LeveragePoint,
+    MarginLedgerPoint,
     Metrics,
     build_leverage_series,
+    build_margin_ledger_series,
     compute_benchmark_comparisons,
 )
 from app.core.jobs import create_job, get_job, run_in_background
@@ -50,6 +52,8 @@ from app.engine.exposure import scale_to_investable_fraction
 from app.engine.runner import StrategyRunError
 from app.engine.sleeves import (
     SleeveSpec,
+    apply_pooled_costs_to_blended_ledger,
+    blend_sleeve_margin_ledgers,
     blend_sleeves,
     blended_weights_history,
     compute_sleeve_returns,
@@ -57,7 +61,7 @@ from app.engine.sleeves import (
     sleeve_returns_frame,
 )
 from app.engine.weighting import VALID_OPTIMIZE_MODES, solve_sleeve_weights
-from app.reporting.tear_sheet import TearSheetData, render_excel, render_pdf
+from app.reporting.tear_sheet import TearSheetData, build_run_params, render_excel, render_pdf
 
 router = APIRouter(prefix="/risk", tags=["risk"])
 
@@ -79,6 +83,11 @@ class SleeveBoundsInput(BaseModel):
     # beta-neutralizing core allocation instead of the (meaningless, for a benchmark-identical
     # sleeve) active-weight solve. See engine/weighting.py::solve_sleeve_weights.
     layer_type: str = "alpha"
+    # Sleeve-level opt-in for the fund's revolver -- only takes effect when the optimizer's
+    # `cost_model.allow_revolver` is also True; a fund-level `False` always overrides this
+    # regardless of what any sleeve sets. Only matters in `margin_mode="reg_t"` -- see
+    # `engine/sleeves.py::blend_sleeve_margin_ledgers`.
+    allow_revolver: bool = True
 
     @model_validator(mode="after")
     def _exactly_one_universe_source(self) -> "SleeveBoundsInput":
@@ -231,6 +240,7 @@ class OptimizeResponse(BaseModel):
     net_metrics: Metrics | None = None
     cost_totals: CostTotals | None = None
     leverage_series: list[LeveragePoint] = []
+    margin_ledger_series: list[MarginLedgerPoint] = []
     frontier: list[FrontierPoint] = []
     additional_benchmarks: list[BenchmarkComparison] = []
     stress_tests: list[StressTestResult] = []
@@ -302,18 +312,19 @@ def _factor_returns_frame(
 def _optimize_portfolio(
     request: OptimizeRequest, progress_cb: Callable[[int, int], None] | None = None
 ) -> OptimizeResponse:
-    response, _sleeve_results, _weights, _data_cache = _optimize_portfolio_internal(request, progress_cb)
+    response, _sleeve_results, _weights, _data_cache, _margin = _optimize_portfolio_internal(request, progress_cb)
     return response
 
 
 def _optimize_portfolio_internal(
     request: OptimizeRequest, progress_cb: Callable[[int, int], None] | None = None
-) -> tuple[OptimizeResponse, dict | None, pd.Series | None, dict | None]:
+) -> tuple[OptimizeResponse, dict | None, pd.Series | None, dict | None, dict]:
     """Same computation `_optimize_portfolio` does, but also hands back the per-sleeve
-    `BacktestResult`s, the solved weights, and the `data_cache` -- the report endpoints need
-    `weights_history`/price bars beyond what the JSON response carries."""
+    `BacktestResult`s, the solved weights, the `data_cache`, and (in `margin_mode="reg_t"`) the
+    margin ledger -- the report endpoints need `weights_history`/price bars/the ledger beyond
+    what the JSON response carries."""
     if not request.sleeves:
-        return OptimizeResponse(ok=False, error="Add at least one sleeve."), None, None, None
+        return OptimizeResponse(ok=False, error="Add at least one sleeve."), None, None, None, {"ledger": None, "events": []}
 
     settings = load_settings()
     data_cache: dict = {}
@@ -323,7 +334,7 @@ def _optimize_portfolio_internal(
             [
                 SleeveSpec(
                     s.name, s.code, s.symbols, s.universe_index, s.lookback_days,
-                    s.enforce_membership_eligibility,
+                    s.enforce_membership_eligibility, s.allow_revolver,
                 )
                 for s in request.sleeves
             ],
@@ -337,9 +348,9 @@ def _optimize_portfolio_internal(
             parallel=request.parallel_sleeves,
         )
     except StrategyRunError as exc:
-        return OptimizeResponse(ok=False, error=str(exc)), None, None, None
+        return OptimizeResponse(ok=False, error=str(exc)), None, None, None, {"ledger": None, "events": []}
     except Exception as exc:  # noqa: BLE001 - surface engine/data errors to the caller
-        return OptimizeResponse(ok=False, error=str(exc)), None, None, None
+        return OptimizeResponse(ok=False, error=str(exc)), None, None, None, {"ledger": None, "events": []}
 
     returns_frame = sleeve_returns_frame(sleeve_results)
     mu = returns_frame.mean()
@@ -351,7 +362,7 @@ def _optimize_portfolio_internal(
             OptimizeResponse(
                 ok=False, error=f"Unknown covariance_model: {request.covariance_model!r}"
             ),
-            None, None, None,
+            None, None, None, {"ledger": None, "events": []},
         )
 
     # Ex-ante risk model used for the risk-budgeted mode and for the ex-ante TE/VaR reported
@@ -381,11 +392,11 @@ def _optimize_portfolio_internal(
 
     mode = request.optimize_mode
     if mode not in VALID_OPTIMIZE_MODES:
-        return OptimizeResponse(ok=False, error=f"Unknown optimize_mode: {mode!r}"), None, None, None
+        return OptimizeResponse(ok=False, error=f"Unknown optimize_mode: {mode!r}"), None, None, None, {"ledger": None, "events": []}
     if mode == "custom" and not request.weighting_code:
         return (
             OptimizeResponse(ok=False, error="optimize_mode 'custom' requires `weighting_code`."),
-            None, None, None,
+            None, None, None, {"ledger": None, "events": []},
         )
 
     # Treynor-Black: regress sleeve returns on the benchmark (market factor) plus a style-proxy
@@ -408,7 +419,7 @@ def _optimize_portfolio_internal(
                         f"{len(beta_sleeve_names)} ({', '.join(sorted(beta_sleeve_names))})."
                     ),
                 ),
-                None, None, None,
+                None, None, None, {"ledger": None, "events": []},
             )
         proxies = request.factor_proxies if request.factor_proxies is not None else DEFAULT_FACTOR_PROXIES
         factor_returns = _factor_returns_frame(benchmark_returns, proxies, returns_frame.index)
@@ -427,7 +438,7 @@ def _optimize_portfolio_internal(
             beta_sleeve_names=beta_sleeve_names,
         )
     except StrategyRunError as exc:
-        return OptimizeResponse(ok=False, error=str(exc)), None, None, None
+        return OptimizeResponse(ok=False, error=str(exc)), None, None, None, {"ledger": None, "events": []}
 
     if mode == "treynor_black":
         # Must match what `solve_sleeve_weights` used internally to set the beta sleeve's own
@@ -542,14 +553,36 @@ def _optimize_portfolio_internal(
         ]
 
     cost_model = request.cost_model or default_cost_model(settings)
+    margin_ledger_df = None
+    margin_events: list[dict] = []
     short_borrow_bps_series = effective_short_borrow_bps(
         blended_weights_history(sleeve_results, weights), cost_model
     )
-    net_returns, nav, revolver_draw, cost_totals = apply_cost_model(
-        blended_gross, blended_turnover, blended_leverage, cost_model,
-        long_exposure=blended_long, short_exposure=blended_short,
-        short_borrow_bps_series=short_borrow_bps_series,
-    )
+    if cost_model.margin_mode == "reg_t":
+        # Per-sleeve revolver eligibility (fund-level `allow_revolver=False` always overrides a
+        # sleeve's own opt-in) means financing/liquidation has to be resolved per sleeve, before
+        # the blend -- see `blend_sleeve_margin_ledgers`. Calling `apply_cost_model` directly on
+        # the blended totals here would re-dispatch into the reg_t ledger a second time against
+        # already-liquidated exposure, so the pooled trading-cost tail is applied separately via
+        # `apply_pooled_costs_to_blended_ledger` instead -- same pattern as Portfolio Builder.
+        sleeve_allow_revolver = {s.name: s.allow_revolver for s in request.sleeves}
+        blended_gross, blended_long, blended_short, margin_ledger_df, margin_events = (
+            blend_sleeve_margin_ledgers(
+                sleeve_results, weights, sleeve_allow_revolver, cost_model, request.min_cash_pct
+            )
+        )
+        net_returns, nav, cost_totals = apply_pooled_costs_to_blended_ledger(
+            blended_gross, blended_turnover, blended_long, blended_short,
+            margin_ledger_df, margin_events, cost_model, short_borrow_bps_series,
+        )
+        revolver_draw = margin_ledger_df["margin_debit_balance"] + margin_ledger_df["revolver_balance"]
+        blended_leverage = blended_long + blended_short
+    else:
+        net_returns, nav, revolver_draw, cost_totals, _ledger_extra = apply_cost_model(
+            blended_gross, blended_turnover, blended_leverage, cost_model,
+            long_exposure=blended_long, short_exposure=blended_short,
+            short_borrow_bps_series=short_borrow_bps_series,
+        )
 
     gross_cum = (1 + blended_gross).cumprod() - 1
     net_cum = (1 + net_returns).cumprod() - 1
@@ -600,6 +633,7 @@ def _optimize_portfolio_internal(
         net_metrics=net_metrics,
         cost_totals=CostTotals(**cost_totals),
         leverage_series=build_leverage_series(nav, blended_leverage, revolver_draw),
+        margin_ledger_series=build_margin_ledger_series(margin_ledger_df),
         frontier=[
             FrontierPoint(
                 risk_aversion=p["risk_aversion"],
@@ -614,7 +648,7 @@ def _optimize_portfolio_internal(
         treynor_black=treynor_black_diagnostics,
         treynor_black_core_weight=treynor_black_core_weight,
     )
-    return response, sleeve_results, weights, data_cache
+    return response, sleeve_results, weights, data_cache, {"ledger": margin_ledger_df, "events": margin_events}
 
 
 @router.post("/optimize", response_model=OptimizeResponse)
@@ -662,7 +696,8 @@ def get_optimize_status(job_id: str) -> OptimizeJobStatus:
 
 
 def _build_tear_sheet_data(
-    request: OptimizeRequest, response: OptimizeResponse, sleeve_results: dict, weights: pd.Series, data_cache: dict
+    request: OptimizeRequest, response: OptimizeResponse, sleeve_results: dict, weights: pd.Series, data_cache: dict,
+    margin: dict | None = None,
 ) -> TearSheetData:
     blended_gross, _turnover, _leverage, _long, _short = blend_sleeves(sleeve_results, weights)
     benchmark_returns = next(iter(sleeve_results.values())).benchmark_returns.reindex(blended_gross.index).fillna(0)
@@ -674,6 +709,8 @@ def _build_tear_sheet_data(
     if len(net_cum) > 0:
         net_returns.iloc[0] = net_cum.iloc[0]
 
+    margin = margin or {}
+    cost_model = request.cost_model or default_cost_model(load_settings())
     return TearSheetData(
         name=f"Optimized Portfolio ({response.mode})",
         benchmark_label=request.benchmark_symbol,
@@ -687,15 +724,18 @@ def _build_tear_sheet_data(
         cost_totals=response.cost_totals.model_dump() if response.cost_totals else None,
         weights_history=blended_weights_history(sleeve_results, weights),
         bars_by_symbol=merged_bars_by_symbol(data_cache),
+        margin_ledger=margin.get("ledger"),
+        margin_events=margin.get("events") or [],
+        run_params=build_run_params(cost_model, request.min_cash_pct, request.max_gross_leverage),
     )
 
 
 @router.post("/optimize/report/pdf")
 def export_optimize_report_pdf(request: OptimizeRequest) -> Response:
-    response, sleeve_results, weights, data_cache = _optimize_portfolio_internal(request)
+    response, sleeve_results, weights, data_cache, margin = _optimize_portfolio_internal(request)
     if not response.ok or sleeve_results is None:
         raise HTTPException(status_code=400, detail=response.error or "Optimization failed.")
-    pdf_bytes = render_pdf(_build_tear_sheet_data(request, response, sleeve_results, weights, data_cache))
+    pdf_bytes = render_pdf(_build_tear_sheet_data(request, response, sleeve_results, weights, data_cache, margin))
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
@@ -705,10 +745,10 @@ def export_optimize_report_pdf(request: OptimizeRequest) -> Response:
 
 @router.post("/optimize/report/excel")
 def export_optimize_report_excel(request: OptimizeRequest) -> Response:
-    response, sleeve_results, weights, data_cache = _optimize_portfolio_internal(request)
+    response, sleeve_results, weights, data_cache, margin = _optimize_portfolio_internal(request)
     if not response.ok or sleeve_results is None:
         raise HTTPException(status_code=400, detail=response.error or "Optimization failed.")
-    xlsx_bytes = render_excel(_build_tear_sheet_data(request, response, sleeve_results, weights, data_cache))
+    xlsx_bytes = render_excel(_build_tear_sheet_data(request, response, sleeve_results, weights, data_cache, margin))
     return Response(
         content=xlsx_bytes,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",

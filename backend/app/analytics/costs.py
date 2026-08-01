@@ -131,6 +131,17 @@ class CostModel(BaseModel):
     """FINRA Rule 4210 maintenance margin minimum for a short position: account equity must
     stay >= 30% of the position's market value, or it's subject to a margin call."""
 
+    allow_revolver: bool = False
+    """Fund-level switch for an external revolving credit line used to fund financing needs
+    beyond what standard Reg T broker margin can support. Default `False`: Reg T's actual
+    enforcement behavior is the compliant default (a maintenance breach with no revolver
+    triggers a real margin call and forced liquidation in `engine/margin_ledger.py`), and the
+    revolver is opt-in leverage a fund chooses to draw on instead. Only takes effect in
+    `margin_mode="reg_t"` -- "institutional" mode has no maintenance ceiling to breach in the
+    first place. When blending sleeves, this is a hard override: `False` here disables the
+    revolver for every sleeve regardless of each sleeve's own `SleeveInput.allow_revolver`;
+    `True` only enables it for sleeves that also opt in -- see `engine/sleeves.py`."""
+
     @property
     def trading_cost_bps(self) -> float:
         return self.commission_bps + self.slippage_bps

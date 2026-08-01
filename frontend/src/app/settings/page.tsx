@@ -26,6 +26,7 @@ type EngineSettings = {
   reg_t_initial_margin_short: number;
   reg_t_maintenance_margin_long: number;
   reg_t_maintenance_margin_short: number;
+  allow_revolver: boolean;
 };
 
 type DataCoverage = {
@@ -59,6 +60,14 @@ export default function SettingsPage() {
 
   const update = <K extends keyof EngineSettings>(key: K, value: EngineSettings[K]) => {
     setSettings({ ...settings, [key]: value });
+  };
+
+  // Reg T margin percentages are meaningful only within a sane range -- guards against a typo
+  // (e.g. "10" instead of "50") silently saving as a materially wrong regulatory floor.
+  const clampPct = (raw: string): number => {
+    const pct = parseFloat(raw);
+    if (Number.isNaN(pct)) return 0;
+    return Math.min(Math.max(pct, 0), 200) / 100;
   };
 
   const save = async () => {
@@ -238,7 +247,7 @@ export default function SettingsPage() {
                     step="1"
                     className="input"
                     value={settings.reg_t_initial_margin_long * 100}
-                    onChange={(e) => update("reg_t_initial_margin_long", (parseFloat(e.target.value) || 0) / 100)}
+                    onChange={(e) => update("reg_t_initial_margin_long", clampPct(e.target.value))}
                   />
                 </Field>
                 <Field label="Initial margin — short (%)">
@@ -247,7 +256,7 @@ export default function SettingsPage() {
                     step="1"
                     className="input"
                     value={settings.reg_t_initial_margin_short * 100}
-                    onChange={(e) => update("reg_t_initial_margin_short", (parseFloat(e.target.value) || 0) / 100)}
+                    onChange={(e) => update("reg_t_initial_margin_short", clampPct(e.target.value))}
                   />
                 </Field>
               </div>
@@ -258,7 +267,7 @@ export default function SettingsPage() {
                     step="1"
                     className="input"
                     value={settings.reg_t_maintenance_margin_long * 100}
-                    onChange={(e) => update("reg_t_maintenance_margin_long", (parseFloat(e.target.value) || 0) / 100)}
+                    onChange={(e) => update("reg_t_maintenance_margin_long", clampPct(e.target.value))}
                   />
                 </Field>
                 <Field label="Maintenance margin — short (%)">
@@ -267,16 +276,38 @@ export default function SettingsPage() {
                     step="1"
                     className="input"
                     value={settings.reg_t_maintenance_margin_short * 100}
-                    onChange={(e) => update("reg_t_maintenance_margin_short", (parseFloat(e.target.value) || 0) / 100)}
+                    onChange={(e) => update("reg_t_maintenance_margin_short", clampPct(e.target.value))}
                   />
                 </Field>
               </div>
               <p className="-mt-3 text-[11px]" style={{ color: "var(--text-muted)" }}>
-                Defaults are the actual Reg T / FINRA 4210 regulatory floors. This prices
-                financing using these static percentages and flags (but never enforces) days
-                that would breach the initial-margin ceiling or maintenance minimums — see{" "}
-                <code className="tabular">app/analytics/costs.py</code>. Not real portfolio
-                margining (TIMS) and not a liquidation engine.
+                Defaults are the actual Reg T / FINRA 4210 regulatory floors (values are clamped
+                to a 0–200% sanity range). This prices financing using these static percentages
+                and, day by day, checks the FINRA 4210 maintenance requirement against actual
+                ledger equity — see <code className="tabular">app/engine/margin_ledger.py</code>.
+                Not real portfolio margining (TIMS/scenario-based).
+              </p>
+
+              <Field label="Allow revolver (external credit line for extra leverage)">
+                <div className="flex items-center gap-2 text-sm">
+                  <input
+                    id="allow-revolver-toggle"
+                    type="checkbox"
+                    checked={settings.allow_revolver}
+                    onChange={(e) => update("allow_revolver", e.target.checked)}
+                  />
+                  <label htmlFor="allow-revolver-toggle">
+                    {settings.allow_revolver ? "Enabled" : "Disabled (default)"}
+                  </label>
+                </div>
+              </Field>
+              <p className="-mt-3 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                Off by default: a FINRA 4210 maintenance breach with no revolver triggers a real
+                forced-liquidation event in the backtest, scaling exposure back down to the
+                compliant level. Turning this on lets the fund draw a persistent revolver balance
+                instead (interest accrues daily; paid down automatically as free cash allows) —
+                this is a fund-level override: turning it off here disables the revolver for
+                every sleeve regardless of each sleeve&apos;s own setting in Portfolio Builder.
               </p>
             </>
           )}

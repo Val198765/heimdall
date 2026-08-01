@@ -7,6 +7,17 @@ It intentionally does *not* know about `SavedPortfolio`/strategy code -- the cal
 layer) computes `target_weights` via `live/target_weights.py` and hands them in, keeping this
 module's job strictly "given target weights and current prices, reconcile the real account
 against them."
+
+TODO(reg-t-live): the backtest engine's Reg T margin ledger (`engine/margin_ledger.py` --
+persistent margin debit/revolver balances, daily interest accrual, real forced liquidation on a
+maintenance breach when no revolver is allowed) is backtest/analytics-only as of this writing and
+is NOT wired into this live/paper execution path. This adapter currently has no concept of
+margin debit balance, revolver draw, short-sale collateral, free-cash floor, or margin calls at
+all -- it only reconciles target weights against current holdings. Before this path can be relied
+on for real account margin monitoring (as opposed to IBKR's own real-time margining, which is the
+actual enforcement mechanism today), the ledger model needs a live equivalent: a real per-day (or
+intraday) balance walk against actual account equity/positions from `AccountSnapshot`, not a
+backtest's simulated exposure series.
 """
 
 from __future__ import annotations

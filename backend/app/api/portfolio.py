@@ -16,8 +16,10 @@ from app.api.schemas import (
     BenchmarkComparison,
     CostTotals,
     LeveragePoint,
+    MarginLedgerPoint,
     Metrics,
     build_leverage_series,
+    build_margin_ledger_series,
     compute_benchmark_comparisons,
 )
 from app.core.jobs import create_job, get_job, run_in_background
@@ -29,12 +31,14 @@ from app.engine.exposure import scale_to_investable_fraction
 from app.engine.runner import StrategyRunError
 from app.engine.sleeves import (
     SleeveSpec,
+    apply_pooled_costs_to_blended_ledger,
+    blend_sleeve_margin_ledgers,
     blend_sleeves,
     blended_weights_history,
     compute_sleeve_returns,
     merged_bars_by_symbol,
 )
-from app.reporting.tear_sheet import TearSheetData, render_excel, render_pdf
+from app.reporting.tear_sheet import TearSheetData, build_run_params, render_excel, render_pdf
 
 router = APIRouter(prefix="/portfolio", tags=["portfolio"])
 
@@ -49,6 +53,11 @@ class SleeveInput(BaseModel):
     # Only meaningful with `universe_index` -- see BacktestEngine.run's docstring. Off by
     # default (today's behavior: a departed name simply disappears from view the day it leaves).
     enforce_membership_eligibility: bool = False
+    # Sleeve-level opt-in for the fund's revolver -- only takes effect when the blend's
+    # `cost_model.allow_revolver` is also True; a fund-level `False` always overrides this
+    # regardless of what any sleeve sets. Only matters in `margin_mode="reg_t"` -- see
+    # `engine/sleeves.py::blend_sleeve_margin_ledgers`.
+    allow_revolver: bool = True
 
     @model_validator(mode="after")
     def _exactly_one_universe_source(self) -> "SleeveInput":
@@ -117,6 +126,7 @@ class BlendResponse(BaseModel):
     exposure_scaled_net_metrics: Metrics | None = None
     cost_totals: CostTotals | None = None
     leverage_series: list[LeveragePoint] = []
+    margin_ledger_series: list[MarginLedgerPoint] = []
     additional_benchmarks: list[BenchmarkComparison] = []
     diagnostics: BlendDiagnostics | None = None
     error: str | None = None
@@ -125,19 +135,21 @@ class BlendResponse(BaseModel):
 def _run_portfolio_backtest(
     request: BlendRequest, progress_cb: Callable[[int, int], None] | None = None
 ) -> BlendResponse:
-    response, _sleeve_results, _weights, _data_cache = _run_portfolio_backtest_internal(request, progress_cb)
+    response, _sleeve_results, _weights, _data_cache, _margin = _run_portfolio_backtest_internal(request, progress_cb)
     return response
 
 
 def _run_portfolio_backtest_internal(
     request: BlendRequest, progress_cb: Callable[[int, int], None] | None = None
-) -> tuple[BlendResponse, dict | None, pd.Series | None, dict | None]:
+) -> tuple[BlendResponse, dict | None, pd.Series | None, dict | None, dict]:
     """Same computation `_run_portfolio_backtest` does, but also hands back the per-sleeve
-    `BacktestResult`s, the solved sleeve weights, and the `data_cache` -- the report endpoints
-    need `weights_history`/price bars beyond what the JSON response carries, via
-    `engine.sleeves.blended_weights_history`/`merged_bars_by_symbol`."""
+    `BacktestResult`s, the solved sleeve weights, the `data_cache`, and (in `margin_mode="reg_t"`)
+    the margin ledger -- the report endpoints need `weights_history`/price bars/the ledger beyond
+    what the JSON response carries, via `engine.sleeves.blended_weights_history`/
+    `merged_bars_by_symbol`/the last tuple element (`{"ledger": DataFrame, "events": list}`,
+    `{"ledger": None, "events": []}` in "institutional" mode)."""
     if not request.sleeves:
-        return BlendResponse(ok=False, error="Add at least one sleeve."), None, None, None
+        return BlendResponse(ok=False, error="Add at least one sleeve."), None, None, None, {"ledger": None, "events": []}
 
     settings = load_settings()
     data_cache: dict = {}
@@ -147,7 +159,7 @@ def _run_portfolio_backtest_internal(
             [
                 SleeveSpec(
                     s.name, s.code, s.symbols, s.universe_index, s.lookback_days,
-                    s.enforce_membership_eligibility,
+                    s.enforce_membership_eligibility, s.allow_revolver,
                 )
                 for s in request.sleeves
             ],
@@ -161,9 +173,9 @@ def _run_portfolio_backtest_internal(
             parallel=request.parallel_sleeves,
         )
     except StrategyRunError as exc:
-        return BlendResponse(ok=False, error=str(exc)), None, None, None
+        return BlendResponse(ok=False, error=str(exc)), None, None, None, {"ledger": None, "events": []}
     except Exception as exc:  # noqa: BLE001 - surface engine/data errors to the caller
-        return BlendResponse(ok=False, error=str(exc)), None, None, None
+        return BlendResponse(ok=False, error=str(exc)), None, None, None, {"ledger": None, "events": []}
 
     weights = pd.Series({s.name: s.weight for s in request.sleeves})
 
@@ -187,14 +199,38 @@ def _run_portfolio_backtest_internal(
     benchmark_returns = benchmark_returns.reindex(blended_gross.index).fillna(0)
 
     cost_model = request.cost_model or default_cost_model(settings)
+    margin_ledger_df = None
+    margin_events: list[dict] = []
     short_borrow_bps_series = effective_short_borrow_bps(
         blended_weights_history(sleeve_results, weights), cost_model
     )
-    net_returns, nav, revolver_draw, cost_totals = apply_cost_model(
-        blended_gross, blended_turnover, blended_leverage, cost_model,
-        long_exposure=blended_long, short_exposure=blended_short,
-        short_borrow_bps_series=short_borrow_bps_series,
-    )
+    if cost_model.margin_mode == "reg_t":
+        # Per-sleeve revolver eligibility (fund-level `allow_revolver=False` always overrides a
+        # sleeve's own opt-in) means financing/liquidation has to be resolved per sleeve, before
+        # the blend -- see `blend_sleeve_margin_ledgers`. Turnover stays as blended by
+        # `blend_sleeves` above; gross returns and long/short exposure are replaced with the
+        # liquidation-adjusted versions, and the pooled trading-cost tail (commission/slippage/
+        # MER/short-borrow) is applied once on top via `apply_pooled_costs_to_blended_ledger`
+        # instead of `apply_cost_model` directly -- calling `apply_cost_model` here would
+        # re-dispatch into the reg_t ledger a second time against already-liquidated exposure.
+        sleeve_allow_revolver = {s.name: s.allow_revolver for s in request.sleeves}
+        blended_gross, blended_long, blended_short, margin_ledger_df, margin_events = (
+            blend_sleeve_margin_ledgers(
+                sleeve_results, weights, sleeve_allow_revolver, cost_model, request.min_cash_pct
+            )
+        )
+        net_returns, nav, cost_totals = apply_pooled_costs_to_blended_ledger(
+            blended_gross, blended_turnover, blended_long, blended_short,
+            margin_ledger_df, margin_events, cost_model, short_borrow_bps_series,
+        )
+        revolver_draw = margin_ledger_df["margin_debit_balance"] + margin_ledger_df["revolver_balance"]
+        blended_leverage = blended_long + blended_short
+    else:
+        net_returns, nav, revolver_draw, cost_totals, _ledger_extra = apply_cost_model(
+            blended_gross, blended_turnover, blended_leverage, cost_model,
+            long_exposure=blended_long, short_exposure=blended_short,
+            short_borrow_bps_series=short_borrow_bps_series,
+        )
 
     gross_cum = (1 + blended_gross).cumprod() - 1
     net_cum = (1 + net_returns).cumprod() - 1
@@ -255,10 +291,11 @@ def _run_portfolio_backtest_internal(
         exposure_scaled_net_metrics=exposure_scaled_net_metrics,
         cost_totals=CostTotals(**cost_totals),
         leverage_series=build_leverage_series(nav, blended_leverage, revolver_draw),
+        margin_ledger_series=build_margin_ledger_series(margin_ledger_df),
         additional_benchmarks=additional_benchmarks,
         diagnostics=diagnostics,
     )
-    return response, sleeve_results, weights, data_cache
+    return response, sleeve_results, weights, data_cache, {"ledger": margin_ledger_df, "events": margin_events}
 
 
 @router.post("/backtest", response_model=BlendResponse)
@@ -306,7 +343,8 @@ def get_portfolio_backtest_status(job_id: str) -> BlendJobStatus:
 
 
 def _build_tear_sheet_data(
-    request: BlendRequest, response: BlendResponse, sleeve_results: dict, weights: pd.Series, data_cache: dict
+    request: BlendRequest, response: BlendResponse, sleeve_results: dict, weights: pd.Series, data_cache: dict,
+    margin: dict | None = None,
 ) -> TearSheetData:
     blended_gross, _turnover, _leverage, _long, _short = blend_sleeves(sleeve_results, weights)
     benchmark_returns = next(iter(sleeve_results.values())).benchmark_returns.reindex(blended_gross.index).fillna(0)
@@ -318,6 +356,8 @@ def _build_tear_sheet_data(
     if len(net_cum) > 0:
         net_returns.iloc[0] = net_cum.iloc[0]
 
+    margin = margin or {}
+    cost_model = request.cost_model or default_cost_model(load_settings())
     return TearSheetData(
         name="Portfolio Blend",
         benchmark_label=request.benchmark_symbol,
@@ -331,15 +371,18 @@ def _build_tear_sheet_data(
         cost_totals=response.cost_totals.model_dump() if response.cost_totals else None,
         weights_history=blended_weights_history(sleeve_results, weights),
         bars_by_symbol=merged_bars_by_symbol(data_cache),
+        margin_ledger=margin.get("ledger"),
+        margin_events=margin.get("events") or [],
+        run_params=build_run_params(cost_model, request.min_cash_pct, request.max_gross_leverage),
     )
 
 
 @router.post("/backtest/report/pdf")
 def export_portfolio_report_pdf(request: BlendRequest) -> Response:
-    response, sleeve_results, weights, data_cache = _run_portfolio_backtest_internal(request)
+    response, sleeve_results, weights, data_cache, margin = _run_portfolio_backtest_internal(request)
     if not response.ok or sleeve_results is None:
         raise HTTPException(status_code=400, detail=response.error or "Portfolio blend failed.")
-    pdf_bytes = render_pdf(_build_tear_sheet_data(request, response, sleeve_results, weights, data_cache))
+    pdf_bytes = render_pdf(_build_tear_sheet_data(request, response, sleeve_results, weights, data_cache, margin))
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
@@ -349,10 +392,10 @@ def export_portfolio_report_pdf(request: BlendRequest) -> Response:
 
 @router.post("/backtest/report/excel")
 def export_portfolio_report_excel(request: BlendRequest) -> Response:
-    response, sleeve_results, weights, data_cache = _run_portfolio_backtest_internal(request)
+    response, sleeve_results, weights, data_cache, margin = _run_portfolio_backtest_internal(request)
     if not response.ok or sleeve_results is None:
         raise HTTPException(status_code=400, detail=response.error or "Portfolio blend failed.")
-    xlsx_bytes = render_excel(_build_tear_sheet_data(request, response, sleeve_results, weights, data_cache))
+    xlsx_bytes = render_excel(_build_tear_sheet_data(request, response, sleeve_results, weights, data_cache, margin))
     return Response(
         content=xlsx_bytes,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",

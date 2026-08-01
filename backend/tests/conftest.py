@@ -120,7 +120,7 @@ def client(
     import app.api.portfolio as portfolio_mod
     import app.api.risk as risk_mod
     import app.api.strategies as strategies_mod
-    from app.core import blotter_store
+    from app.core import blotter_store, settings_store
     from app.main import app
 
     monkeypatch.setattr(backtest_mod, "default_feed", fake_feed)
@@ -130,5 +130,11 @@ def client(
     monkeypatch.setattr(live_mod, "default_feed", fake_feed)
     monkeypatch.setattr(live_mod, "IBKRExecutionAdapter", fake_ibkr_adapter)
     monkeypatch.setattr(blotter_store, "BLOTTER_PATH", tmp_path / "blotter.json")
+    # The docstring above has always promised this isolation but never actually delivered it --
+    # `SETTINGS_PATH` was never monkeypatched, so `load_settings()` was silently reading (and
+    # `save_settings()` writing) the real `backend/data/settings.json` the whole time. Caught by
+    # a real leak: manually saving `margin_mode=reg_t` through the running dev server's Settings
+    # page changed what every subsequent institutional-mode test run got back.
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", tmp_path / "settings.json")
 
     return TestClient(app)

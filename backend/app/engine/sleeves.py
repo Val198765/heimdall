@@ -28,6 +28,7 @@ class SleeveSpec:
         universe_index: str | None = None,
         lookback_days: int = 0,
         enforce_membership_eligibility: bool = False,
+        allow_revolver: bool = True,
     ) -> None:
         self.name = name
         self.code = code
@@ -35,6 +36,10 @@ class SleeveSpec:
         self.universe_index = universe_index
         self.lookback_days = lookback_days
         self.enforce_membership_eligibility = enforce_membership_eligibility
+        # Sleeve-level opt-in for the fund's revolver -- only takes effect when the fund-level
+        # `CostModel.allow_revolver` is also True; a fund-level `False` always overrides this
+        # regardless of what any sleeve sets. See `blend_sleeve_margin_ledgers`.
+        self.allow_revolver = allow_revolver
 
 
 def _run_one_sleeve_in_process(
@@ -305,3 +310,159 @@ def blend_sleeves(
     blended_short = (short_frame * pos_w).sum(axis=1) + (long_frame * neg_w).sum(axis=1)
 
     return blended_returns, blended_turnover, blended_leverage, blended_long, blended_short
+
+
+def blend_sleeve_margin_ledgers(
+    sleeve_results: dict[str, "BacktestResult"],
+    weights: pd.Series,
+    sleeve_allow_revolver: dict[str, bool],
+    cost_model,
+    min_cash_pct: float = 0.0,
+) -> tuple[pd.Series, pd.Series, pd.Series, pd.DataFrame, list[dict]]:
+    """`margin_mode="reg_t"`'s per-sleeve equivalent of `blend_sleeves`: each sleeve is walked
+    through its own margin ledger (`engine/margin_ledger.py`) using its own capital slice
+    (`abs(weight) * cost_model.aum`) and its own effective revolver eligibility
+    (`cost_model.allow_revolver AND sleeve_allow_revolver[name]` -- fund-level `False` always
+    wins), *before* being summed into one blended book -- so a sleeve that isn't allowed to use
+    the revolver gets liquidated on its own overage even if other sleeves in the blend have
+    revolver headroom.
+
+    This is deliberately a "separately-margined sub-account per sleeve" model (common in real
+    multi-strategy funds with per-PM books), not a single pooled-collateral solve across every
+    sleeve at once -- the latter would need to arbitrate whose exposure gets cut first when only
+    part of the book is revolver-eligible, a policy choice this doesn't make.
+
+    Returns `(blended_effective_gross_returns, blended_effective_long, blended_effective_short,
+    ledger, events)`. `blended_effective_gross_returns` is pre-cost (liquidation-scaled gross
+    return only) -- the caller still applies `apply_cost_model`'s ordinary "institutional"-style
+    commission/slippage/MER/short-borrow tail once at the fund level on top of these, exactly as
+    `blend_sleeves` + `apply_cost_model` already do; only the financing/revolver/liquidation
+    piece is computed per sleeve here. `ledger` and `events` are already summed/pooled across
+    sleeves."""
+    from app.engine.margin_ledger import compute_margin_ledger
+
+    index = sleeve_returns_frame(sleeve_results).index
+    blended_returns = pd.Series(0.0, index=index)
+    blended_long = pd.Series(0.0, index=index)
+    blended_short = pd.Series(0.0, index=index)
+    ledger_columns = [
+        "long_mv", "short_mv", "short_collateral", "margin_debit_balance",
+        "revolver_balance", "free_cash", "interest_accrued",
+    ]
+    ledger_total = pd.DataFrame(0.0, index=index, columns=ledger_columns)
+    events: list[dict] = []
+
+    for name, result in sleeve_results.items():
+        w = float(weights.get(name, 0.0))
+        sleeve_aum = abs(w) * cost_model.aum
+        if sleeve_aum <= 0:
+            continue
+        effective_allow_revolver = cost_model.allow_revolver and sleeve_allow_revolver.get(name, True)
+        ledger_result = compute_margin_ledger(
+            result.portfolio_returns.reindex(index).fillna(0.0),
+            pd.Series(0.0, index=index),  # trading costs (commission/slippage) stay pooled at fund level
+            result.long_exposure.reindex(index).fillna(0.0),
+            result.short_exposure.reindex(index).fillna(0.0),
+            cost_model, allow_revolver=effective_allow_revolver, min_cash_pct=min_cash_pct,
+            aum=sleeve_aum,
+        )
+        sign_positive = w >= 0
+        eff_long = ledger_result.effective_long_exposure
+        eff_short = ledger_result.effective_short_exposure
+        # A negative sleeve weight flips this sleeve's own longs into fund-level shorts and vice
+        # versa -- same sign convention `blend_sleeves` uses.
+        contrib_long = eff_long if sign_positive else eff_short
+        contrib_short = eff_short if sign_positive else eff_long
+        blended_long = blended_long.add(contrib_long * abs(w), fill_value=0.0)
+        blended_short = blended_short.add(contrib_short * abs(w), fill_value=0.0)
+        blended_returns = blended_returns.add(
+            ledger_result.effective_gross_returns * w, fill_value=0.0
+        )
+
+        for col in ledger_columns:
+            ledger_total[col] = ledger_total[col].add(ledger_result.ledger[col], fill_value=0.0)
+        for event in ledger_result.events:
+            events.append({**event, "sleeve": name})
+
+    return blended_returns, blended_long, blended_short, ledger_total, events
+
+
+def apply_pooled_costs_to_blended_ledger(
+    blended_gross: pd.Series,
+    blended_turnover: pd.Series,
+    blended_long: pd.Series,
+    blended_short: pd.Series,
+    margin_ledger_df: pd.DataFrame,
+    margin_events: list[dict],
+    cost_model,
+    short_borrow_bps_series: pd.Series | None = None,
+) -> tuple[pd.Series, pd.Series, dict]:
+    """Finishes a `margin_mode="reg_t"` sleeve blend after `blend_sleeve_margin_ledgers`: applies
+    the fund's pooled commission/slippage/MER/short-borrow costs once (same tail
+    `apply_cost_model`'s "institutional" path always has), using the real summed interest cost
+    already computed per sleeve rather than recomputing financing from the blended exposure --
+    doing that instead would either double-charge financing or (worse) re-run the liquidation
+    logic a second time at the fund level against exposure that's already been through it once
+    per sleeve. Returns `(net_returns, nav, cost_totals)`."""
+    from app.engine.backtest import apply_cost_model
+
+    trading_only_cm = cost_model.model_copy(update={
+        "margin_mode": "institutional",
+        "financing_base_rate": 0.0,
+        "financing_spread": 0.0,
+        "use_historical_financing_rate": False,
+    })
+    _net, trading_nav, _draw, trading_cost_totals, _ = apply_cost_model(
+        blended_gross, blended_turnover, blended_long + blended_short, trading_only_cm,
+        long_exposure=blended_long, short_exposure=blended_short,
+        short_borrow_bps_series=short_borrow_bps_series,
+    )
+    trading_prev_nav = trading_nav.shift(1).fillna(cost_model.aum)
+    interest = margin_ledger_df["interest_accrued"].reindex(trading_nav.index).fillna(0.0)
+    interest_frac = (interest / trading_prev_nav).replace([float("inf"), float("-inf")], 0.0).fillna(0.0)
+    net_returns = (trading_nav / trading_prev_nav - 1.0) - interest_frac
+    nav = cost_model.aum * (1.0 + net_returns).cumprod()
+
+    n_years = max(len(nav.index) / 252, 1e-9)
+    avg_nav = nav.mean() if len(nav) else cost_model.aum
+    total_interest = float(interest.sum())
+    total_commission = trading_cost_totals["total_commission"]
+    total_slippage = trading_cost_totals["total_slippage"]
+    total_short_borrow = trading_cost_totals["total_short_borrow"]
+    total_mer = trading_cost_totals["total_mer"]
+    trading_expense_ratio = (total_commission + total_slippage) / avg_nav / n_years if avg_nav else 0.0
+    financing_expense_ratio = total_interest / avg_nav / n_years if avg_nav else 0.0
+    short_borrow_expense_ratio = total_short_borrow / avg_nav / n_years if avg_nav else 0.0
+    mer_realized_annualized = total_mer / avg_nav / n_years if avg_nav else 0.0
+
+    margin_call_dates = {e["date"] for e in margin_events if e["type"] == "margin_call"}
+    liquidation_events = [e for e in margin_events if e["type"] == "forced_liquidation"]
+    liquidation_dates = {e["date"] for e in liquidation_events}
+
+    cost_totals = {
+        "total_commission": total_commission,
+        "total_slippage": total_slippage,
+        "total_financing": total_interest,
+        "total_short_borrow": total_short_borrow,
+        "total_mer": total_mer,
+        "trading_expense_ratio_annualized": trading_expense_ratio,
+        "financing_expense_ratio_annualized": financing_expense_ratio,
+        "short_borrow_expense_ratio_annualized": short_borrow_expense_ratio,
+        "mer_realized_annualized": mer_realized_annualized,
+        "total_expense_ratio_annualized": (
+            trading_expense_ratio + financing_expense_ratio + short_borrow_expense_ratio + mer_realized_annualized
+        ),
+        "total_interest_accrued": total_interest,
+        # Reg T initial-margin violations are only tracked at per-sleeve granularity inside
+        # `compute_margin_ledger` and aren't rolled up across a blend -- 0 here, not "compliant".
+        "reg_t_initial_violation_days": 0,
+        "reg_t_maintenance_call_days": len(margin_call_dates),
+        "margin_call_days": len(margin_call_dates),
+        "forced_liquidation_days": len(liquidation_dates),
+        "total_liquidated_value": float(sum(e.get("liquidated_dollars", 0.0) for e in liquidation_events)),
+        "revolver_draw_events": sum(1 for e in margin_events if e["type"] == "revolver_draw"),
+        "revolver_paydown_events": sum(1 for e in margin_events if e["type"] == "revolver_paydown"),
+        "ending_revolver_balance": float(margin_ledger_df["revolver_balance"].iloc[-1]) if len(margin_ledger_df) else 0.0,
+        "ending_margin_debit_balance": float(margin_ledger_df["margin_debit_balance"].iloc[-1]) if len(margin_ledger_df) else 0.0,
+    }
+    return net_returns, nav, cost_totals

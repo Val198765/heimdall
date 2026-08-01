@@ -10,6 +10,7 @@ import {
   type CostTotals,
   type Diagnostics,
   type LeveragePoint,
+  type MarginLedgerPoint,
   type Metrics,
 } from "../components/BacktestResultPanel";
 import { MultiSeriesChart, type NamedSeries } from "../components/MultiSeriesChart";
@@ -31,6 +32,10 @@ type Sleeve = {
   weight: number;
   enforceMembershipEligibility: boolean;
   layerType: LayerType;
+  // Sleeve-level opt-in for the fund's revolver -- only takes effect when the fund-level
+  // "Allow revolver" toggle (Settings, margin_mode="reg_t") is also on; a fund-level off always
+  // overrides this regardless of what any sleeve sets.
+  allowRevolver: boolean;
 };
 
 const DEFAULT_SLEEVES: Sleeve[] = [
@@ -48,6 +53,7 @@ const DEFAULT_SLEEVES: Sleeve[] = [
     weight: 0.5,
     enforceMembershipEligibility: false,
     layerType: "alpha",
+    allowRevolver: true,
   },
   {
     id: "2",
@@ -61,6 +67,7 @@ const DEFAULT_SLEEVES: Sleeve[] = [
     weight: 0.3,
     enforceMembershipEligibility: false,
     layerType: "alpha",
+    allowRevolver: true,
   },
 ];
 
@@ -72,6 +79,7 @@ type SavedPortfolioSleeve = {
   weight: number;
   enforce_membership_eligibility?: boolean;
   layer_type?: LayerType;
+  allow_revolver?: boolean;
 };
 
 type SavedPortfolio = {
@@ -91,6 +99,7 @@ type BlendResponse = {
   net_metrics: Metrics | null;
   cost_totals: CostTotals | null;
   leverage_series: LeveragePoint[];
+  margin_ledger_series?: MarginLedgerPoint[];
   additional_benchmarks?: BenchmarkComparison[];
   diagnostics?: Diagnostics | null;
   error: string | null;
@@ -113,6 +122,7 @@ function toBacktestResultShape(result: BlendResponse): BacktestResultShape {
     net_metrics: result.net_metrics,
     cost_totals: result.cost_totals,
     leverage_series: result.leverage_series,
+    margin_ledger_series: result.margin_ledger_series,
     additional_benchmarks: result.additional_benchmarks,
     diagnostics: result.diagnostics,
     error: result.error,
@@ -168,6 +178,7 @@ export default function PortfolioPage() {
           weight: s.weight,
           enforce_membership_eligibility: s.mode === "index" ? s.enforceMembershipEligibility : false,
           layer_type: s.layerType,
+          allow_revolver: s.allowRevolver,
         })),
       });
       setSaveStatus("saved");
@@ -190,6 +201,7 @@ export default function PortfolioPage() {
         weight: s.weight,
         enforceMembershipEligibility: s.enforce_membership_eligibility ?? false,
         layerType: s.layer_type ?? "alpha",
+        allowRevolver: s.allow_revolver ?? true,
       }))
     );
     setBenchmark(p.benchmark_symbol);
@@ -231,6 +243,7 @@ export default function PortfolioPage() {
         weight: 0.2,
         enforceMembershipEligibility: false,
         layerType: "alpha",
+        allowRevolver: true,
       },
     ]);
   };
@@ -251,6 +264,7 @@ export default function PortfolioPage() {
           weight: 0.2,
           enforceMembershipEligibility: false,
           layerType: "alpha",
+          allowRevolver: true,
         },
       ];
     });
@@ -268,6 +282,7 @@ export default function PortfolioPage() {
       universe_index: s.mode === "index" ? s.universeIndex : null,
       weight: s.weight,
       enforce_membership_eligibility: s.mode === "index" ? s.enforceMembershipEligibility : false,
+      allow_revolver: s.allowRevolver,
     })),
     benchmark_symbol: benchmark,
     start,
@@ -437,6 +452,18 @@ export default function PortfolioPage() {
                       Enforce membership eligibility
                     </label>
                   )}
+                  <label
+                    className="flex items-center gap-1.5 text-[11px]"
+                    style={{ color: "var(--text-secondary)" }}
+                    title="Only matters with margin_mode=reg_t and the fund-level 'Allow revolver' toggle (Settings) on -- a fund-level off always overrides this. When off (and the fund allows revolver), this sleeve's own overage gets forced-liquidated rather than draw the revolver."
+                  >
+                    <input
+                      type="checkbox"
+                      checked={sleeve.allowRevolver}
+                      onChange={(e) => updateSleeve(sleeve.id, { allowRevolver: e.target.checked })}
+                    />
+                    Allow revolver (Reg T)
+                  </label>
                 </div>
                 <button
                   onClick={() => removeSleeve(sleeve.id)}

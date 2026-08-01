@@ -41,6 +41,7 @@ class EngineSettings(BaseModel):
     reg_t_initial_margin_short: float = 1.50
     reg_t_maintenance_margin_long: float = 0.25
     reg_t_maintenance_margin_short: float = 0.30
+    allow_revolver: bool = False  # fund-level revolver switch -- see CostModel.allow_revolver
 
 
 def load_settings() -> EngineSettings:
@@ -69,4 +70,5 @@ def default_cost_model(settings: EngineSettings) -> CostModel:
         reg_t_initial_margin_short=settings.reg_t_initial_margin_short,
         reg_t_maintenance_margin_long=settings.reg_t_maintenance_margin_long,
         reg_t_maintenance_margin_short=settings.reg_t_maintenance_margin_short,
+        allow_revolver=settings.allow_revolver,
     )

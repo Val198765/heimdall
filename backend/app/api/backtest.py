@@ -13,9 +13,11 @@ from app.api.schemas import (
     FactorCorrelation,
     LeveragePoint,
     LiquidityPoint,
+    MarginLedgerPoint,
     Metrics,
     SectorAttribution,
     build_leverage_series,
+    build_margin_ledger_series,
     compute_benchmark_comparisons,
     compute_factor_correlations,
     compute_liquidity,
@@ -28,7 +30,7 @@ from app.core.settings_store import default_cost_model, load_settings
 from app.data.default_feed import default_feed
 from app.engine.backtest import BacktestEngine, BacktestResult, universe_data_key
 from app.engine.runner import CodeStrategy, StrategyRunError, compile_on_rebalance
-from app.reporting.tear_sheet import TearSheetData, render_excel, render_pdf
+from app.reporting.tear_sheet import TearSheetData, build_run_params, render_excel, render_pdf
 
 router = APIRouter(prefix="/backtest", tags=["backtest"])
 
@@ -92,6 +94,9 @@ class RunBacktestResponse(BaseModel):
     exposure_scaled_net_metrics: Metrics | None = None
     cost_totals: CostTotals | None = None
     leverage_series: list[LeveragePoint] = []
+    # Day-by-day Reg T ledger (long/short MV, short collateral, margin debit, revolver, free
+    # cash) -- see engine/margin_ledger.py. Empty in margin_mode="institutional".
+    margin_ledger_series: list[MarginLedgerPoint] = []
     additional_benchmarks: list[BenchmarkComparison] = []
     sector_attribution: dict[str, SectorAttribution] = {}
     # {date_iso: {sector: portfolio_weight}} -- style-drift monitoring, see docs/FUTURE_IDEAS.md
@@ -190,6 +195,7 @@ def _run_backtest_internal(
     )
     cost_totals = CostTotals(**result.cost_totals) if result.cost_totals else None
     leverage_series = build_leverage_series(result.nav, result.leverage_ratio, result.revolver_draw)
+    margin_ledger_series = build_margin_ledger_series(result.margin_ledger)
     additional_benchmarks = compute_benchmark_comparisons(
         default_feed, request.compare_benchmark_symbols, result.net_returns, risk_free
     )
@@ -211,6 +217,7 @@ def _run_backtest_internal(
         exposure_scaled_net_metrics=exposure_scaled_net_metrics,
         cost_totals=cost_totals,
         leverage_series=leverage_series,
+        margin_ledger_series=margin_ledger_series,
         additional_benchmarks=additional_benchmarks,
         sector_attribution=sector_attribution,
         sector_exposure_over_time=sector_exposure_over_time,
@@ -271,6 +278,7 @@ def get_backtest_status(job_id: str) -> BacktestJobStatus:
 def _build_tear_sheet_data(
     request: RunBacktestRequest, response: RunBacktestResponse, result, bars_by_symbol: dict | None
 ) -> TearSheetData:
+    cost_model = request.cost_model or default_cost_model(load_settings())
     return TearSheetData(
         name="Strategy Backtest",
         benchmark_label=request.benchmark_symbol,
@@ -287,6 +295,9 @@ def _build_tear_sheet_data(
         sector_attribution={k: v.model_dump() for k, v in response.sector_attribution.items()},
         liquidity=[p.model_dump() for p in response.liquidity],
         factor_correlations=[f.model_dump() for f in response.factor_correlations],
+        margin_ledger=getattr(result, "margin_ledger", None),
+        margin_events=getattr(result, "margin_events", None) or [],
+        run_params=build_run_params(cost_model, request.min_cash_pct, request.max_gross_leverage),
     )
 
 

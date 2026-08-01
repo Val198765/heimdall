@@ -49,6 +49,20 @@ export type CostTotals = {
 
 export type LeveragePoint = { date: string; nav: number; leverage_ratio: number; revolver_draw: number };
 
+// One day of the Reg T margin ledger -- see backend/app/engine/margin_ledger.py. Only present
+// (non-empty) when the run used margin_mode="reg_t"; institutional-mode runs never populate it.
+export type MarginLedgerPoint = {
+  date: string;
+  long_mv: number;
+  short_mv: number;
+  short_collateral: number;
+  margin_debit_balance: number;
+  revolver_balance: number;
+  free_cash: number;
+  interest_accrued: number;
+  nav: number;
+};
+
 export type BenchmarkComparison = {
   symbol: string;
   series: { date: string; cum_return: number }[];
@@ -101,6 +115,7 @@ export type BacktestResultShape = {
   exposure_scaled_net_metrics?: Metrics | null;
   cost_totals: CostTotals | null;
   leverage_series: LeveragePoint[];
+  margin_ledger_series?: MarginLedgerPoint[];
   additional_benchmarks?: BenchmarkComparison[];
   sector_attribution?: Record<string, SectorAttribution>;
   sector_exposure_over_time?: Record<string, Record<string, number>>;
@@ -399,6 +414,22 @@ export function BacktestResultPanel({
     ],
     [result?.leverage_series],
   );
+  // Full Reg T cash/margin breakdown -- long/short market value, margin debit, revolver
+  // balance, free cash, one line per bucket. Empty (institutional mode) -> empty chart series,
+  // handled by the conditional render below rather than here.
+  const marginBreakdownSeries: NamedSeries[] = useMemo(
+    () => {
+      const points = result?.margin_ledger_series ?? [];
+      return [
+        { name: "Long MV", color: "#199e70", points: points.map((p) => ({ date: p.date, value: p.long_mv })) },
+        { name: "Short MV", color: "#d55181", points: points.map((p) => ({ date: p.date, value: p.short_mv })) },
+        { name: "Margin debit", color: "#c98500", points: points.map((p) => ({ date: p.date, value: p.margin_debit_balance })) },
+        { name: "Revolver balance", color: "#e66767", points: points.map((p) => ({ date: p.date, value: p.revolver_balance })) },
+        { name: "Free cash", color: "#3987e5", points: points.map((p) => ({ date: p.date, value: p.free_cash })) },
+      ];
+    },
+    [result?.margin_ledger_series],
+  );
   // Style-drift monitoring (docs/FUTURE_IDEAS.md #12): one line per sector, portfolio weight
   // over time, so a drift away from the starting sector mix is visible as a path, not just an
   // end-of-window snapshot.
@@ -512,6 +543,16 @@ export function BacktestResultPanel({
             <div className="panel-label mb-3">NAV &amp; Revolver Draw</div>
             <MultiSeriesChart series={navDollarSeries} height={140} valueFormat="dollar" />
           </div>
+        </div>
+      )}
+
+      {result.margin_ledger_series && result.margin_ledger_series.length > 0 && (
+        <div>
+          <div className="panel-label mb-3">
+            Cash &amp; Margin Breakdown (Reg T) — long/short market value, margin debit,
+            revolver balance, free cash
+          </div>
+          <MultiSeriesChart series={marginBreakdownSeries} height={200} valueFormat="dollar" />
         </div>
       )}
 

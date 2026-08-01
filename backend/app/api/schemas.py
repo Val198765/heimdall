@@ -54,6 +54,20 @@ class CostTotals(BaseModel):
     short_borrow_expense_ratio_annualized: float = 0.0
     mer_realized_annualized: float
     total_expense_ratio_annualized: float
+    # Reg T / FINRA 4210 diagnostics -- only populated when margin_mode="reg_t" (all 0 in
+    # "institutional" mode, which has no regulatory ceiling to violate). Previously computed by
+    # the engine but silently dropped before reaching the API response since this model didn't
+    # carry them -- see engine/margin_ledger.py.
+    total_interest_accrued: float = 0.0
+    reg_t_initial_violation_days: int = 0
+    reg_t_maintenance_call_days: int = 0
+    margin_call_days: int = 0
+    forced_liquidation_days: int = 0
+    total_liquidated_value: float = 0.0
+    revolver_draw_events: int = 0
+    revolver_paydown_events: int = 0
+    ending_revolver_balance: float = 0.0
+    ending_margin_debit_balance: float = 0.0
 
 
 class LeveragePoint(BaseModel):
@@ -74,6 +88,44 @@ def build_leverage_series(
             revolver_draw=float(revolver_draw.loc[d]),
         )
         for d in nav.index
+    ]
+
+
+class MarginLedgerPoint(BaseModel):
+    """One day of the Reg T margin ledger -- see engine/margin_ledger.py. Only populated when
+    a run used margin_mode="reg_t"; empty list otherwise (institutional mode has no ledger)."""
+
+    date: str
+    long_mv: float
+    short_mv: float
+    short_collateral: float
+    margin_debit_balance: float
+    revolver_balance: float
+    free_cash: float
+    interest_accrued: float
+    nav: float
+
+
+def build_margin_ledger_series(ledger: pd.DataFrame | None) -> list[MarginLedgerPoint]:
+    """`ledger` is the date-indexed DataFrame `engine/margin_ledger.py::compute_margin_ledger`
+    (or the sleeve-blended equivalent) produces -- `None`/empty (institutional mode, or before
+    any run) returns `[]` so every caller can use this unconditionally, same as
+    `build_leverage_series`."""
+    if ledger is None or ledger.empty:
+        return []
+    return [
+        MarginLedgerPoint(
+            date=str(d.date()),
+            long_mv=float(row["long_mv"]),
+            short_mv=float(row["short_mv"]),
+            short_collateral=float(row["short_collateral"]),
+            margin_debit_balance=float(row["margin_debit_balance"]),
+            revolver_balance=float(row["revolver_balance"]),
+            free_cash=float(row["free_cash"]),
+            interest_accrued=float(row["interest_accrued"]),
+            nav=float(row["nav"]),
+        )
+        for d, row in ledger.iterrows()
     ]
 
 

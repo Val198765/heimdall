@@ -64,6 +64,12 @@ class BacktestResult:
     revolver_draw: pd.Series = field(default_factory=pd.Series)
     turnover: pd.Series = field(default_factory=pd.Series)
     cost_totals: dict | None = None
+    # Populated only in margin_mode="reg_t" -- see engine/margin_ledger.py. `margin_ledger` is a
+    # date-indexed DataFrame (long_mv, short_mv, short_collateral, margin_debit_balance,
+    # revolver_balance, free_cash, interest_accrued, nav); `margin_events` is the day-by-day
+    # margin_call/forced_liquidation/revolver_draw/revolver_paydown log.
+    margin_ledger: pd.DataFrame | None = None
+    margin_events: list = field(default_factory=list)
     # Diagnostics -- see RunDiagnostics in engine/runner.py for the same fields on the
     # code-string entry point (run_strategy_code). Surfaced so a slow or partially-empty run
     # (common with a full-universe daily-rebalance signal like 12-1 momentum) is visible and
@@ -480,10 +486,11 @@ class BacktestEngine:
             )
 
         short_borrow_bps_series = effective_short_borrow_bps(weights_history_realized, cost_model)
-        net_returns, nav, revolver_draw, cost_totals = apply_cost_model(
+        net_returns, nav, revolver_draw, cost_totals, ledger_extra = apply_cost_model(
             gross_series, turnover_series, leverage_series, cost_model,
             long_exposure=long_exposure_series, short_exposure=short_exposure_series,
             short_borrow_bps_series=short_borrow_bps_series,
+            min_cash_pct=min_cash_pct,
         )
 
         return BacktestResult(
@@ -498,6 +505,8 @@ class BacktestEngine:
             revolver_draw=revolver_draw,
             turnover=turnover_series,
             cost_totals=cost_totals,
+            margin_ledger=ledger_extra.get("ledger"),
+            margin_events=ledger_extra.get("events", []),
             **diagnostics_kwargs,
         )
 
@@ -511,7 +520,8 @@ def apply_cost_model(
     long_exposure: pd.Series | None = None,
     short_exposure: pd.Series | None = None,
     short_borrow_bps_series: pd.Series | None = None,
-) -> tuple[pd.Series, pd.Series, pd.Series, dict]:
+    min_cash_pct: float = 0.0,
+) -> tuple[pd.Series, pd.Series, pd.Series, dict, dict]:
     """Walks NAV forward day by day, charging trading costs, financing interest on any
     long exposure bought on margin beyond 1.0x, short-sale collateral financing, a stock-borrow
     fee on short exposure, and a daily MER accrual.
@@ -568,7 +578,37 @@ def apply_cost_model(
     `app/core/risk_free_rates.py`) when it's been synced, reindexed/forward-filled onto
     `gross_returns.index` exactly like the Sharpe/Sortino risk-free rate — so leverage drawn
     in, say, 2008's near-zero-rate regime isn't charged the same financing rate as leverage
-    drawn in 2023's 5%+ regime. Falls back to the flat `cm.financing_base_rate` when unsynced."""
+    drawn in 2023's 5%+ regime. Falls back to the flat `cm.financing_base_rate` when unsynced.
+
+    `cm.margin_mode == "reg_t"` dispatches entirely to `engine/margin_ledger.py`'s day-by-day
+    walk instead of the vectorized computation below -- a real persistent revolver balance
+    (drawn/paid down, interest accruing daily) and forced liquidation when the revolver isn't
+    allowed both need day-to-day state, which the vectorized path deliberately doesn't carry
+    (see the comment above `is_reg_t` further down). Returns the same 4 leading values either
+    way, plus a 5th `dict` — `{}` in "institutional" mode, `{"ledger": DataFrame, "events":
+    list[dict]}` in "reg_t" mode — so existing callers that only wanted the first four don't
+    need to change, while `BacktestEngine.run` and the sleeve-blend path can surface the ledger.
+    `min_cash_pct` and `allow_revolver` (the latter read off `cm.allow_revolver`) only matter in
+    "reg_t" mode, where they gate the free-cash floor and the no-revolver forced-liquidation path
+    — see `margin_ledger.compute_margin_ledger`."""
+
+    if cm.margin_mode == "reg_t":
+        from app.engine.margin_ledger import compute_margin_ledger
+
+        reg_t_dates = gross_returns.index
+        reg_t_long_exposure = long_exposure if long_exposure is not None else leverage
+        reg_t_short_exposure = (
+            short_exposure if short_exposure is not None else pd.Series(0.0, index=reg_t_dates)
+        )
+        result = compute_margin_ledger(
+            gross_returns, turnover, reg_t_long_exposure, reg_t_short_exposure,
+            cm, allow_revolver=cm.allow_revolver, min_cash_pct=min_cash_pct,
+            short_borrow_bps_series=short_borrow_bps_series,
+        )
+        return (
+            result.net_returns, result.nav, result.financing_draw, result.cost_totals,
+            {"ledger": result.ledger, "events": result.events},
+        )
 
     dates = gross_returns.index
     if long_exposure is None:
@@ -685,4 +725,4 @@ def apply_cost_model(
         ),
     }
 
-    return net_returns, nav, revolver_draw, cost_totals
+    return net_returns, nav, revolver_draw, cost_totals, {}

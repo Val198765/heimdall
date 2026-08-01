@@ -76,6 +76,17 @@ type CostTotals = {
 };
 
 type LeveragePoint = { date: string; nav: number; leverage_ratio: number; revolver_draw: number };
+type MarginLedgerPoint = {
+  date: string;
+  long_mv: number;
+  short_mv: number;
+  short_collateral: number;
+  margin_debit_balance: number;
+  revolver_balance: number;
+  free_cash: number;
+  interest_accrued: number;
+  nav: number;
+};
 
 type SleeveFundamentalLaw = {
   information_coefficient: number | null;
@@ -123,6 +134,7 @@ type OptimizeResponse = {
   net_metrics: Metrics | null;
   cost_totals: CostTotals | null;
   leverage_series: LeveragePoint[];
+  margin_ledger_series?: MarginLedgerPoint[];
   frontier: FrontierPoint[];
   stress_tests: StressTestResult[];
   resampled_weights: ResampledWeight[];
@@ -514,6 +526,17 @@ export default function RiskPage() {
         },
       ]
     : [];
+
+  const marginBreakdownSeries: NamedSeries[] = (() => {
+    const points = result?.ok ? result.margin_ledger_series ?? [] : [];
+    return [
+      { name: "Long MV", color: "#199e70", points: points.map((p) => ({ date: p.date, value: p.long_mv })) },
+      { name: "Short MV", color: "#d55181", points: points.map((p) => ({ date: p.date, value: p.short_mv })) },
+      { name: "Margin debit", color: "#c98500", points: points.map((p) => ({ date: p.date, value: p.margin_debit_balance })) },
+      { name: "Revolver balance", color: "#e66767", points: points.map((p) => ({ date: p.date, value: p.revolver_balance })) },
+      { name: "Free cash", color: "#3987e5", points: points.map((p) => ({ date: p.date, value: p.free_cash })) },
+    ];
+  })();
 
   return (
     <div>
@@ -1119,6 +1142,16 @@ export default function RiskPage() {
             <div className="panel-label mb-3">NAV &amp; Revolver Draw</div>
             <MultiSeriesChart series={navDollarSeries} height={160} valueFormat="dollar" />
           </div>
+        </div>
+      )}
+
+      {result?.ok && result.margin_ledger_series && result.margin_ledger_series.length > 0 && (
+        <div className="panel mt-4 p-4">
+          <div className="panel-label mb-3">
+            Cash &amp; Margin Breakdown (Reg T) — long/short market value, margin debit,
+            revolver balance, free cash
+          </div>
+          <MultiSeriesChart series={marginBreakdownSeries} height={200} valueFormat="dollar" />
         </div>
       )}
 

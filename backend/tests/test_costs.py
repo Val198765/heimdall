@@ -17,7 +17,7 @@ def _make_series(n: int, gross_return: float = 0.0, turnover: float = 0.0, lever
 def test_no_leverage_means_zero_financing():
     gross, turnover, leverage = _make_series(10, gross_return=0.001, turnover=0.0, leverage=1.0)
     cm = CostModel()
-    net_returns, nav, revolver_draw, cost_totals = apply_cost_model(gross, turnover, leverage, cm)
+    net_returns, nav, revolver_draw, cost_totals, _ = apply_cost_model(gross, turnover, leverage, cm)
 
     assert (revolver_draw == 0).all()
     assert cost_totals["total_financing"] == 0.0
@@ -27,7 +27,7 @@ def test_no_leverage_means_zero_financing():
 def test_leverage_above_one_triggers_financing_and_matches_haircut():
     gross, turnover, leverage = _make_series(10, gross_return=0.0, turnover=0.0, leverage=2.0)
     cm = CostModel(mer_annual=0.0, commission_bps=0.0, slippage_bps=0.0)
-    net_returns, nav, revolver_draw, cost_totals = apply_cost_model(gross, turnover, leverage, cm)
+    net_returns, nav, revolver_draw, cost_totals, _ = apply_cost_model(gross, turnover, leverage, cm)
 
     # excess = leverage - 1 = 1.0, so draw == prev_nav * collateral_haircut exactly
     assert revolver_draw.iloc[0] == pytest.approx(cm.aum * cm.collateral_haircut)
@@ -38,7 +38,7 @@ def test_leverage_above_one_triggers_financing_and_matches_haircut():
 def test_mer_drags_nav_down_with_no_trading_or_leverage():
     gross, turnover, leverage = _make_series(252, gross_return=0.0, turnover=0.0, leverage=1.0)
     cm = CostModel(mer_annual=0.02, commission_bps=0.0, slippage_bps=0.0, financing_base_rate=0.0, financing_spread=0.0)
-    net_returns, nav, revolver_draw, cost_totals = apply_cost_model(gross, turnover, leverage, cm)
+    net_returns, nav, revolver_draw, cost_totals, _ = apply_cost_model(gross, turnover, leverage, cm)
 
     # over ~1 year, NAV should have dropped roughly by the MER (2%)
     total_return = nav.iloc[-1] / cm.aum - 1
@@ -53,7 +53,7 @@ def test_turnover_triggers_trading_cost():
     leverage = pd.Series([1.0, 1.0, 1.0], index=dates)
     cm = CostModel(commission_bps=10.0, slippage_bps=0.0, mer_annual=0.0, financing_base_rate=0.0, financing_spread=0.0)
 
-    net_returns, nav, revolver_draw, cost_totals = apply_cost_model(gross, turnover, leverage, cm)
+    net_returns, nav, revolver_draw, cost_totals, _ = apply_cost_model(gross, turnover, leverage, cm)
 
     assert cost_totals["total_commission"] == pytest.approx(cm.aum * 1.0 * 10.0 / 10_000)
     assert net_returns.iloc[0] < 0
@@ -64,7 +64,7 @@ def test_zero_cost_model_matches_zero_cost_constant():
     from app.analytics.costs import ZERO_COST
 
     gross, turnover, leverage = _make_series(5, gross_return=0.01, turnover=0.5, leverage=1.5)
-    net_returns, nav, revolver_draw, cost_totals = apply_cost_model(gross, turnover, leverage, ZERO_COST)
+    net_returns, nav, revolver_draw, cost_totals, _ = apply_cost_model(gross, turnover, leverage, ZERO_COST)
 
     assert net_returns.equals(gross)
     assert cost_totals["total_expense_ratio_annualized"] == 0.0
@@ -84,7 +84,7 @@ def test_financing_uses_historical_rate_series_when_synced(tmp_path, monkeypatch
 
     gross, turnover, leverage = _make_series(10, gross_return=0.0, turnover=0.0, leverage=2.0)
     cm = CostModel(mer_annual=0.0, commission_bps=0.0, slippage_bps=0.0, financing_spread=0.0)
-    net_returns, nav, revolver_draw, cost_totals = apply_cost_model(gross, turnover, leverage, cm)
+    net_returns, nav, revolver_draw, cost_totals, _ = apply_cost_model(gross, turnover, leverage, cm)
 
     assert net_returns.iloc[0] == pytest.approx(0.0)  # 0% base rate -> no financing drag
     assert net_returns.iloc[-1] < net_returns.iloc[0]  # 10% base rate -> real financing drag
@@ -101,7 +101,7 @@ def test_zero_cost_model_ignores_historical_rate_even_when_synced(tmp_path, monk
     monkeypatch.setattr(risk_free_rates, "RATE_PATH", rate_path)
 
     gross, turnover, leverage = _make_series(5, gross_return=0.01, turnover=0.5, leverage=1.5)
-    net_returns, nav, revolver_draw, cost_totals = apply_cost_model(gross, turnover, leverage, ZERO_COST)
+    net_returns, nav, revolver_draw, cost_totals, _ = apply_cost_model(gross, turnover, leverage, ZERO_COST)
 
     assert net_returns.equals(gross)
     assert cost_totals["total_expense_ratio_annualized"] == 0.0
@@ -126,7 +126,7 @@ def test_short_exposure_fully_collateralized_by_matching_long_draws_nothing():
         mer_annual=0.0, commission_bps=0.0, slippage_bps=0.0, short_borrow_bps=0.0,
         financing_base_rate=0.0, financing_spread=0.0,
     )
-    net_returns, nav, revolver_draw, cost_totals = apply_cost_model(
+    net_returns, nav, revolver_draw, cost_totals, _ = apply_cost_model(
         gross, turnover, leverage, cm, long_exposure=long_exp, short_exposure=short_exp
     )
     assert (revolver_draw == 0).all()
@@ -138,7 +138,7 @@ def test_short_exposure_beyond_available_collateral_draws_revolver():
     # -- the shortfall must draw the revolver, unlike the no-short-exposure baseline.
     gross, turnover, leverage, long_exp, short_exp = _make_long_short_series(5, long=0.2, short=1.0)
     cm = CostModel(mer_annual=0.0, commission_bps=0.0, slippage_bps=0.0, short_borrow_bps=0.0)
-    net_returns, nav, revolver_draw, cost_totals = apply_cost_model(
+    net_returns, nav, revolver_draw, cost_totals, _ = apply_cost_model(
         gross, turnover, leverage, cm, long_exposure=long_exp, short_exposure=short_exp
     )
     # required = 1.0 * 1.02 = 1.02; available = min(0.2, 1.0) / 1.02 = 0.196...; shortfall > 0
@@ -153,7 +153,7 @@ def test_short_borrow_fee_accrues_on_short_exposure_regardless_of_collateral():
     gross, turnover, leverage, long_exp, short_exp = _make_long_short_series(252, long=0.6, short=0.5)
     cm = CostModel(mer_annual=0.0, commission_bps=0.0, slippage_bps=0.0, short_borrow_bps=50.0,
                     financing_base_rate=0.0, financing_spread=0.0)
-    net_returns, nav, revolver_draw, cost_totals = apply_cost_model(
+    net_returns, nav, revolver_draw, cost_totals, _ = apply_cost_model(
         gross, turnover, leverage, cm, long_exposure=long_exp, short_exposure=short_exp
     )
     assert cost_totals["total_financing"] == 0.0
@@ -184,10 +184,10 @@ def test_reg_t_mode_uses_150pct_not_102pct_for_short_collateral():
     reg_t = CostModel(mer_annual=0.0, commission_bps=0.0, slippage_bps=0.0, short_borrow_bps=0.0,
                        margin_mode="reg_t")
 
-    _, _, institutional_draw, _ = apply_cost_model(
+    _, _, institutional_draw, _, _ = apply_cost_model(
         gross, turnover, leverage, institutional, long_exposure=long_exp, short_exposure=short_exp
     )
-    _, _, reg_t_draw, _ = apply_cost_model(
+    _, _, reg_t_draw, _, _ = apply_cost_model(
         gross, turnover, leverage, reg_t, long_exposure=long_exp, short_exposure=short_exp
     )
 
@@ -201,11 +201,11 @@ def test_reg_t_initial_violation_flags_leverage_beyond_2x():
                     financing_base_rate=0.0, financing_spread=0.0)
 
     gross, turnover, leverage = _make_series(5, gross_return=0.0, turnover=0.0, leverage=2.5)
-    _, _, _, cost_totals = apply_cost_model(gross, turnover, leverage, cm)
+    _, _, _, cost_totals, _ = apply_cost_model(gross, turnover, leverage, cm)
     assert cost_totals["reg_t_initial_violation_days"] == 5
 
     gross, turnover, leverage = _make_series(5, gross_return=0.0, turnover=0.0, leverage=1.5)
-    _, _, _, cost_totals = apply_cost_model(gross, turnover, leverage, cm)
+    _, _, _, cost_totals, _ = apply_cost_model(gross, turnover, leverage, cm)
     assert cost_totals["reg_t_initial_violation_days"] == 0
 
 
@@ -214,7 +214,7 @@ def test_reg_t_maintenance_call_flags_combined_requirement_over_nav():
     cm = CostModel(margin_mode="reg_t", mer_annual=0.0, commission_bps=0.0, slippage_bps=0.0,
                     financing_base_rate=0.0, financing_spread=0.0)
     # 3.0*0.25 + 1.5*0.30 = 1.2 > 1.0 -> maintenance call every day
-    _, _, _, cost_totals = apply_cost_model(
+    _, _, _, cost_totals, _ = apply_cost_model(
         gross, turnover, leverage, cm, long_exposure=long_exp, short_exposure=short_exp
     )
     assert cost_totals["reg_t_maintenance_call_days"] == 5
@@ -225,7 +225,7 @@ def test_institutional_mode_is_unaffected_by_reg_t_fields_existing():
     gross, turnover, leverage, long_exp, short_exp = _make_long_short_series(10, long=0.6, short=0.5)
     cm = CostModel(mer_annual=0.0, commission_bps=0.0, slippage_bps=0.0, short_borrow_bps=0.0)
     assert cm.margin_mode == "institutional"
-    _, _, revolver_draw, cost_totals = apply_cost_model(
+    _, _, revolver_draw, cost_totals, _ = apply_cost_model(
         gross, turnover, leverage, cm, long_exposure=long_exp, short_exposure=short_exp
     )
     assert (revolver_draw == 0).all()

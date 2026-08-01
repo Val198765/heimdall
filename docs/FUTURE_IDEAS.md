@@ -159,7 +159,9 @@ retail-accessible but institutional-capable API) before this can move past the p
 - Multi-benchmark comparison (compare a sleeve against more than one benchmark at once) —
   currently every endpoint takes exactly one `benchmark_symbol`.
 
-## 11. Days-to-liquidate (3% of 30-day ADV)
+## 11. Days-to-liquidate (3% of 30-day ADV) — done (2026-07-30)
+
+**Shipped**: `analytics/liquidity.py` implements exactly this plan. See ROADMAP.md §N.
 
 **What**: per-position (and portfolio-level, worst-case-position) estimated days required to
 exit at a capped participation rate — the industry-standard convention is "no more than X% of a
@@ -187,7 +189,10 @@ exists (Portfolio Builder's sleeve view, or a new panel), plus a portfolio-level
 numbers a PM/allocator actually wants at a glance). Cheap: one rolling-mean per symbol, no
 optimizer or covariance work involved — a good candidate for the "quick, high-value" tier.
 
-## 12. Factor exposure drift monitoring
+## 12. Factor exposure drift monitoring — done (2026-07-30)
+
+**Shipped**: `analytics/attribution.py::sector_exposure_over_time` implements exactly this plan,
+reusing the existing Brinson-Fachler weights-history/sector-map inputs. See ROADMAP.md §N.
 
 **What**: track a sleeve's or blended portfolio's style/sector tilts *over time* across
 rebalances — not just the single point-in-time Brinson-Fachler snapshot (#4, shipped) or the
@@ -212,7 +217,11 @@ correlation to a reference basket" machinery, worth building once and reusing). 
 stacked-area or line chart per sector/factor over the backtest window, flagging (visually, e.g. a
 threshold band) when a tilt moves outside some tolerance band from its start-of-window value.
 
-## 13. Correlation & crowding risk vs. known factor indices
+## 13. Correlation & crowding risk vs. known factor indices — done (2026-07-30)
+
+**Shipped**: `analytics/crowding.py::factor_correlations` implements exactly this plan, and its
+`DEFAULT_FACTOR_PROXIES` basket is reused by Treynor-Black's (#16) factor-adjusted alpha too.
+See ROADMAP.md §N.
 
 **What**: rolling correlation of a sleeve's (or blended portfolio's) daily returns against a small
 basket of known factor/style benchmarks — Momentum, Value, Quality, Low-Vol, Size — to answer "is
@@ -238,7 +247,12 @@ table (full-window) plus an optional rolling-correlation chart, in the same
 "Additional Benchmark Comparisons" family already in `BacktestResultPanel` rather than a wholly
 separate UI section.
 
-## 14. Formal tear sheet / PM letter export
+## 14. Formal tear sheet / PM letter export — done (2026-07-30)
+
+**Shipped**: option 2 (server-generated), not the browser-print stub sketched as option 1 below —
+`reporting/tear_sheet.py` renders real PDF (`reportlab` + `matplotlib`) and multi-sheet Excel
+(`openpyxl`), wired to download buttons on `/backtest/run`, `/portfolio/backtest`, and
+`/risk/optimize`. See ROADMAP.md §N.
 
 **What**: a one-click, print/PDF-ready export of the standard institutional performance
 tear sheet — the stat block (returns, Sharpe, IR, drawdown, the ex-post metrics already
@@ -266,7 +280,10 @@ Start with (1) as the fast, low-risk version; revisit (2) if a durable/archival 
 actual requirement (which likely also means #15's blotter, below, since both want durable
 records).
 
-## 15. Trade blotter / audit trail persistence
+## 15. Trade blotter / audit trail persistence — done (2026-07-30)
+
+**Shipped**: `core/blotter_store.py` implements exactly this plan (append-only, one entry per
+rebalance decision), written from the live execution adapter. See ROADMAP.md §N.
 
 **What**: a durable, append-only record of every rebalance decision made — target weights
 computed, symbols/quantities implied, timestamp, which strategy/sleeve/portfolio produced it —
@@ -346,11 +363,14 @@ endpoint yet (same scope Black-Litterman had).
 
 | Tier | Items | Why here |
 |---|---|---|
-| Quick, high-value, low-risk | #7 (deeper ex-post metrics), #10 (consistency fixes), #8 (API tests + CI), #11 (days-to-liquidate) | Mechanical, additive, no architecture change, no new data sync needed |
-| Medium build | #6 (effective breadth), #2 (Black-Litterman), #3 (Michaud resampling), #13 (correlation & crowding) | Extend the Fundamental Law / risk-budgeting work already in place, moderate new code |
-| Larger build, needs new data | #4 (GICS sync + Brinson-Fachler), #5 (factor risk model), #1 (stress testing), #12 (factor drift monitoring) | Needs a new data sync (#4) or a materially new analytics module (#1, #5, #12) |
-| Reporting / durability, needs a product decision | #14 (tear sheet export), #15 (trade blotter) | Both are "make what's already computed durable/shareable" rather than new analytics — #15 is higher-urgency now that live IBKR trading exists |
+| Quick, high-value, low-risk | #7, #10, #8, #11 — all done | Mechanical, additive, no architecture change, no new data sync needed |
+| Medium build | #6, #2 (superseded by #16), #3, #13 — all done | Extend the Fundamental Law / risk-budgeting work already in place, moderate new code |
+| Larger build, needs new data | #4, #1, #12 — done; #5 (factor risk model) still open | #4/#1/#12 shipped; #5 (PCA/fundamental factor model beyond shrinkage covariance) is the one item in this tier not yet built |
+| Reporting / durability | #14, #15 — done | Both shipped 2026-07-30 (see ROADMAP.md §N) |
 | Biggest, needs an external decision | #9 (live execution) | Mostly done — IBKR paper-trading connection now shipped (see ROADMAP.md); remaining gap is hardening, not the broker decision |
+
+Only #5 (factor risk model) and #9's hardening remain genuinely open as of 2026-07-31 — see
+ROADMAP.md's "Next up" for the current punch list.
 
 Sources consulted: [Bloomberg PORT / Aladdin / BarraOne feature comparison](https://gitnux.org/best/institutional-portfolio-management-software/),
 [Brinson-Fachler attribution](https://www.neoxam.com/datahub/performance-attribution-brinson-fachler-method-explained/),

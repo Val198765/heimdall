@@ -319,34 +319,144 @@ than a "nice to have" one. Worth sequencing *after* the job/progress-bar pattern
 Portfolio Builder and Risk & Optimization (§3), so this feature can reuse that infrastructure
 instead of needing its own.
 
+## 8. Strategy library performance audit (2026-08-01)
+
+**What**: profiled every non-trivial strategy in `data/strategies.json` with a real
+`BacktestEngine.run` call against cached data (S&P 100 / Dow Jones, 2025-01-01 -> 2026-07-24, the
+same ~370-trading-day window used elsewhere in this doc), to find which strategies are worth the
+same "vectorize across symbols" treatment Low-Volatility Anomaly already got, rather than
+guessing from reading the code alone.
+
+| Strategy | Universe | Rebalance | Wall time |
+|---|---|---|---|
+| 200-day Trend Rotation (Dow) | Dow (~30) | monthly | 0.11s |
+| Dow Momentum (proportional conviction) | Dow (~30) | monthly | 0.06s |
+| 12-1 Momentum (S&P 100) | S&P 100 | monthly | 0.16s |
+| Short-Term Reversal (S&P 100) | S&P 100 | daily | 1.37s |
+| Low-Volatility Anomaly (S&P 100) | S&P 100 | weekly | 0.34s |
+| L/S 12-1 Momentum (S&P 100) | S&P 100 | monthly | 0.34s |
+| **RSI(14) Mean Reversion (S&P 100)** | S&P 100 | **daily** | **11.6s** |
+| MACD(12,26,9) Trend Rotation (S&P 100) | S&P 100 | weekly | 4.3s |
+| L/S 20-1 Momentum (Dow, short lookback) | Dow (~30) | daily | 1.9s |
+
+**Finding: RSI(14) Mean Reversion is by far the most expensive strategy in the library**, at
+roughly 3x MACD and 35x the other S&P 100 strategies, despite already having had the "avoid
+chained pandas, use raw numpy" treatment applied (the ~14x speedup documented in its own
+docstring, from `.diff().dropna()` + `.ewm().mean()` to a raw-numpy Wilder-average loop). Its
+remaining cost is that the Wilder-average recursion still runs as a **Python-level loop per
+symbol** (`wilder_average`, called twice, each a `LOOKBACK_WINDOW`=60-element loop) -- with ~100
+S&P 100 symbols and ~370 *daily* rebalance days, that's tens of millions of Python-level loop
+iterations. MACD has an almost identical shape (a recursive EMA loop, called three times per
+symbol) but costs only ~4.3s because it rebalances *weekly* (~33 times over the window, not
+~370) -- **rebalance frequency, not the per-symbol loop shape, is the dominant multiplier here**,
+which is why RSI and MACD (structurally the same kind of cost) land an order of magnitude apart.
+
+**The fix, shipped same-session (2026-08-01)**: applied exactly the rewrite `Low-Volatility
+Anomaly` already has to both RSI and MACD -- stack every eligible symbol's trailing price window
+into one `(n_symbols, LOOKBACK_WINDOW)` numpy matrix, and run the Wilder/EMA recursion as a loop
+over **time steps** (not symbols), each step operating on the whole symbol vector via a plain
+array op. Verified against real data before replacing: MACD's rewrite produces byte-identical
+weights to the original on every overlapping trading day. RSI's is mathematically identical for
+any symbol with sufficient history; the only observed difference is a documented, minor
+data-sufficiency change -- a symbol is now only scored once it has the *full* `LOOKBACK_WINDOW`
+of history (matching Low-Vol Anomaly's own convention), not the bare `RSI_PERIOD+1` the original
+accepted, which excludes one very-recently-listed name (27 total bars, never reaching the full
+window in this backtest) that used to compete for a bottom-decile slot -- traced to a handful of
+days near the end of the measured window where the decile boundary shifts by one name.
+
+**Measured result, same profiling harness as the table above**: RSI 11.6s -> 5.3s (~2.2x). MACD
+4.3s -> 1.6s (~2.7x). Smaller than the ~14-15x "avoid chained pandas" win these strategies already
+had, or Low-Vol Anomaly's own documented ~15-18x further gain from this exact rewrite -- likely
+because a meaningful fraction of the measured wall-clock time is fixed per-rebalance-day engine
+overhead (snapshot construction, membership lookups) that doesn't shrink no matter how fast the
+strategy's own scoring gets, so the *strategy-code-only* speedup is diluted once folded into a
+full `BacktestEngine.run` measurement. Still a real, reproducible ~2-3x win with the code
+otherwise unchanged in behavior.
+
+**Lower-priority findings, measured but not worth acting on yet**:
+- `200-day Trend Rotation (Dow)` still uses a chained-pandas call (`.tail(200).mean()`) per
+  symbol -- the exact anti-pattern the Strategy Console's own UI tip warns about -- but on a
+  30-symbol universe with monthly rebalancing its absolute cost is already negligible (0.11s
+  over the whole window). Worth fixing for consistency with the rest of the vectorized
+  strategies, not for performance.
+- `10% Vol-Target Overlay (SPY)` has the same chained-pandas shape
+  (`.tail(21).pct_change().dropna().std()`) but runs on exactly one symbol -- effectively zero
+  measurable cost, not worth touching.
+- The 12-1 Momentum family (S&P 100, S&P 500, both L/S variants, the param-tunable version) all
+  share the identical two-bare-`.iloc[]`-read scoring loop -- already about as cheap as a
+  Python-level per-symbol loop gets, and rebalances monthly. `L/S 12-1 Momentum (S&P 500)` (the
+  largest-universe strategy in the library by design, per its own docstring) wasn't re-measured
+  this session -- this environment's local Norgate/DuckDB cache didn't have live-fallback
+  available for a full, fresh S&P 500 run -- but it's architecturally identical code at ~5x the
+  symbol count of the already-cheap S&P 100 version, so no vectorization work is expected to beat
+  RSI/MACD in priority. Worth a quick re-check next session if a full S&P 500 sync is available.
+
 ---
 
 ## Prioritized punch list
 
 Roughly ordered by (impact so far measured) / (effort to fix), not by section order.
-**Done** items are struck through in spirit (kept for context, not deleted) -- three of eight
-landed this session.
+**Done** items are struck through in spirit (kept for context, not deleted). Three of eight
+landed in the 2026-07-29 session; three more (#3/§6, #8's sleeve-parallelization half, #9)
+landed 2026-07-31; #10 and #11 landed 2026-08-01, the same session as the audit that found them
+(§8). Only Michaud resampling's standalone-cost measurement (the other half of the original #8)
+and #12 (low-priority cleanup) remain open.
 
 1. ~~**Stop double-fetching price data in `/backtest/run`'s response building**~~ -- **done**
    (§0/§2). Verified byte-identical output, 148 tests still pass.
 2. ~~**Extend the job/progress-bar pattern to `/portfolio/backtest` and `/risk/optimize`**~~ --
    **done** (§3). Reused `backend/app/core/jobs.py` as-is.
-3. **Fix the efficient frontier's straight-line-by-construction issue** (§6). Root cause is
-   fully diagnosed and confirmed with two independent test cases; three fix directions sketched,
-   none implemented yet -- needs a product decision on which (a true curve via an equality
-   constraint vs. reframing around `target_volatility` vs. relabeling the current chart honestly)
-   before writing code.
+3. ~~**Fix the efficient frontier's straight-line-by-construction issue**~~ (§6) -- **done**
+   (2026-07-31). Went with fix direction #1: `mean_variance_weights` gained a `full_investment`
+   flag (`sum(w) == max_gross_leverage` equality) used only by `efficient_frontier`, breaking the
+   scale-invariance that collapsed the sweep to a ray from the origin. Verified against the same
+   two test cases that diagnosed the bug (default demo sleeves, and the less-correlated Dow
+   L/S-momentum-vs-Low-Vol pair) -- both now trace a non-constant return/volatility ratio. The
+   Risk & Optimization frontier panel is also relabeled ("full-investment sweep") per fix
+   direction #3, since it now solves a genuinely different constraint set than the single
+   allocation solved above it.
 4. ~~**Vectorize `brinson_fachler_over_time`'s per-day Python loop**~~ -- **done** (§2).
 5. ~~**Fix the "Unclassified" sector's near-infinite `selection`/`interaction` values**~~ --
    **done** (§2), via a `_MIN_SECTOR_WEIGHT` floor.
 6. ~~**Memoize `buildChartSeries`/`navDollarSeries` in `BacktestResultPanel`**~~ -- **done** (§5).
 7. ~~**Add a "this strategy's per-symbol code will be slow" nudge in the Strategy Console**~~ --
    **done** (§2), a tip below the code editor.
-8. **Prototype parallelizing sleeve execution** (§3) and **measure Michaud resampling's
-   standalone cost** (§4) -- both flagged but not yet measured/prototyped. Now that #2's
-   job/progress pattern covers `/portfolio/backtest` and `/risk/optimize`, this is lower-urgency
-   from a UX standpoint (a slow multi-sleeve run at least shows real progress now), but the
-   underlying wall-clock cost is still there.
-9. **Per-strategy-parameter optimization in Walk-Forward** (§7) -- a real feature, not a bugfix;
-   can now reuse the job/progress infrastructure from #2, which was the main blocker to
-   sequencing this sooner.
+8. ~~**Prototype parallelizing sleeve execution**~~ (§3) -- **done** (2026-07-31). Measured
+   threading (`ThreadPoolExecutor`, no shared `data_cache`) vs. sequential on a real 5-sleeve
+   S&P 100 blend: threading gave no reliable win (0.95x-1.31x across six repeated runs, i.e.
+   noise, not signal) -- the per-day strategy loop is GIL-bound Python, and losing the shared
+   `data_cache` outweighed whatever numpy-release benefit threading offered. Multiprocessing
+   (`ProcessPoolExecutor`, one process per sleeve, each reconstructing its own feed since a live
+   `DuckDBFeed`'s `duckdb` connection can't cross a process boundary) genuinely parallelizes that
+   CPU-bound loop: ~16s wall-clock vs. ~35-40s sequential on the same 5-sleeve blend (~2.2x),
+   bottlenecked by the single slowest sleeve's own compute time rather than the sum of all five.
+   Shipped as an opt-in `parallel` flag on `compute_sleeve_returns` (default off, same
+   "measure first" posture as Michaud resampling) -- only takes effect for the real
+   `default_feed` singleton and `len(sleeves) > 1`; any other feed (tests' `FakeFeed`) silently
+   stays sequential rather than raising. Wired as `parallel_sleeves` on `/portfolio/backtest`,
+   `/risk/optimize`, and `/risk/walk-forward`, with a matching checkbox in Portfolio Builder and
+   Risk & Optimization. **Measuring Michaud resampling's standalone cost** (§4) is still open --
+   not measured this session.
+9. ~~**Per-strategy-parameter optimization in Walk-Forward**~~ (§7) -- **done** (2026-07-31). A
+   strategy declares `PARAM_GRID = {"NAME": [v1, v2, ...]}` alongside a `PARAMS = {"NAME":
+   default}` dict it reads at call time; `compile_on_rebalance` parses the grid and can force
+   specific values onto a strategy's own `PARAMS` dict in place (no recompile needed) via a new
+   `param_overrides` argument. New `analytics/param_walk_forward.py` reuses the job/progress
+   infrastructure from #2 as sketched, but turned out cheaper than the original sketch assumed:
+   since a strategy's per-day decision never depends on how a walk-forward loop later carves up
+   the date range, one full-span `BacktestEngine.run` per grid combination is enough -- the
+   rolling train/test windows are pure slicing of those already-computed daily series -- so the
+   cost is `len(combinations)` backtest runs, not `len(combinations) * window_count`. New
+   `/backtest/param-walk-forward` (+ job/poll variants) and a Strategy Console panel; a new demo
+   strategy ("12-1 Momentum (S&P 100, param-tunable)") exercises it end-to-end.
+10. ~~**Vectorize RSI(14) Mean Reversion's Wilder-average recursion across symbols**~~ (§8) --
+    **done** (2026-08-01, same session as the audit). 11.6s -> 5.3s (~2.2x). Verified
+    mathematically identical to the original for any symbol with sufficient history; one
+    documented, minor data-sufficiency behavior change (see §8) affects a handful of days near
+    the end of the measured window.
+11. ~~**Same vectorization for MACD(12,26,9) Trend Rotation**~~ (§8) -- **done** (2026-08-01).
+    4.3s -> 1.6s (~2.7x). Verified byte-identical to the original on every overlapping trading
+    day.
+12. **(Low priority) Replace `200-day Trend Rotation`'s `.tail(200).mean()` with raw numpy** (§8)
+    -- a real anti-pattern instance, but measured at 0.11s total on a 30-symbol universe, so this
+    is a consistency cleanup, not a performance fix. Do it opportunistically, not urgently.

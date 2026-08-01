@@ -4,6 +4,8 @@ import { useEffect, useState } from "react";
 import { apiDelete, apiGet, apiPost, downloadFile } from "@/lib/api";
 import { BacktestResultPanel, type BacktestResultShape } from "../components/BacktestResultPanel";
 import { CodeEditor } from "../components/CodeEditor";
+import { Collapsible } from "../components/Collapsible";
+import { MultiSeriesChart, type NamedSeries } from "../components/MultiSeriesChart";
 import type { SavedStrategy } from "../components/StrategyPicker";
 import { SymbolTypeahead } from "../components/SymbolTypeahead";
 import { UniversePicker } from "../components/UniversePicker";
@@ -25,13 +27,41 @@ type RunResult = {
 };
 
 type UniverseMode = "symbols" | "index";
-type OutputMode = "weights" | "backtest";
+type OutputMode = "weights" | "backtest" | "walk-forward";
 
 type BacktestJobStatus = {
   status: "running" | "done" | "error";
   completed: number;
   total: number;
   result: BacktestResultShape | null;
+  error: string | null;
+};
+
+type ParamWalkForwardSegment = {
+  train_start: string;
+  train_end: string;
+  test_start: string;
+  test_end: string;
+  params: Record<string, number | string>;
+  in_sample_sharpe: number | null;
+  out_of_sample_sharpe: number | null;
+  out_of_sample_active_return_annualized: number | null;
+};
+
+type ParamWalkForwardResult = {
+  ok: boolean;
+  param_grid: Record<string, (number | string)[]>;
+  segments: ParamWalkForwardSegment[];
+  series: { date: string; out_of_sample_cum_return: number; benchmark_cum_return: number }[];
+  out_of_sample_metrics: { sharpe: number | null; active_return_annualized: number | null } | null;
+  error: string | null;
+};
+
+type ParamWalkForwardJobStatus = {
+  status: "running" | "done" | "error";
+  completed: number;
+  total: number;
+  result: ParamWalkForwardResult | null;
   error: string | null;
 };
 
@@ -58,6 +88,12 @@ export default function StrategiesPage() {
   const [maxGrossLeverage, setMaxGrossLeverage] = useState(1.0);
   const [lookbackDays, setLookbackDays] = useState(0);
   const [enforceMembershipEligibility, setEnforceMembershipEligibility] = useState(false);
+
+  const [trainWindowDays, setTrainWindowDays] = useState(126);
+  const [testWindowDays, setTestWindowDays] = useState(21);
+  const [walkForwardRunning, setWalkForwardRunning] = useState(false);
+  const [walkForwardResult, setWalkForwardResult] = useState<ParamWalkForwardResult | null>(null);
+  const [walkForwardProgress, setWalkForwardProgress] = useState<{ completed: number; total: number } | null>(null);
 
   const [strategyName, setStrategyName] = useState("");
   const [library, setLibrary] = useState<SavedStrategy[]>([]);
@@ -145,6 +181,57 @@ export default function StrategiesPage() {
     } finally {
       setBacktestRunning(false);
       setBacktestProgress(null);
+    }
+  };
+
+  const buildParamWalkForwardRequest = () => ({
+    code,
+    symbols: universeMode === "symbols" ? symbols.split(",").map((s) => s.trim()).filter(Boolean) : null,
+    universe_index: universeMode === "index" ? universeIndex : null,
+    benchmark_symbol: benchmark,
+    start,
+    end,
+    lookback_days: lookbackDays,
+    enforce_membership_eligibility: universeMode === "index" ? enforceMembershipEligibility : false,
+    train_window_days: trainWindowDays,
+    test_window_days: testWindowDays,
+  });
+
+  const runWalkForward = async () => {
+    setWalkForwardRunning(true);
+    setWalkForwardResult(null);
+    setWalkForwardProgress(null);
+    setOutputMode("walk-forward");
+    try {
+      const { job_id } = await apiPost<{ job_id: string }>(
+        "/backtest/param-walk-forward/start",
+        buildParamWalkForwardRequest()
+      );
+
+      for (;;) {
+        const status = await apiGet<ParamWalkForwardJobStatus>(`/backtest/param-walk-forward/${job_id}`);
+        if (status.status === "running") {
+          setWalkForwardProgress({ completed: status.completed, total: status.total });
+          await sleep(400);
+          continue;
+        }
+        if (status.status === "done" && status.result) {
+          setWalkForwardResult(status.result);
+        } else {
+          setWalkForwardResult({
+            ok: false, param_grid: {}, segments: [], series: [], out_of_sample_metrics: null,
+            error: status.error ?? "Walk-forward search failed.",
+          });
+        }
+        break;
+      }
+    } catch (e) {
+      setWalkForwardResult({
+        ok: false, param_grid: {}, segments: [], series: [], out_of_sample_metrics: null, error: String(e),
+      });
+    } finally {
+      setWalkForwardRunning(false);
+      setWalkForwardProgress(null);
     }
   };
 
@@ -327,6 +414,67 @@ export default function StrategiesPage() {
             )}
           </div>
 
+          <div className="mt-3 border-t pt-3" style={{ borderColor: "var(--border)" }}>
+            <Collapsible title="Walk-Forward parameter search">
+              <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                Requires the code to declare a module-level <code>PARAM_GRID</code> (candidate values) alongside a
+                <code> PARAMS</code> dict it reads at call time (e.g. <code>PARAMS[&quot;FAST&quot;]</code> instead of
+                a hardcoded local constant). Rolls a training window forward, picks the best in-sample-Sharpe
+                combination from the grid on each step, and scores that fixed choice on the following unseen test
+                window — the same overfitting check Walk-Forward already applies to sleeve allocation weights,
+                extended to a strategy&apos;s own tunable constants.
+              </p>
+              <div className="mt-2 grid grid-cols-2 gap-2">
+                <label className="block">
+                  <span className="panel-label mb-1 block">Train window (trading days)</span>
+                  <input
+                    type="number"
+                    step="1"
+                    min="2"
+                    className="input"
+                    value={trainWindowDays}
+                    onChange={(e) => setTrainWindowDays(parseInt(e.target.value, 10) || 126)}
+                  />
+                </label>
+                <label className="block">
+                  <span className="panel-label mb-1 block">Test window (trading days)</span>
+                  <input
+                    type="number"
+                    step="1"
+                    min="1"
+                    className="input"
+                    value={testWindowDays}
+                    onChange={(e) => setTestWindowDays(parseInt(e.target.value, 10) || 21)}
+                  />
+                </label>
+              </div>
+              <button onClick={runWalkForward} disabled={walkForwardRunning} className="btn-primary mt-2">
+                {walkForwardRunning ? "Searching…" : "Run walk-forward parameter search"}
+              </button>
+              {walkForwardRunning && (
+                <div className="mt-2">
+                  <div className="h-1.5 w-full overflow-hidden rounded-full" style={{ background: "var(--panel-raised)" }}>
+                    <div
+                      className="h-full rounded-full transition-all"
+                      style={{
+                        background: "var(--series-1)",
+                        width:
+                          walkForwardProgress && walkForwardProgress.total > 0
+                            ? `${Math.min(100, (walkForwardProgress.completed / walkForwardProgress.total) * 100)}%`
+                            : "8%",
+                      }}
+                    />
+                  </div>
+                  <p className="mt-1 text-[11px] tabular" style={{ color: "var(--text-muted)" }}>
+                    {walkForwardProgress && walkForwardProgress.total > 0
+                      ? `${walkForwardProgress.completed} / ${walkForwardProgress.total} parameter combinations`
+                      : "Starting…"}
+                  </p>
+                </div>
+              )}
+            </Collapsible>
+          </div>
+
           <div className="mt-3 flex gap-2">
             <button onClick={run} disabled={running} className="btn-primary flex-1">
               {running ? "Running…" : "Run weights"}
@@ -396,6 +544,16 @@ export default function StrategiesPage() {
               >
                 Backtest
               </button>
+              <button
+                onClick={() => setOutputMode("walk-forward")}
+                className="rounded px-2 py-0.5 text-[11px] font-medium"
+                style={{
+                  background: outputMode === "walk-forward" ? "var(--series-1)" : "var(--panel-raised)",
+                  color: outputMode === "walk-forward" ? "var(--plane)" : "var(--text-secondary)",
+                }}
+              >
+                Walk-Forward
+              </button>
             </div>
           </div>
 
@@ -442,6 +600,91 @@ export default function StrategiesPage() {
                 onExportPdf={() => downloadFile("/backtest/run/report/pdf", buildBacktestRequest(), "tear_sheet.pdf")}
                 onExportExcel={() => downloadFile("/backtest/run/report/excel", buildBacktestRequest(), "tear_sheet.xlsx")}
               />
+            </div>
+          )}
+
+          {outputMode === "walk-forward" && (
+            <div className="max-h-[36rem] overflow-auto">
+              {!walkForwardResult && (
+                <p className="text-[12px]" style={{ color: "var(--text-muted)" }}>No walk-forward search run yet.</p>
+              )}
+              {walkForwardResult && !walkForwardResult.ok && (
+                <p className="whitespace-pre-wrap text-[12px]" style={{ color: "var(--status-critical)" }}>
+                  {walkForwardResult.error}
+                </p>
+              )}
+              {walkForwardResult && walkForwardResult.ok && (
+                <>
+                  {walkForwardResult.out_of_sample_metrics && (
+                    <div className="mb-3 grid grid-cols-2 gap-2 text-[12px]">
+                      <div>
+                        <span className="panel-label mr-1">OOS Sharpe</span>
+                        <span className="tabular">
+                          {walkForwardResult.out_of_sample_metrics.sharpe?.toFixed(2) ?? "—"}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="panel-label mr-1">OOS Active Return (ann.)</span>
+                        <span className="tabular">
+                          {walkForwardResult.out_of_sample_metrics.active_return_annualized != null
+                            ? `${(walkForwardResult.out_of_sample_metrics.active_return_annualized * 100).toFixed(2)}%`
+                            : "—"}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+                  {walkForwardResult.series.length > 0 && (
+                    <MultiSeriesChart
+                      series={
+                        [
+                          {
+                            name: "Out-of-sample",
+                            color: "#3987e5",
+                            points: walkForwardResult.series.map((p) => ({
+                              date: p.date, value: p.out_of_sample_cum_return * 100,
+                            })),
+                          },
+                          {
+                            name: `Benchmark (${benchmark})`,
+                            color: "#898781",
+                            points: walkForwardResult.series.map((p) => ({
+                              date: p.date, value: p.benchmark_cum_return * 100,
+                            })),
+                          },
+                        ] as NamedSeries[]
+                      }
+                    />
+                  )}
+                  <table className="mt-3 w-full text-left text-[12px]">
+                    <thead>
+                      <tr className="panel-label">
+                        <th className="pb-1.5 pr-4">Train</th>
+                        <th className="pb-1.5 pr-4">Test</th>
+                        <th className="pb-1.5 pr-4">Chosen params</th>
+                        <th className="pb-1.5 pr-4">In-sample Sharpe</th>
+                        <th className="pb-1.5">OOS Sharpe</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {walkForwardResult.segments.map((seg, i) => (
+                        <tr key={i} className="border-t" style={{ borderColor: "var(--gridline)" }}>
+                          <td className="tabular py-1 pr-4" style={{ color: "var(--text-secondary)" }}>
+                            {seg.train_start} → {seg.train_end}
+                          </td>
+                          <td className="tabular py-1 pr-4" style={{ color: "var(--text-secondary)" }}>
+                            {seg.test_start} → {seg.test_end}
+                          </td>
+                          <td className="tabular py-1 pr-4" style={{ color: "var(--text-primary)" }}>
+                            {Object.entries(seg.params).map(([k, v]) => `${k}=${v}`).join(", ")}
+                          </td>
+                          <td className="tabular py-1 pr-4">{seg.in_sample_sharpe?.toFixed(2) ?? "—"}</td>
+                          <td className="tabular py-1">{seg.out_of_sample_sharpe?.toFixed(2) ?? "—"}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </>
+              )}
             </div>
           )}
         </div>

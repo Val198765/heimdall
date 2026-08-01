@@ -21,7 +21,21 @@ def mean_variance_weights(
     bounds: dict[str, tuple[float, float]],
     max_gross_leverage: float,
     risk_aversion: float,
+    full_investment: bool = False,
 ) -> pd.Series:
+    """Solve `maximize mu.w - risk_aversion * w'Sigma w` subject to per-sleeve bounds and a
+    gross leverage constraint.
+
+    `full_investment=False` (default, used for the "solve me one allocation" endpoints) treats
+    `max_gross_leverage` as a cap (`sum(abs(w)) <= max_gross_leverage`) -- deliberately loose,
+    since a sleeve mix need not sum to 1 here (supports cash/leverage). That same looseness makes
+    the objective scale-invariant in `w` (`return(t*w) = t*return(w)`, `vol(t*w) = t*vol(w)`), so
+    sweeping `risk_aversion` alone just traces a ray from the origin at different distances, not a
+    curve -- see ENGINE_ISSUES.md §6. `full_investment=True` (used only by `efficient_frontier`)
+    instead pins `sum(w) == max_gross_leverage` as an equality, breaking that scale-invariance so
+    the sweep traces an actual Markowitz-style curve, at the cost of no longer matching the exact
+    constraint set `/risk/optimize` solves for on a single allocation.
+    """
     names = list(mu.index)
     mu_arr = mu.reindex(names).to_numpy()
     cov_arr = cov.reindex(index=names, columns=names).to_numpy()
@@ -33,13 +47,25 @@ def mean_variance_weights(
         return risk_aversion * variance - expected_return
 
     x0 = np.array([(lo + hi) / 2 for lo, hi in bounds_list])
-    gross = np.abs(x0).sum()
-    if gross > max_gross_leverage and gross > 0:
-        x0 = x0 * (max_gross_leverage / gross)
+    if full_investment:
+        total = x0.sum()
+        if abs(total) > 1e-12:
+            x0 = x0 * (max_gross_leverage / total)
+        else:
+            x0 = np.full(len(names), max_gross_leverage / len(names)) if names else x0
+    else:
+        gross = np.abs(x0).sum()
+        if gross > max_gross_leverage and gross > 0:
+            x0 = x0 * (max_gross_leverage / gross)
 
-    constraints = [
-        {"type": "ineq", "fun": lambda w: max_gross_leverage - np.sum(np.abs(w))},
-    ]
+    if full_investment:
+        constraints = [
+            {"type": "eq", "fun": lambda w: np.sum(w) - max_gross_leverage},
+        ]
+    else:
+        constraints = [
+            {"type": "ineq", "fun": lambda w: max_gross_leverage - np.sum(np.abs(w))},
+        ]
 
     result = minimize(
         objective,
@@ -215,12 +241,24 @@ def efficient_frontier(
     max_gross_leverage: float,
     n_points: int = 12,
 ) -> list[dict]:
-    """Sweeps risk_aversion across a wide range and solves at each point, tracing out the
-    (volatility, expected_return) frontier this bound/leverage-constrained problem can reach."""
+    """Sweeps risk_aversion across a wide range and solves at each point under a full-investment
+    equality constraint (`sum(w) == max_gross_leverage`), tracing out a true Markowitz-style
+    (volatility, expected_return) curve.
+
+    This intentionally solves a *different* constraint set than a single `/risk/optimize` call
+    (which allows `sum(abs(w)) <= max_gross_leverage` as a cap, not an equality, so cash/leverage
+    flexibility is preserved for an actual allocation decision). Under the looser inequality, the
+    objective is scale-invariant in `w` and sweeping `risk_aversion` alone traces a straight ray
+    from the origin, not a curve -- see ENGINE_ISSUES.md §6 for the full diagnosis. Pinning full
+    investment here is fix direction #1 from that writeup: the frontier is a distinct "what's the
+    best risk/return trade-off at each investment level" chart, not a literal preview of what
+    `/risk/optimize` would pick for a given `risk_aversion`."""
 
     points = []
     for risk_aversion in np.geomspace(0.1, 50, n_points):
-        weights = mean_variance_weights(mu, cov, bounds, max_gross_leverage, risk_aversion)
+        weights = mean_variance_weights(
+            mu, cov, bounds, max_gross_leverage, risk_aversion, full_investment=True
+        )
         expected_return, volatility = portfolio_stats(weights, mu, cov)
         points.append(
             {

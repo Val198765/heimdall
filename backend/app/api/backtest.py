@@ -6,6 +6,7 @@ from pydantic import BaseModel, model_validator
 
 from app.analytics.costs import CostModel
 from app.analytics.ex_post import compute_metrics
+from app.analytics.param_walk_forward import param_grid_walk_forward
 from app.api.schemas import (
     BenchmarkComparison,
     CostTotals,
@@ -122,7 +123,7 @@ def _run_backtest_internal(
 
     lookback_days = 0
     try:
-        on_rebalance, code_warmup_days, code_rebalance_frequency = compile_on_rebalance(request.code)
+        on_rebalance, code_warmup_days, code_rebalance_frequency, _param_grid = compile_on_rebalance(request.code)
         lookback_days = max(request.lookback_days, code_warmup_days)
         strategy = CodeStrategy(on_rebalance)
         engine = BacktestEngine(default_feed)
@@ -301,4 +302,163 @@ def export_backtest_report_excel(request: RunBacktestRequest) -> Response:
         content=xlsx_bytes,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": "attachment; filename=tear_sheet.xlsx"},
+    )
+
+
+class ParamWalkForwardRequest(BaseModel):
+    code: str
+    symbols: list[str] | None = None
+    universe_index: str | None = None
+    benchmark_symbol: str
+    start: date
+    end: date
+    lookback_days: int = 0
+    enforce_membership_eligibility: bool = False
+    # Trading days used to search the strategy's own PARAM_GRID on each step, and trading days
+    # that step's chosen combination is then held out-of-sample before the window rolls forward
+    # and re-searches. Same convention/defaults as the sleeve-weight walk-forward endpoint.
+    train_window_days: int = 126
+    test_window_days: int = 21
+
+    @model_validator(mode="after")
+    def _exactly_one_universe_source(self) -> "ParamWalkForwardRequest":
+        if bool(self.symbols) == bool(self.universe_index):
+            raise ValueError("Provide exactly one of `symbols` or `universe_index`.")
+        return self
+
+
+class ParamWalkForwardSegmentResult(BaseModel):
+    train_start: str
+    train_end: str
+    test_start: str
+    test_end: str
+    params: dict[str, object]
+    in_sample_sharpe: float | None
+    out_of_sample_sharpe: float | None
+    out_of_sample_active_return_annualized: float | None
+
+
+class ParamWalkForwardSeriesPoint(BaseModel):
+    date: str
+    out_of_sample_cum_return: float
+    benchmark_cum_return: float
+
+
+class ParamWalkForwardResponse(BaseModel):
+    ok: bool
+    param_grid: dict[str, list] = {}
+    segments: list[ParamWalkForwardSegmentResult] = []
+    series: list[ParamWalkForwardSeriesPoint] = []
+    out_of_sample_metrics: Metrics | None = None
+    error: str | None = None
+
+
+def _run_param_walk_forward(
+    request: ParamWalkForwardRequest, progress_cb: Callable[[int, int], None] | None = None
+) -> ParamWalkForwardResponse:
+    """Per-strategy-parameter Walk-Forward -- see `analytics/param_walk_forward.py`. Distinct
+    from `/risk/walk-forward` (which re-solves *sleeve allocation weights* on a fixed set of
+    strategies); this searches one strategy's own declared `PARAM_GRID` instead."""
+    settings = load_settings()
+    risk_free = effective_risk_free_rate(settings.risk_free_rate)
+
+    try:
+        result = param_grid_walk_forward(
+            request.code,
+            default_feed,
+            request.benchmark_symbol,
+            request.start,
+            request.end,
+            request.train_window_days,
+            request.test_window_days,
+            symbols=request.symbols,
+            universe_index=request.universe_index,
+            lookback_days=request.lookback_days,
+            enforce_membership_eligibility=request.enforce_membership_eligibility,
+            rebalance_frequency=settings.rebalance_frequency,
+            risk_free=risk_free if isinstance(risk_free, float) else 0.0,
+            progress_cb=progress_cb,
+        )
+    except (StrategyRunError, ValueError) as exc:
+        return ParamWalkForwardResponse(ok=False, error=str(exc))
+    except Exception as exc:  # noqa: BLE001 - surface engine/data errors to the caller
+        return ParamWalkForwardResponse(ok=False, error=str(exc))
+
+    if result.out_of_sample_returns.empty:
+        return ParamWalkForwardResponse(
+            ok=False,
+            error="No full train+test window fit in the requested date range -- widen it or shorten the windows.",
+            param_grid=result.param_grid,
+        )
+
+    oos_benchmark = result.benchmark_returns.reindex(result.out_of_sample_returns.index).fillna(0.0)
+    oos_cum = (1 + result.out_of_sample_returns).cumprod() - 1
+    benchmark_cum = (1 + oos_benchmark).cumprod() - 1
+
+    series = [
+        ParamWalkForwardSeriesPoint(
+            date=str(d.date()), out_of_sample_cum_return=float(o), benchmark_cum_return=float(b)
+        )
+        for d, o, b in zip(oos_cum.index, oos_cum.to_numpy(), benchmark_cum.to_numpy())
+    ]
+
+    out_of_sample_metrics = Metrics(
+        **compute_metrics(result.out_of_sample_returns, oos_benchmark, risk_free)
+    )
+
+    return ParamWalkForwardResponse(
+        ok=True,
+        param_grid=result.param_grid,
+        segments=[
+            ParamWalkForwardSegmentResult(
+                train_start=str(seg.train_start),
+                train_end=str(seg.train_end),
+                test_start=str(seg.test_start),
+                test_end=str(seg.test_end),
+                params=seg.params,
+                in_sample_sharpe=seg.in_sample_sharpe,
+                out_of_sample_sharpe=seg.out_of_sample_sharpe,
+                out_of_sample_active_return_annualized=seg.out_of_sample_active_return_annualized,
+            )
+            for seg in result.segments
+        ],
+        series=series,
+        out_of_sample_metrics=out_of_sample_metrics,
+    )
+
+
+@router.post("/param-walk-forward", response_model=ParamWalkForwardResponse)
+def run_param_walk_forward(request: ParamWalkForwardRequest) -> ParamWalkForwardResponse:
+    return _run_param_walk_forward(request)
+
+
+class StartParamWalkForwardResponse(BaseModel):
+    job_id: str
+
+
+class ParamWalkForwardJobStatus(BaseModel):
+    status: str  # running | done | error
+    completed: int = 0
+    total: int = 0
+    result: ParamWalkForwardResponse | None = None
+    error: str | None = None
+
+
+@router.post("/param-walk-forward/start", response_model=StartParamWalkForwardResponse)
+def start_param_walk_forward(request: ParamWalkForwardRequest) -> StartParamWalkForwardResponse:
+    """Backgrounds the param-grid search -- a `k`-combination grid means `k` full-span backtest
+    runs (see `analytics/param_walk_forward.py`'s efficiency note), which can add up quickly on
+    a large universe, so this follows the same job/poll pattern as `/run/start`."""
+    job = create_job()
+    run_in_background(job, lambda progress_cb: _run_param_walk_forward(request, progress_cb))
+    return StartParamWalkForwardResponse(job_id=job.id)
+
+
+@router.get("/param-walk-forward/{job_id}", response_model=ParamWalkForwardJobStatus)
+def get_param_walk_forward_status(job_id: str) -> ParamWalkForwardJobStatus:
+    job = get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found (it may have expired).")
+    return ParamWalkForwardJobStatus(
+        status=job.status, completed=job.completed, total=job.total, result=job.result, error=job.error
     )

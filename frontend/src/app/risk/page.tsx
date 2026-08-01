@@ -210,6 +210,7 @@ export default function RiskPage() {
   const [weightingLibraryRefreshKey, setWeightingLibraryRefreshKey] = useState(0);
   const [runResampling, setRunResampling] = useState(false);
   const [nResamples, setNResamples] = useState(300);
+  const [parallelSleeves, setParallelSleeves] = useState(false);
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState<{ completed: number; total: number } | null>(null);
   const [result, setResult] = useState<OptimizeResponse | null>(null);
@@ -279,6 +280,7 @@ export default function RiskPage() {
     weighting_code: optimizeMode === "custom" ? weightingCode : null,
     run_resampling: runResampling,
     n_resamples: nResamples,
+    parallel_sleeves: parallelSleeves,
   });
 
   const [exporting, setExporting] = useState<"pdf" | "excel" | null>(null);
@@ -395,6 +397,7 @@ export default function RiskPage() {
         weighting_code: optimizeMode === "custom" ? weightingCode : null,
         train_window_days: trainWindowDays,
         test_window_days: testWindowDays,
+        parallel_sleeves: parallelSleeves,
       });
       setWalkForwardResult(res);
     } catch (e) {
@@ -973,6 +976,20 @@ export default function RiskPage() {
                   />
                 </label>
               )}
+              <label className="mt-3 flex items-center gap-2 text-[12px] font-medium">
+                <input
+                  type="checkbox"
+                  checked={parallelSleeves}
+                  onChange={(e) => setParallelSleeves(e.target.checked)}
+                />
+                Run sleeves in parallel
+              </label>
+              <p className="mt-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                Runs each sleeve&apos;s backtest in its own process instead of one after another — measured ~2x
+                faster on a real 5-sleeve blend, but only worth it with several sleeves and/or slow strategy code,
+                since every process re-fetches its own price data instead of sharing one cached fetch. Off by
+                default for that reason.
+              </p>
             </Collapsible>
           </div>
 
@@ -1021,9 +1038,16 @@ export default function RiskPage() {
         </div>
 
         <div className="panel p-4">
-          <div className="panel-label mb-3">Efficient Frontier (bounds-constrained)</div>
+          <div className="panel-label mb-3">Efficient Frontier (full-investment sweep)</div>
           {result?.ok ? (
-            <FrontierChart points={result.frontier} selected={selectedFrontierPoint} />
+            <>
+              <FrontierChart points={result.frontier} selected={selectedFrontierPoint} />
+              <p className="mt-2 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                Traced at full investment (sleeve weights sum to the leverage target below), not the looser
+                cash/leverage-flexible bound the allocation above actually solves under — pinning full investment is
+                what makes this a genuine curve instead of a straight ray from the origin.
+              </p>
+            </>
           ) : (
             <p className="text-[12px]" style={{ color: "var(--text-muted)" }}>Run an optimization to see the frontier.</p>
           )}

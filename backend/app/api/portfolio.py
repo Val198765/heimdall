@@ -63,6 +63,10 @@ class BlendRequest(BaseModel):
     end: date
     cost_model: CostModel | None = None
     compare_benchmark_symbols: list[str] = []
+    # Off by default -- see `engine/sleeves.py::compute_sleeve_returns`'s `parallel` docstring
+    # for the measurements behind this. Only actually parallelizes (one OS process per sleeve)
+    # when there's more than one sleeve; a single-sleeve blend ignores this.
+    parallel_sleeves: bool = False
 
 
 class BlendSeriesPoint(BaseModel):
@@ -137,6 +141,7 @@ def _run_portfolio_backtest_internal(
             rebalance_frequency=settings.rebalance_frequency,
             progress_cb=progress_cb,
             data_cache=data_cache,
+            parallel=request.parallel_sleeves,
         )
     except StrategyRunError as exc:
         return BlendResponse(ok=False, error=str(exc)), None, None, None

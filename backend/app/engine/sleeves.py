@@ -4,13 +4,15 @@ sleeve's returns/turnover/leverage are computed identically in both places."""
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from datetime import date
 
 import pandas as pd
 
 from app.data.feed import DataFeed
-from app.engine.backtest import BacktestEngine, BacktestResult
+from app.engine.backtest import BacktestEngine, BacktestResult, universe_data_key
 from app.engine.runner import CodeStrategy, StrategyRunError, compile_on_rebalance
 
 
@@ -35,6 +37,97 @@ class SleeveSpec:
         self.enforce_membership_eligibility = enforce_membership_eligibility
 
 
+def _run_one_sleeve_in_process(
+    args: tuple[str, str, list[str] | None, str | None, int, bool, str, date, date, str],
+) -> tuple[str, BacktestResult, pd.Series, object, object, tuple, tuple]:
+    """Top-level (picklable-by-reference) worker for the parallel path below. Runs in a fresh
+    process, so it imports its own `default_feed` rather than receiving the caller's `feed`
+    object -- a live `DuckDBFeed` holds an unpicklable `duckdb` connection, which is exactly why
+    this only ever runs against the well-known `default_feed` singleton (see
+    `compute_sleeve_returns`'s `parallel` docstring), never an arbitrary injected feed."""
+    (
+        name, code, symbols, universe_index, lookback_days, enforce_membership_eligibility,
+        benchmark_symbol, start, end, rebalance_frequency,
+    ) = args
+    from app.data.default_feed import default_feed  # fresh DuckDB connection for this process
+
+    on_rebalance, code_warmup_days, code_rebalance_frequency, _param_grid = compile_on_rebalance(code)
+    strategy = CodeStrategy(on_rebalance)
+    engine = BacktestEngine(default_feed)
+    effective_lookback = max(lookback_days, code_warmup_days)
+    local_cache: dict = {}
+    result = engine.run(
+        strategy,
+        universe=symbols,
+        benchmark_symbol=benchmark_symbol,
+        start=start,
+        end=end,
+        universe_index=universe_index,
+        rebalance_frequency=code_rebalance_frequency or rebalance_frequency,
+        lookback_days=effective_lookback,
+        data_cache=local_cache,
+        enforce_membership_eligibility=enforce_membership_eligibility,
+    )
+    data_key = universe_data_key(symbols, universe_index, start, end, effective_lookback)
+    bench_key = ("benchmark", benchmark_symbol, start, end)
+    return (
+        name, result, result.benchmark_returns,
+        local_cache.get(data_key), local_cache.get(bench_key), data_key, bench_key,
+    )
+
+
+def _compute_sleeve_returns_parallel(
+    sleeves: list[SleeveSpec],
+    benchmark_symbol: str,
+    start: date,
+    end: date,
+    rebalance_frequency: str,
+    progress_cb: Callable[[int, int], None] | None,
+    data_cache: dict,
+) -> tuple[dict[str, BacktestResult], pd.Series]:
+    args_list = [
+        (
+            s.name, s.code, s.symbols, s.universe_index, s.lookback_days,
+            s.enforce_membership_eligibility, benchmark_symbol, start, end, rebalance_frequency,
+        )
+        for s in sleeves
+    ]
+    raw_results: dict[str, BacktestResult] = {}
+    benchmark_returns: pd.Series | None = None
+    total = len(sleeves)
+    completed = 0
+    max_workers = min(len(sleeves), os.cpu_count() or len(sleeves))
+
+    with ProcessPoolExecutor(max_workers=max_workers) as executor:
+        futures = {executor.submit(_run_one_sleeve_in_process, args): args[0] for args in args_list}
+        for future in as_completed(futures):
+            name = futures[future]
+            try:
+                sleeve_name, result, bench_returns, bars_entry, bench_entry, data_key, bench_key = (
+                    future.result()
+                )
+            except StrategyRunError as exc:
+                raise StrategyRunError(f"[{name}] {exc}") from exc
+            except Exception as exc:
+                raise StrategyRunError(f"[{name}] {exc}") from exc
+
+            raw_results[sleeve_name] = result
+            if benchmark_returns is None:
+                benchmark_returns = bench_returns
+            if bars_entry is not None:
+                data_cache.setdefault(data_key, bars_entry)
+            if bench_entry is not None:
+                data_cache.setdefault(bench_key, bench_entry)
+            completed += 1
+            if progress_cb is not None:
+                progress_cb(completed, total)
+
+    assert benchmark_returns is not None
+    # Preserve the caller's sleeve order rather than completion order, for readability/diffing.
+    sleeve_results = {s.name: raw_results[s.name] for s in sleeves}
+    return sleeve_results, benchmark_returns
+
+
 def compute_sleeve_returns(
     sleeves: list[SleeveSpec],
     benchmark_symbol: str,
@@ -44,6 +137,7 @@ def compute_sleeve_returns(
     rebalance_frequency: str = "daily",
     progress_cb: Callable[[int, int], None] | None = None,
     data_cache: dict | None = None,
+    parallel: bool = False,
 ) -> tuple[dict[str, BacktestResult], pd.Series]:
     """Returns ({sleeve_name: BacktestResult}, benchmark_daily_returns), all aligned to the
     same date index. Each sleeve is run gross of costs — the caller applies the cost model
@@ -53,15 +147,40 @@ def compute_sleeve_returns(
 
     `progress_cb(completed, total)`, when supplied, is called once per sleeve as it finishes --
     coarser granularity than the per-day progress the engine itself reports during a single
-    backtest, but sleeves run sequentially and a slow sleeve's own per-day loop isn't broken
-    down further here (see ENGINE_ISSUES.md's §3 punch-list item).
+    backtest.
 
     `data_cache` (optional): pass a dict in to have every sleeve's bulk price fetch/membership
     matrix recorded into it (same shape `BacktestEngine.run` itself uses) and left there after
     this returns -- lets a caller that needs the raw price/dividend bars afterward (e.g. the
     report/export endpoints, which need `weights_history` and per-symbol dividends beyond what
     the sleeve returns alone carry) read them back out without a second fetch. `None` (the
-    default) uses a private dict scoped to this call, same as before this parameter existed."""
+    default) uses a private dict scoped to this call, same as before this parameter existed.
+
+    `parallel=True` (off by default, same "measure first" posture as Michaud resampling) runs
+    each sleeve in its own OS process via `ProcessPoolExecutor` instead of the sequential loop
+    below -- see ENGINE_ISSUES.md §3/§8 for the measurements behind this default. Threading gave
+    no real speedup (the per-day strategy loop is GIL-bound Python, and losing the shared
+    `data_cache` outweighed whatever numpy-release speedup threading did offer); multiprocessing
+    genuinely parallelizes that CPU-bound loop and measured ~2x wall-clock on a real 5-sleeve
+    S&P 100 blend, at the cost of every worker re-fetching its own bulk price data (no
+    cross-process `data_cache` sharing) and the fixed cost of spawning a process per sleeve. That
+    trade only pays off with enough sleeves and/or slow-enough per-sleeve strategy code to amortize
+    the spawn cost -- left opt-in rather than a new default for exactly that reason. Only takes
+    effect when `len(sleeves) > 1` **and** `feed is app.data.default_feed.default_feed` -- a
+    worker process cannot receive an arbitrary caller-supplied feed (a live `DuckDBFeed` holds an
+    unpicklable `duckdb` connection), so it always reconstructs the real default feed itself
+    in-process instead; passing `parallel=True` with any other feed (e.g. tests' `FakeFeed`)
+    silently falls back to the sequential path below rather than raising, so callers don't need
+    to special-case tests."""
+    from app.data.default_feed import default_feed as _default_feed
+
+    if data_cache is None:
+        data_cache = {}
+
+    if parallel and len(sleeves) > 1 and feed is _default_feed:
+        return _compute_sleeve_returns_parallel(
+            sleeves, benchmark_symbol, start, end, rebalance_frequency, progress_cb, data_cache
+        )
 
     engine = BacktestEngine(feed)
     sleeve_results: dict[str, BacktestResult] = {}
@@ -69,13 +188,12 @@ def compute_sleeve_returns(
     # Shared across every sleeve in this call -- sleeves on the same universe/benchmark/window
     # (common: several signals over the same index) reuse one bulk price fetch and membership
     # matrix instead of each sleeve independently refetching and rebuilding them.
-    if data_cache is None:
-        data_cache = {}
-
     total = len(sleeves)
     for i, sleeve in enumerate(sleeves):
         try:
-            on_rebalance, code_warmup_days, code_rebalance_frequency = compile_on_rebalance(sleeve.code)
+            on_rebalance, code_warmup_days, code_rebalance_frequency, _param_grid = compile_on_rebalance(
+                sleeve.code
+            )
             strategy = CodeStrategy(on_rebalance)
             result = engine.run(
                 strategy,

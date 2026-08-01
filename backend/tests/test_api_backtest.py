@@ -308,3 +308,83 @@ def test_run_backtest_compares_against_additional_benchmarks(client: TestClient)
     for comparison in body["additional_benchmarks"]:
         assert len(comparison["series"]) > 0
         assert "sortino" in comparison["metrics"]
+
+
+_PICK_ONE_CODE = """
+PARAMS = {"WEIGHT_ON": 0}
+PARAM_GRID = {"WEIGHT_ON": [0, 1]}
+
+def on_rebalance(snapshot):
+    symbols = ["AAA", "BBB"]
+    chosen = symbols[PARAMS["WEIGHT_ON"]]
+    return {chosen: 1.0}
+"""
+
+
+def test_param_walk_forward_requires_a_declared_param_grid(client: TestClient):
+    resp = client.post(
+        "/api/backtest/param-walk-forward",
+        json={
+            "code": EQUAL_WEIGHT_CODE,
+            "symbols": ["AAA", "BBB"],
+            "benchmark_symbol": "SPY",
+            "start": "2024-01-01",
+            "end": "2024-06-01",
+            "train_window_days": 20,
+            "test_window_days": 10,
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is False
+    assert "PARAM_GRID" in body["error"]
+
+
+def test_param_walk_forward_picks_the_appreciating_symbol_every_window(client: TestClient):
+    resp = client.post(
+        "/api/backtest/param-walk-forward",
+        json={
+            "code": _PICK_ONE_CODE,
+            "symbols": ["AAA", "BBB"],
+            "benchmark_symbol": "SPY",
+            "start": "2024-01-01",
+            "end": "2024-06-01",
+            "train_window_days": 20,
+            "test_window_days": 10,
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["param_grid"] == {"WEIGHT_ON": [0, 1]}
+    assert len(body["segments"]) > 0
+    for seg in body["segments"]:
+        assert seg["params"] == {"WEIGHT_ON": 0}
+    assert len(body["series"]) > 0
+    assert body["out_of_sample_metrics"] is not None
+
+
+def test_param_walk_forward_start_and_poll_job(client: TestClient):
+    resp = client.post(
+        "/api/backtest/param-walk-forward/start",
+        json={
+            "code": _PICK_ONE_CODE,
+            "symbols": ["AAA", "BBB"],
+            "benchmark_symbol": "SPY",
+            "start": "2024-01-01",
+            "end": "2024-06-01",
+            "train_window_days": 20,
+            "test_window_days": 10,
+        },
+    )
+    assert resp.status_code == 200
+    job_id = resp.json()["job_id"]
+
+    for _ in range(50):
+        status_resp = client.get(f"/api/backtest/param-walk-forward/{job_id}")
+        assert status_resp.status_code == 200
+        status = status_resp.json()
+        if status["status"] != "running":
+            break
+    assert status["status"] == "done"
+    assert status["result"]["ok"] is True

@@ -129,6 +129,11 @@ class OptimizeRequest(BaseModel):
     # else this endpoint does.
     run_resampling: bool = False
     n_resamples: int = 300
+    # Off by default -- see `engine/sleeves.py::compute_sleeve_returns`'s `parallel` docstring
+    # for the measurements behind this (threading: no real speedup; multiprocessing: ~2x on a
+    # real 5-sleeve blend, at the cost of every worker re-fetching its own price data). Only
+    # actually parallelizes when there's more than one sleeve.
+    parallel_sleeves: bool = False
 
 
 class OptimizeSeriesPoint(BaseModel):
@@ -301,6 +306,7 @@ def _optimize_portfolio_internal(
             rebalance_frequency=settings.rebalance_frequency,
             progress_cb=progress_cb,
             data_cache=data_cache,
+            parallel=request.parallel_sleeves,
         )
     except StrategyRunError as exc:
         return OptimizeResponse(ok=False, error=str(exc)), None, None, None
@@ -634,6 +640,8 @@ class WalkForwardRequest(BaseModel):
     # train / ~1 month test, a common walk-forward cadence for daily sleeve-level data.
     train_window_days: int = 126
     test_window_days: int = 21
+    # Off by default -- see `engine/sleeves.py::compute_sleeve_returns`'s `parallel` docstring.
+    parallel_sleeves: bool = False
 
 
 class WalkForwardSegmentResult(BaseModel):
@@ -696,6 +704,7 @@ def walk_forward(request: WalkForwardRequest) -> WalkForwardResponse:
             request.end,
             default_feed,
             rebalance_frequency=settings.rebalance_frequency,
+            parallel=request.parallel_sleeves,
         )
     except StrategyRunError as exc:
         return WalkForwardResponse(ok=False, error=str(exc))

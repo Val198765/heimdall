@@ -219,16 +219,103 @@ Worked through most of [ENGINE_ISSUES.md](ENGINE_ISSUES.md)'s prioritized punch 
   Console has a UI tip nudging strategy authors toward `.iloc`/numpy over chained pandas calls in
   a per-symbol loop.
 
-Still open from that list: the efficient frontier's straight-line-by-construction issue (needs a
-product decision on which fix direction, see ENGINE_ISSUES.md §6), parallelizing sleeve
-execution, and per-strategy-parameter optimization through Walk-Forward.
+Still open from that list at the time: the efficient frontier's straight-line-by-construction
+issue (needs a product decision on which fix direction, see ENGINE_ISSUES.md §6), parallelizing
+sleeve execution, and per-strategy-parameter optimization through Walk-Forward — all three closed
+out below in "Engine audit follow-through."
 
-### Newly queued (2026-07-29)
-Five items added to [FUTURE_IDEAS.md](FUTURE_IDEAS.md) after this session's institutional-feature
-review: days-to-liquidate at 3% of 30-day ADV (#11), factor exposure drift monitoring (#12),
-correlation & crowding risk vs. known factor indices (#13), a formal tear sheet / PM letter
-export (#14), and trade blotter / audit trail persistence (#15) — the last more urgent now that
-live IBKR paper trading exists and has no durable record of its own decisions yet.
+### N. Liquidity, crowding, factor drift, tear sheet, blotter — done (2026-07-30)
+The five items queued 2026-07-29 (see [FUTURE_IDEAS.md](FUTURE_IDEAS.md) #11–15 for the original
+research) all shipped:
+- **Days-to-liquidate** (`analytics/liquidity.py`): per-position and portfolio-level estimated
+  exit time at 3% of 30-day ADV.
+- **Correlation & crowding risk** (`analytics/crowding.py`): rolling correlation vs. a
+  Momentum/Value/Quality/Low-Vol/Size proxy-ETF basket (`DEFAULT_FACTOR_PROXIES`), reused by
+  Treynor-Black's factor-adjusted alpha (§M) as its factor basket too.
+- **Factor exposure drift**: sector-exposure-over-time reuses the existing Brinson-Fachler
+  weights-history/sector-map inputs, no new data path.
+- **Formal tear sheet export**: real PDF (`reportlab` + `matplotlib`) and multi-sheet Excel
+  (`openpyxl`) generation — not the browser-print stub originally sketched as option 1 — wired to
+  download buttons on `/backtest/run`, `/portfolio/backtest`, and `/risk/optimize`. New ex-post
+  metrics (Treynor ratio, M², max-drawdown duration) and analytics (trailing return horizons,
+  monthly returns table, TTM dividend yield, top holdings, per-symbol return contribution) feed
+  it.
+- **Trade blotter / audit trail** (`core/blotter_store.py`): append-only, one entry per rebalance
+  decision (`timestamp`, `source`, `strategy_id`, `portfolio_id`, `target_weights`,
+  `implied_orders`, `nav_at_decision`), written from the live execution adapter now that IBKR
+  paper trading places real (if paper) orders.
 
-See [FUTURE_IDEAS.md](FUTURE_IDEAS.md) for the full research behind this list, including what's
-intentionally deferred and why.
+254 backend tests passing (was 218 at Phase 0/1/2 close-out).
+
+### Engine audit follow-through — done (2026-07-31)
+The three items still open in [ENGINE_ISSUES.md](ENGINE_ISSUES.md)'s punch list after the
+2026-07-29 pass:
+- **Efficient frontier straight-line fix**: `optimizer.py::mean_variance_weights` gained a
+  `full_investment` flag (`sum(w) == max_gross_leverage` equality) used only by
+  `efficient_frontier`, breaking the scale-invariance that collapsed the sweep to a ray from the
+  origin — fix direction #1 from §6, chosen over reframing around `target_volatility` or just
+  relabeling the chart. The Risk & Optimization frontier panel now also states plainly that it's
+  a full-investment sweep, distinct from the cash/leverage-flexible allocation solved above it.
+- **Sleeve-execution parallelization**: measured both approaches on a real 5-sleeve S&P 100
+  blend before deciding anything — see §3/§8 of [ENGINE_ISSUES.md](ENGINE_ISSUES.md) for the
+  numbers. Threading gave no real speedup (the per-day strategy loop is GIL-bound Python, and
+  losing the shared `data_cache` outweighed whatever numpy-release benefit threading offered).
+  Multiprocessing genuinely parallelizes that CPU-bound loop (~2.2x wall-clock in the measured
+  case) at the cost of every worker re-fetching its own bulk price data. `compute_sleeve_returns`
+  gained an opt-in `parallel` flag (default off, same "measure first" posture as Michaud
+  resampling) using `ProcessPoolExecutor` — one process per sleeve, only ever reconstructing the
+  real `default_feed` singleton in-process (a live `DuckDBFeed` holds an unpicklable `duckdb`
+  connection, so an arbitrary caller-supplied feed can't cross the process boundary; passing
+  `parallel=True` with any other feed silently falls back to sequential). Wired as
+  `parallel_sleeves` on `/portfolio/backtest`, `/risk/optimize`, and `/risk/walk-forward`, with a
+  matching checkbox in Portfolio Builder and Risk & Optimization.
+- **Per-strategy-parameter optimization in Walk-Forward** (§7): a strategy can now declare a
+  module-level `PARAM_GRID = {"NAME": [v1, v2, ...]}` alongside a `PARAMS = {"NAME": default}`
+  dict it reads at call time (`PARAMS["FAST"]` instead of a hardcoded local constant) —
+  `compile_on_rebalance` parses the grid and can force specific values onto a strategy's own
+  `PARAMS` dict in place, without recompiling. New `analytics/param_walk_forward.py` rolls a
+  training window forward, searches the grid for the best in-sample Sharpe each step, and scores
+  that fixed choice on the following unseen test window — the same no-lookahead discipline the
+  existing sleeve-weight walk-forward already applies, extended to a strategy's own tunable
+  constants. **Cheaper than the original sketch**: since a strategy's decision on day N never
+  depends on how a walk-forward loop later carves up the date range, one full-span
+  `BacktestEngine.run` per grid combination is enough — the rolling windows are pure slicing of
+  those already-computed daily series — so the cost is `len(combinations)` backtest runs, not
+  `len(combinations) * window_count`. New `/backtest/param-walk-forward` (+ `/start` and
+  `/{job_id}` poll variants) and a "Walk-Forward parameter search" panel in the Strategy Console.
+  A new demo strategy, "12-1 Momentum (S&P 100, param-tunable)", exercises it — a live run over
+  2025-01-01→2026-07-24 showed the chosen `LOOKBACK_DAYS`/`SKIP_DAYS` genuinely bouncing between
+  windows rather than settling on one value, the parameter-overfitting signal this feature exists
+  to surface. 268 backend tests passing (was 254).
+
+### Strategy library performance audit + fixes — done (2026-08-01)
+Profiled every non-trivial strategy in `data/strategies.json` against real cached data to find
+the next vectorization target following Low-Volatility Anomaly's precedent. Headline finding:
+**RSI(14) Mean Reversion was the most expensive strategy in the library by a wide margin (11.6s
+vs. 4.3s for the next-closest, MACD, and ~0.1-1.4s for everything else)** — not because its
+per-symbol scoring was unusually expensive in isolation (it already had the "avoid chained
+pandas" treatment), but because its Wilder-average recursion still ran as a Python-level loop
+*per symbol*, and it rebalances *daily* (~370 times over the measured window) versus MACD's
+identical recursive shape at *weekly* (~33 times) — rebalance frequency turned out to be the
+dominant multiplier, not the per-symbol loop shape alone.
+
+Both were fixed same-session: RSI and MACD now stack every eligible symbol's trailing price
+window into one matrix and run the Wilder/EMA recursion as a loop over time steps (not symbols),
+the same rewrite Low-Vol Anomaly already had. Verified against real data before shipping — MACD
+produces byte-identical weights to the original on every overlapping day; RSI is mathematically
+identical for any symbol with sufficient history, with one documented minor data-sufficiency
+change (a symbol needs the full lookback window now, not just the bare minimum) affecting a
+handful of days near the end of the measured window. **Measured result: RSI 11.6s -> 5.3s
+(~2.2x), MACD 4.3s -> 1.6s (~2.7x)** — smaller than the ~15-18x Low-Vol Anomaly's own rewrite
+saw, likely because fixed per-rebalance-day engine overhead dilutes the strategy-code-only
+speedup once folded into a full `BacktestEngine.run` measurement. 268 backend tests still
+passing (strategy library content isn't itself unit-tested — verified instead via a real-data
+before/after comparison against the previous implementation, same discipline as prior
+"byte-identical" claims in this doc).
+
+Full numbers, the fix, and remaining low-priority items (#12: `200-day Trend Rotation`'s
+`.tail(200).mean()`, negligible absolute cost) are in
+[ENGINE_ISSUES.md §8](ENGINE_ISSUES.md#8-strategy-library-performance-audit-2026-08-01) and its
+punch list.
+
+See [FUTURE_IDEAS.md](FUTURE_IDEAS.md) for what's still deferred and why.

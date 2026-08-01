@@ -78,11 +78,14 @@ class CodeStrategy:
 _VALID_REBALANCE_FREQUENCIES = {"daily", "weekly", "monthly"}
 
 
-def compile_on_rebalance(code: str) -> tuple[Any, int, str | None]:
+def compile_on_rebalance(
+    code: str, param_overrides: dict[str, Any] | None = None
+) -> tuple[Any, int, str | None, dict[str, list] | None]:
     """Compiles `code` (must define `on_rebalance(snapshot) -> dict[str, float]`) with the
-    trimmed builtins namespace, and returns `(on_rebalance, warmup_days, rebalance_frequency)`.
-    Shared by the strategy console, single-strategy backtests, and multi-strategy portfolio
-    blends.
+    trimmed builtins namespace, and returns
+    `(on_rebalance, warmup_days, rebalance_frequency, param_grid)`. Shared by the strategy
+    console, single-strategy backtests, multi-strategy portfolio blends, and per-strategy-
+    parameter Walk-Forward.
 
     `warmup_days` comes from an optional module-level `WARMUP_DAYS = <int>` the strategy code
     itself can declare (calendar days) -- e.g. a 12-1 momentum signal needing ~273 trading days
@@ -100,7 +103,20 @@ def compile_on_rebalance(code: str) -> tuple[Any, int, str | None]:
     travels with it instead of depending on whatever the engine-wide `Settings.rebalance_frequency`
     happens to be set to. Returns `None` when absent/invalid so callers can fall back to their
     own default (e.g. the global setting) -- this only overrides when the strategy explicitly
-    opts in."""
+    opts in.
+
+    `param_grid` comes from an optional module-level `PARAM_GRID = {"NAME": [v1, v2, ...], ...}`
+    a strategy can declare alongside a `PARAMS = {"NAME": <default>, ...}` dict it reads its
+    tunable constants from (e.g. `PARAMS["FAST"]` instead of a hardcoded local `FAST = 12`) --
+    see `analytics/param_walk_forward.py`, which searches this grid per training window instead
+    of trusting a single hand-picked value for the whole backtest. `None` when the code declares
+    no `PARAM_GRID` (or it isn't a dict) -- a strategy that doesn't opt into this is unaffected.
+
+    `param_overrides` (optional): a `{"NAME": value}` mapping to force onto the strategy's own
+    `PARAMS` dict *after* the code runs, so `on_rebalance` (which must read `PARAMS[...]` at
+    call time, not capture a local constant once) sees the override on every subsequent call
+    without needing to recompile -- this is how `param_walk_forward` evaluates one specific grid
+    combination without rewriting the code string per combination."""
 
     # `np` is available alongside `pd` so a strategy's per-symbol scoring can use bounded raw
     # numpy instead of chained pandas methods (`.tail().pct_change().dropna().std()` etc), each
@@ -125,7 +141,16 @@ def compile_on_rebalance(code: str) -> tuple[Any, int, str | None]:
     if rebalance_frequency not in _VALID_REBALANCE_FREQUENCIES:
         rebalance_frequency = None
 
-    return on_rebalance, warmup_days, rebalance_frequency
+    param_grid = namespace.get("PARAM_GRID")
+    if not isinstance(param_grid, dict) or not param_grid:
+        param_grid = None
+
+    if param_overrides:
+        params = namespace.get("PARAMS")
+        if isinstance(params, dict):
+            params.update(param_overrides)
+
+    return on_rebalance, warmup_days, rebalance_frequency, param_grid
 
 
 def run_strategy_code(
@@ -161,7 +186,7 @@ def run_strategy_code(
         raise StrategyRunError("Provide exactly one of `symbols` or `universe_index`.")
 
     start_time = time.perf_counter()
-    on_rebalance, code_warmup_days, _code_rebalance_frequency = compile_on_rebalance(code)
+    on_rebalance, code_warmup_days, _code_rebalance_frequency, _param_grid = compile_on_rebalance(code)
     effective_lookback_days = max(lookback_days, code_warmup_days)
     roster = feed.get_universe_symbols(universe_index) if universe_index else symbols
     fetch_start = start - timedelta(days=effective_lookback_days) if effective_lookback_days > 0 else start

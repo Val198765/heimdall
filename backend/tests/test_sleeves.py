@@ -1,7 +1,86 @@
+from datetime import date
+
 import pandas as pd
+import pytest
 
 from app.engine.backtest import BacktestResult
-from app.engine.sleeves import blend_sleeves, blended_weights_history, merged_bars_by_symbol
+from app.engine.sleeves import (
+    SleeveSpec,
+    blend_sleeves,
+    blended_weights_history,
+    compute_sleeve_returns,
+    merged_bars_by_symbol,
+)
+
+
+class _FakeFeedForSleeves:
+    """Same shape as the other test modules' FakeFeed -- deterministic, tiny, no live
+    Norgate/DuckDB dependency. Used to confirm `parallel=True` degrades to the sequential path
+    (rather than raising or spawning a process) whenever the caller's feed isn't the real
+    `default_feed` singleton -- a worker process can't receive an arbitrary feed object since a
+    live `DuckDBFeed` holds an unpicklable `duckdb` connection (see `compute_sleeve_returns`'s
+    `parallel` docstring)."""
+
+    def get_eod_bars(self, symbol: str, start: date, end: date) -> pd.DataFrame:
+        dates = pd.date_range(start, end, freq="B")
+        close = [100.0 * (1.001**i) for i in range(len(dates))]
+        return pd.DataFrame({"close": close}, index=dates)
+
+    def get_index_constituents(self, index_symbol: str, as_of: date) -> list[str]:
+        return []
+
+    def get_universe_symbols(self, index_symbol: str) -> list[str]:
+        return []
+
+
+_EQUAL_WEIGHT_CODE = """
+def on_rebalance(snapshot):
+    symbols = list(snapshot.bars.keys())
+    weight = 1.0 / len(symbols)
+    return {s: weight for s in symbols}
+"""
+
+
+def test_parallel_falls_back_to_sequential_for_a_non_default_feed():
+    # `parallel=True` must never spawn a process (or otherwise change behavior) for a feed that
+    # isn't the real `default_feed` singleton -- confirmed here by checking the two calls
+    # produce byte-identical results, which would be a coincidence if the parallel path had
+    # silently done something different rather than just delegating to the sequential loop.
+    feed = _FakeFeedForSleeves()
+    sleeves = [
+        SleeveSpec(name="A", code=_EQUAL_WEIGHT_CODE, symbols=["AAA", "BBB"]),
+        SleeveSpec(name="B", code=_EQUAL_WEIGHT_CODE, symbols=["AAA", "BBB"]),
+    ]
+    start, end = date(2024, 1, 1), date(2024, 3, 1)
+
+    seq_results, seq_bench = compute_sleeve_returns(sleeves, "AAA", start, end, feed, parallel=False)
+    par_results, par_bench = compute_sleeve_returns(sleeves, "AAA", start, end, feed, parallel=True)
+
+    assert set(seq_results) == set(par_results) == {"A", "B"}
+    for name in seq_results:
+        pd.testing.assert_series_equal(
+            seq_results[name].portfolio_returns, par_results[name].portfolio_returns
+        )
+    pd.testing.assert_series_equal(seq_bench, par_bench)
+
+
+def test_parallel_falls_back_to_sequential_for_a_single_sleeve(monkeypatch: pytest.MonkeyPatch):
+    # No benefit to spawning a process for exactly one sleeve -- confirm the guard on
+    # `len(sleeves) > 1` keeps a single-sleeve call on the sequential path even against the
+    # (patched) default feed.
+    import app.data.default_feed as default_feed_module
+
+    feed = _FakeFeedForSleeves()
+    monkeypatch.setattr(default_feed_module, "default_feed", feed)
+    sleeves = [SleeveSpec(name="A", code=_EQUAL_WEIGHT_CODE, symbols=["AAA", "BBB"])]
+    start, end = date(2024, 1, 1), date(2024, 3, 1)
+
+    seq_results, _ = compute_sleeve_returns(sleeves, "AAA", start, end, feed, parallel=False)
+    par_results, _ = compute_sleeve_returns(sleeves, "AAA", start, end, feed, parallel=True)
+
+    pd.testing.assert_series_equal(
+        seq_results["A"].portfolio_returns, par_results["A"].portfolio_returns
+    )
 
 
 def _result(long_val: float, short_val: float, n: int = 3, weights_history: pd.DataFrame | None = None) -> BacktestResult:

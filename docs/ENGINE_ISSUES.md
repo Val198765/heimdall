@@ -191,8 +191,15 @@ progress bar identical in style to the Strategy Console's.
   This is explicitly documented as off-by-default and "not a heavy background job... for the
   sleeve counts this terminal actually runs with" -- true for a handful of sleeves, but it's
   still synchronous inside the same request that already pays the §3 sequential-sleeve cost, so
-  the two compound. Not yet measured standalone (needs a real multi-sleeve request with
-  `run_resampling=True` timed in isolation) -- flagged for follow-up rather than guessed at.
+  the two compound.
+  **Measured standalone (2026-08-01)**: a real 5-sleeve S&P 100/Dow blend (388 daily
+  observations, the same blend used for §8's threading/multiprocessing measurement) --
+  `resampled_frontier` alone took **~1.46s at the request-default `n_resamples=300`, ~2.41s at
+  `n_resamples=500`** (the count the docstring says it was designed around). Confirms the
+  docstring's claim: genuinely cheap relative to the §3 sequential-sleeve cost it always runs
+  after (~35-40s for the same 5-sleeve blend) -- not worth a background job or further
+  optimization at the sleeve counts this terminal actually runs with. Would need revisiting only
+  if `n_resamples` or the sleeve count grew by an order of magnitude.
 - No redundant re-fetch equivalent to §2's `compute_sector_attribution` finding was found in the
   risk/optimize path -- `compute_benchmark_comparisons` only fetches `compare_benchmark_symbols`
   (typically 0-3 extra symbols), not the full sleeve universes again.
@@ -398,9 +405,7 @@ otherwise unchanged in behavior.
 Roughly ordered by (impact so far measured) / (effort to fix), not by section order.
 **Done** items are struck through in spirit (kept for context, not deleted). Three of eight
 landed in the 2026-07-29 session; three more (#3/§6, #8's sleeve-parallelization half, #9)
-landed 2026-07-31; #10 and #11 landed 2026-08-01, the same session as the audit that found them
-(§8). Only Michaud resampling's standalone-cost measurement (the other half of the original #8)
-and #12 (low-priority cleanup) remain open.
+landed 2026-07-31; #10, #11, #12, and #13 landed 2026-08-01. All items are now closed.
 
 1. ~~**Stop double-fetching price data in `/backtest/run`'s response building**~~ -- **done**
    (§0/§2). Verified byte-identical output, 148 tests still pass.
@@ -435,8 +440,7 @@ and #12 (low-priority cleanup) remain open.
    `default_feed` singleton and `len(sleeves) > 1`; any other feed (tests' `FakeFeed`) silently
    stays sequential rather than raising. Wired as `parallel_sleeves` on `/portfolio/backtest`,
    `/risk/optimize`, and `/risk/walk-forward`, with a matching checkbox in Portfolio Builder and
-   Risk & Optimization. **Measuring Michaud resampling's standalone cost** (§4) is still open --
-   not measured this session.
+   Risk & Optimization.
 9. ~~**Per-strategy-parameter optimization in Walk-Forward**~~ (§7) -- **done** (2026-07-31). A
    strategy declares `PARAM_GRID = {"NAME": [v1, v2, ...]}` alongside a `PARAMS = {"NAME":
    default}` dict it reads at call time; `compile_on_rebalance` parses the grid and can force
@@ -457,6 +461,79 @@ and #12 (low-priority cleanup) remain open.
 11. ~~**Same vectorization for MACD(12,26,9) Trend Rotation**~~ (§8) -- **done** (2026-08-01).
     4.3s -> 1.6s (~2.7x). Verified byte-identical to the original on every overlapping trading
     day.
-12. **(Low priority) Replace `200-day Trend Rotation`'s `.tail(200).mean()` with raw numpy** (§8)
-    -- a real anti-pattern instance, but measured at 0.11s total on a 30-symbol universe, so this
-    is a consistency cleanup, not a performance fix. Do it opportunistically, not urgently.
+12. ~~**Replace `200-day Trend Rotation`'s `.tail(200).mean()` with raw numpy**~~ (§8) -- **done**
+    (2026-08-01). Same matrix-stacking rewrite as RSI/MACD/Low-Vol Anomaly -- verified
+    byte-identical output on the full 2025-01-01→2026-07-24 window (max abs weight diff: 0.0,
+    same empty-weight-day count). Consistency cleanup as expected, not a performance fix (0.117s
+    -> 0.077s on the 30-symbol Dow universe). One implementation note worth keeping: the sandbox's
+    trimmed builtins breaks the bound `ndarray.mean()` method (`KeyError: '__import__'`,
+    reproduced in isolation) -- the function form `np.mean(arr, axis=1)` works fine, same as
+    `np.diff`/`np.nanstd` already used elsewhere in the vectorized strategies.
+13. ~~**Measure Michaud resampling's standalone cost**~~ (§4) -- **done** (2026-08-01). ~1.46s at
+    the default `n_resamples=300`, ~2.41s at 500, on a real 5-sleeve blend -- genuinely cheap
+    next to the ~35-40s sequential sleeve-computation cost it always runs after. No further
+    action needed at current sleeve/resample counts.
+
+All items in this punch list are now closed as of 2026-08-01.
+
+## 9. Cash, collateral, and financing-fee audit (2026-08-01)
+
+Audited every place `min_cash_pct`/`max_gross_leverage` (cash floor / leverage cap) and the
+collateral/short-borrow cost model are supposed to be enforced, per a direct request to verify
+"cash requirements are always respected" and "collateral rules" are correct. Two real gaps found
+and fixed; collateral haircut math itself checked out numerically.
+
+**Bug found and fixed: `engine/share_accounting.py`'s leverage-cap formula silently capped gross
+exposure at 1.0x whenever `min_cash_pct == 0` (the default), regardless of a higher configured
+`max_gross_leverage`.** The inline formula was `min(max_gross_leverage, max(0.0, 1.0 -
+min_cash_pct))`, which evaluates to `min(max_gross_leverage, 1.0)` when `min_cash_pct == 0` --
+i.e. whole-share mode made it **impossible to ever run a strategy above 1.0x gross exposure**,
+directly contradicting the "2x Leveraged SPY (daily reset)" demo strategy's own code comment
+("Try it with Whole shares + a max gross leverage of 2.0+"). `live/rebalance.py` already had the
+*correct* version of this exact formula (only tightening via `min_cash_pct` when it's actually >
+0), confirming this was a real divergence bug, not an intentional design difference -- two
+independent copies of the same formula drifted apart with nothing to catch it (no test exercised
+`max_gross_leverage` in whole-share mode at all). Fixed by extracting a single shared
+`engine/exposure.py::investable_fraction`/`scale_to_investable_fraction`, used by
+`share_accounting.py`, `live/rebalance.py` (refactored to delegate rather than reimplement), and
+the two new call sites below -- one formula, one place it can go wrong. 8 new tests
+(`test_exposure.py` + a regression test in `test_share_accounting.py` pinning the exact bug).
+
+**Gap found and fixed: Portfolio Builder and Risk & Optimization had no cash-floor mechanism at
+all, and `/risk/optimize`'s `optimize_mode="custom"` had no leverage-cap enforcement either.**
+- `/portfolio/backtest` (`BlendRequest`) had neither a `min_cash_pct` nor a `max_gross_leverage`
+  field -- sleeve capital-allocation weights were used exactly as given, with literally nothing
+  capping total gross exposure. Added both fields (defaults `None`/`0.0` reproduce today's
+  uncapped behavior exactly), enforced by scaling the blended sleeve-weight vector via
+  `scale_to_investable_fraction` before `blend_sleeves` runs.
+- `/risk/optimize` (`OptimizeRequest`) already had `max_gross_leverage` respected internally by
+  the built-in solve modes (`risk_aversion`/`risk_budget`/`volatility_target`/`min_variance`/
+  `treynor_black` all bake it into their own constrained optimization), but had no `min_cash_pct`
+  concept, and `optimize_mode="custom"` receives `max_gross_leverage` as a value its own
+  arbitrary script can simply ignore -- confirmed by a test where a custom script deliberately
+  returns 10x gross exposure with `max_gross_leverage=1.0` set, and nothing stopped it before
+  this fix. Added `min_cash_pct`, and now uniformly re-scales the *final* solved allocation
+  (whichever mode produced it) after the fact -- a no-op for the built-in modes under default
+  settings, the only enforcement `custom` mode gets, and the only place `min_cash_pct` is
+  respected in this endpoint at all. Care was needed to keep `treynor_black_core_weight` and its
+  per-sleeve diagnostics scaled consistently with the final weights (an earlier version of this
+  fix scaled `weights` before recomputing the Treynor-Black diagnostics, which silently drifted
+  the reported core weight out of sync with the actual, now-scaled beta-sleeve weight -- caught
+  by the existing `test_optimize_treynor_black_excludes_beta_sleeve_from_active_solve` test
+  failing, not a manual catch). 5 new tests across `test_api_portfolio.py`/`test_api_risk.py`.
+
+**Verified correct, no bug found**: the collateral-haircut math in
+`engine/backtest.py::apply_cost_model` (short-sale collateral funded first from unencumbered
+long exposure, discounted symmetrically by `collateral_haircut`, only the residual shortfall
+draws the revolver) -- checked numerically against two hand-computed scenarios (a 100%-long/50%-
+short book fully collateralized by owned longs with zero revolver draw; a 50%/50% dollar-neutral
+book requiring a small, exactly-predicted revolver draw for the shortfall) and matched to 1e-9.
+
+**Confirmed, not a bug**: the flat, uniform `short_borrow_bps` rate (no per-security
+differentiation) -- a documented simplification (this codebase has no per-symbol borrow-rate
+data source), not an oversight. See ROADMAP.md for the per-security override feature shipped the
+same session.
+
+295 backend tests passing (was 282 before this audit).
+
+All items in this punch list are now closed as of 2026-08-01.

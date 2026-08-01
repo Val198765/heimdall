@@ -52,25 +52,26 @@ This used to be a dead setting (persisted, shown in the UI, never actually read 
 now threaded through every call site (`/backtest/run`, and `compute_sleeve_returns` for
 `/portfolio/backtest` and `/risk/optimize`).
 
-**Known gap, not yet fixed**: strategy data is fetched starting exactly at the requested
-`start` date, with no lookback buffer before it. A strategy needing e.g. 273 days of history
-(a 12-1 momentum signal) silently returns empty weights for its *entire* window if the
-requested window is shorter than its lookback — no error, just a flat/empty result that looks
-like a successful run. Pick a `start` date with enough real history behind it (this account's
-cache begins 2024-07-25 — see [DATA.md](DATA.md)) until this gets an explicit fix (either a
-lookback-buffer parameter or a warning when a strategy returns empty weights on every day).
+A strategy needing e.g. 273 days of history (a 12-1 momentum signal) can request that history
+via `lookback_days`, which pre-rolls price data fetched *before* `start` so the strategy has
+real bars to read on its very first rebalance day instead of silently seeing an empty/short
+history (see `BacktestEngine.run`'s docstring). If a strategy still returns empty weights on
+every rebalance day (lookback under-set, or a `start` date shorter than the cache's own history,
+which begins 2024-07-25 — see [DATA.md](DATA.md)), `BacktestEngine.run` raises rather than
+returning a silent flat/empty result that looks like a successful run.
 
 ## One code path, backtest and live
 
 A strategy is a function: `on_rebalance(snapshot: MarketSnapshot) -> dict[str, float]`
 (target weights). This is the `Strategy` protocol in
-[`engine/strategy.py`](../backend/app/engine/strategy.py). `BacktestEngine` and (eventually)
-a live execution loop both call the *same* function — only the adapter underneath differs:
+[`engine/strategy.py`](../backend/app/engine/strategy.py). `BacktestEngine` and the live
+execution loop both call the *same* function — only the adapter underneath differs:
 
 - Backtest: `BacktestEngine.run` feeds it historical snapshots and simulates fills.
-- Live (not yet implemented — see [`live/execution.py`](../backend/app/live/execution.py)):
-  would feed it the latest snapshot and hand the resulting weights to a real
-  `ExecutionAdapter.submit_target_weights`.
+- Live (see [`live/execution.py`](../backend/app/live/execution.py)): `IBKRExecutionAdapter`
+  feeds it the latest snapshot and hands the resulting weights to
+  `ExecutionAdapter.submit_target_weights`, which reconciles the real (paper-trading) account
+  against them via IB Gateway.
 
 If you ever find yourself writing strategy logic that only works in one of the two contexts,
 that's a sign it's leaking out of the `on_rebalance` boundary — push it into the adapter
@@ -143,16 +144,26 @@ What this means concretely:
 
 - Builtins are trimmed to a safe-ish subset (no `open`, `__import__`, `eval`, `exec`, file or
   process access) — a baseline, not real isolation.
-- There is **no hard timeout** on strategy execution (Windows doesn't support the usual
-  `signal.alarm` approach; this needs a proper subprocess/thread-based watchdog).
-- There is **no resource limiting** (memory/CPU) — a pathological strategy can still hang or
-  exhaust memory in-process.
+- **Two wall-clock safety nets exist (2026-08-01), neither of which is a hard kill**:
+  `BacktestEngine.run`'s `max_execution_seconds` (default 60s) is checked between rebalance days
+  and raises `StrategyExecutionTimeout` if cumulative strategy time runs over — this bounds a
+  strategy that keeps returning normally but accumulates too much time across many days (an
+  accidental O(n^2) loop, reading far more history than needed), and it costs nothing extra to
+  wire in since every API handler already has a catch-all `except Exception`. Background jobs
+  (`core/jobs.py`) separately get marked "error" for a polling client after 15 minutes even if
+  the underlying thread is still running. Neither can forcibly stop a single `on_rebalance` call
+  that itself hangs (Windows doesn't support the usual `signal.alarm` approach for a true kill,
+  and Python has no clean way to kill a thread) — that specific case (one call, genuine infinite
+  loop, never returns control) still runs until the process itself restarts.
+- There is **no resource limiting** (memory/CPU) — a pathological strategy can still exhaust
+  memory in-process, and a single hung call (see above) still burns CPU in the background.
 
 **This is only appropriate because the trust boundary is "the terminal's own authenticated
 operator," not "any internet user."** If this product is ever extended to run strategies
 submitted by users you don't fully trust — e.g. a multi-tenant SaaS version — this must move
-to subprocess or container isolation with real CPU/memory/time limits *before* that happens.
-Don't treat the current trimmed-builtins approach as sufficient for that case.
+to subprocess or container isolation with a real OS-level kill signal and CPU/memory limits
+*before* that happens. Don't treat the current timeouts as sufficient for that case — they bound
+the damage from *slow* code, not a hard sandbox against a single hung or malicious call.
 
 ## Analytics: ex post vs. ex ante
 
@@ -162,10 +173,11 @@ These are architecturally different problems, kept in separate modules on purpos
   math: given two return series (portfolio, benchmark), compute active return, tracking
   error, information ratio, hit rate, max drawdown, Sharpe. No model required — it's
   arithmetic over what already happened.
-- **Ex ante** ([`analytics/ex_ante.py`](../backend/app/analytics/ex_ante.py), currently a stub)
-  is forecasted risk: given target weights and a covariance/factor model, project tracking
-  error or VaR *before* the strategy has traded. This needs an actual risk model — a choice
-  not yet made (sample covariance vs. shrinkage estimator vs. factor model).
+- **Ex ante** ([`analytics/ex_ante.py`](../backend/app/analytics/ex_ante.py)) is forecasted
+  risk: given target weights and a covariance/factor model, project tracking error or VaR
+  *before* the strategy has traded. Backed by a Ledoit-Wolf shrinkage covariance by default, with
+  a PCA statistical factor model ([`analytics/factor_model.py`](../backend/app/analytics/factor_model.py))
+  selectable as an alternative risk model in Risk & Optimization.
 
 ## Cost & financing model
 

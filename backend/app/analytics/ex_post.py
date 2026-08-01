@@ -32,6 +32,48 @@ def hit_rate(portfolio_returns: pd.Series, benchmark_returns: pd.Series) -> floa
     return float((active > 0).mean())
 
 
+def net_exposure_scaled_benchmark_return(
+    net_exposure: pd.Series, benchmark_returns: pd.Series
+) -> pd.Series:
+    """Day-by-day benchmark return scaled by the portfolio's own net (long-minus-short) exposure
+    that day -- the natural benchmark for a strategy whose market exposure isn't a fixed 1.0x
+    (a dollar-neutral L/S sleeve chief among them), instead of comparing against either the full
+    benchmark (overstates what a low-net-exposure book is actually exposed to) or a flat 0% cash
+    benchmark (ignores that net exposure is rarely *exactly* zero -- collateral requirements and
+    ordinary rebalance-to-rebalance drift mean it's usually a small, non-zero number, long or
+    short, not literally cash).
+
+    This is a time-varying-beta approximation: each dollar of net exposure is assumed to move
+    1-for-1 with the benchmark (beta = 1 per unit of net exposure), which is simpler than
+    `treynor_black.py`'s regression-estimated beta (no minimum return history needed to fit
+    anything) and reflects the fund's own actual, observable daily exposure rather than one
+    number averaged over the whole backtest window. Feeding the result into `compute_metrics` in
+    place of the raw benchmark returns gives alpha/beta/active-return figures net of exactly the
+    exposure the book actually carried each day -- a beta close to 1.0 there is a sanity check
+    that the scaling itself is doing what it claims.
+
+    `net_exposure` is expected to be `long_exposure - short_exposure` (both already tracked per
+    day on `BacktestResult`/`blend_sleeves`), reindexed here onto `benchmark_returns`' date
+    index. Note this reflects whatever the engine's own exposure series already models -- in the
+    default continuous-weight engine that's the rebalance-day target held constant until the
+    next rebalance (no organic price drift in between, by that engine's own convention); only
+    `whole_shares=True` accounting captures real intra-period drift in net exposure.
+
+    Caution when net exposure stays persistently small: the resulting series then has very low
+    variance, and any *regression*-based metric fed this series (`jensens_alpha_beta`,
+    `capture_ratios`, `appraisal_ratio`, `treynor_ratio`, `m2_measure`, `correlation_to_benchmark`,
+    `r_squared`) divides by that variance somewhere -- a small denominator can amplify an
+    otherwise-modest relationship into an extreme-looking coefficient (a beta far outside any
+    plausible range) without anything being wrong with the underlying strategy. This is a real,
+    expected property of regressing against a low-variance series, not a bug -- confirmed against
+    a real dollar-neutral L/S sleeve during development (beta ~110, alpha ~440% annualized on an
+    otherwise unremarkable book). `active_return`/`tracking_error`/`information_ratio`/`hit_rate`
+    are plain differences, not regressions, and stay well-behaved at any exposure level including
+    exactly zero -- prefer those four when net exposure is small."""
+    aligned_net_exposure = net_exposure.reindex(benchmark_returns.index).fillna(0.0)
+    return aligned_net_exposure * benchmark_returns
+
+
 def max_drawdown(returns: pd.Series) -> float:
     cumulative = (1 + returns).cumprod()
     running_max = cumulative.cummax()

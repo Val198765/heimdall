@@ -24,11 +24,21 @@ from datetime import date, timedelta
 
 import pandas as pd
 
-from app.analytics.costs import CostModel
+from app.analytics.costs import CostModel, effective_short_borrow_bps
 from app.core.risk_free_rates import effective_risk_free_rate
 from app.data.feed import DataFeed, get_constituents_frame, get_eod_bars_bulk
 from app.engine.share_accounting import run_share_based
 from app.engine.strategy import LazyBars, MarketSnapshot, Strategy, precompute_slice_positions
+
+
+# Wall-clock ceiling on a single BacktestEngine.run() call -- see run()'s docstring on
+# `max_execution_seconds` for exactly what this does and doesn't protect against.
+DEFAULT_MAX_EXECUTION_SECONDS = 60.0
+
+
+class StrategyExecutionTimeout(RuntimeError):
+    """Raised when a backtest's cumulative strategy-code execution time exceeds
+    `max_execution_seconds` -- see BacktestEngine.run's docstring."""
 
 
 @dataclass
@@ -135,6 +145,7 @@ class BacktestEngine:
         data_cache: dict | None = None,
         enforce_membership_eligibility: bool = False,
         progress_cb: Callable[[int, int], None] | None = None,
+        max_execution_seconds: float | None = DEFAULT_MAX_EXECUTION_SECONDS,
     ) -> BacktestResult:
         """Runs `strategy` over [start, end], asking it for new weights on each rebalance day
         per `rebalance_frequency` ("daily" | "weekly" | "monthly" -- see
@@ -190,7 +201,19 @@ class BacktestEngine:
         This models a real index fund's constraint after a reconstitution: you can unwind a
         deleted name at your own pace, you just can't add to it or newly buy it once it's out.
         Default `False` reproduces exactly today's behavior (a departed name simply vanishes
-        from the snapshot the same day it leaves, with no such buy/sell asymmetry)."""
+        from the snapshot the same day it leaves, with no such buy/sell asymmetry).
+
+        `max_execution_seconds` (default `DEFAULT_MAX_EXECUTION_SECONDS`, 60s; `None` disables
+        it): a wall-clock deadline checked between rebalance days, raising `StrategyExecutionTimeout`
+        (a `RuntimeError` subclass) if exceeded. This is a real, meaningful safety net against
+        slow/runaway strategy code that keeps returning normally but accumulates too much time
+        across many rebalance days (an accidental O(n^2) loop, a strategy that reads far more
+        history than it needs) -- it stops the *loop*, not a single call. It is NOT a hard kill
+        of a single `on_rebalance` call that itself hangs (an actual infinite loop inside one
+        call never returns control to check the deadline) -- that would need OS-level preemption
+        (a subprocess with a hard timeout/kill, not just a wall-clock check), a bigger
+        architectural change not made here. See `docs/ARCHITECTURE.md`'s trust model section:
+        this remains a trusted-operator research console, not a hard sandbox for untrusted code."""
         if (universe is None) == (universe_index is None):
             raise ValueError("Provide exactly one of `universe` or `universe_index`.")
 
@@ -272,6 +295,16 @@ class BacktestEngine:
         for i, signal_day in enumerate(trading_days[:-2]):
             if progress_cb is not None:
                 progress_cb(i, total_signal_days)
+            if (
+                max_execution_seconds is not None
+                and time.perf_counter() - run_start_time > max_execution_seconds
+            ):
+                raise StrategyExecutionTimeout(
+                    f"Backtest exceeded the {max_execution_seconds:.0f}s execution time limit "
+                    f"after {i} of {total_signal_days} rebalance days -- likely slow or "
+                    f"runaway strategy code (see BacktestEngine.run's max_execution_seconds "
+                    f"docstring)."
+                )
             if signal_day in rebalance_days:
                 if universe_index is not None:
                     if membership_frame is not None:
@@ -404,12 +437,19 @@ class BacktestEngine:
             # existed, rather than silently mis-costing short collateral in whole-share mode.
             long_exposure_series = leverage_series
             short_exposure_series = pd.Series(0.0, index=leverage_series.index)
+            weights_history_realized = pd.DataFrame()
         else:
             gross_series = pd.Series(gross_returns).sort_index()
             turnover_series = pd.Series(turnover_by_day).sort_index()
             leverage_series = pd.Series(leverage_by_day).sort_index()
             long_exposure_series = pd.Series(long_exposure_by_day).sort_index()
             short_exposure_series = pd.Series(short_exposure_by_day).sort_index()
+            # Re-indexed onto realize_days (same shift as long/short exposure above) so a
+            # per-security short-borrow rate lines up with the day the cost model actually
+            # charges it against, not the signal day the weight was decided on.
+            weights_history_realized = pd.DataFrame(
+                weights_full.to_numpy(), index=realize_days, columns=weights_full.columns
+            )
 
         benchmark_dividend = (
             benchmark_bars["dividend"] if "dividend" in benchmark_bars.columns else 0.0
@@ -439,9 +479,11 @@ class BacktestEngine:
                 **diagnostics_kwargs,
             )
 
+        short_borrow_bps_series = effective_short_borrow_bps(weights_history_realized, cost_model)
         net_returns, nav, revolver_draw, cost_totals = apply_cost_model(
             gross_series, turnover_series, leverage_series, cost_model,
             long_exposure=long_exposure_series, short_exposure=short_exposure_series,
+            short_borrow_bps_series=short_borrow_bps_series,
         )
 
         return BacktestResult(
@@ -468,6 +510,7 @@ def apply_cost_model(
     *,
     long_exposure: pd.Series | None = None,
     short_exposure: pd.Series | None = None,
+    short_borrow_bps_series: pd.Series | None = None,
 ) -> tuple[pd.Series, pd.Series, pd.Series, dict]:
     """Walks NAV forward day by day, charging trading costs, financing interest on any
     long exposure bought on margin beyond 1.0x, short-sale collateral financing, a stock-borrow
@@ -484,15 +527,42 @@ def apply_cost_model(
     identical to this function's behavior before short-sale collateral existed.
 
     Short-sale collateral mechanics (see the CostModel module docstring for the full research
-    citations): a short position requires posting `collateral_haircut` x its market value as
+    citations): a short position requires posting a collateral ratio x its market value as
     collateral. That's funded first from this fund's own *unencumbered* long exposure (the
     portion actually owned outright, i.e. up to 1.0x NAV — long exposure bought on margin can't
-    also serve as someone else's collateral), itself discounted by the same haircut
+    also serve as someone else's collateral), itself discounted by the same ratio
     symmetrically, and only the residual shortfall draws the revolver at the same financing
     rate as long-side margin — so running short without enough collateral on hand costs exactly
     as much as running long on margin without enough cash. A separate stock-borrow fee
     (`short_borrow_bps`) accrues on short exposure regardless of collateral adequacy — that's
     the lender's fee for the loan of the shares themselves, not a financing cost.
+
+    `cm.margin_mode` picks which ratio feeds the short-side collateral requirement and its
+    symmetric long-side discount: "institutional" (default) uses `cm.collateral_haircut` (102%,
+    the stock-loan/repo convention — byte-identical to this function's behavior before `reg_t`
+    mode existed); "reg_t" uses `cm.reg_t_initial_margin_short` (150%, Reg T's short-sale
+    initial margin) instead, which directly fixes the "102% vs 150%" conflation the repo-market
+    number produced. `long_excess`'s *boundary* (the point at which financing starts on the long
+    side) is unchanged either way — it already matches Reg T's 50% initial margin structurally,
+    since a 1.0x-NAV fully-paid book is exactly where Reg T financing starts — but the dollar
+    amount drawn once past that boundary no longer gets the stock-loan-style haircut gross-up in
+    `reg_t` mode (`long_draw_multiplier` = 1.0, a plain dollar-for-dollar debit balance, since
+    Reg T has no such gross-up concept for a margin loan). "reg_t" mode also computes two
+    day-by-day compliance-flag Series (not enforced — see the CostModel module docstring): `reg_t_initial_violation`
+    (`long_exposure` exceeds Reg T's implied 2.0x ceiling, or the short leg's required initial
+    margin exceeds available equity) and `reg_t_maintenance_call` (combined FINRA 4210
+    maintenance requirement across both legs exceeds 1.0x NAV — a simplification: real
+    maintenance calls are computed per-leg against actual mark-to-market equity, not one pooled
+    NAV check). Both surface in the returned `cost_totals` dict as day-counts
+    (`reg_t_initial_violation_days`, `reg_t_maintenance_call_days`) so callers can report "N
+    days this backtest would have breached Reg T" without changing this function's 4-tuple
+    return shape. Always `0` in "institutional" mode, which has no defined regulatory ceiling to
+    violate.
+
+    `short_borrow_bps_series` (optional): a per-day effective borrow rate (bps/year) — see
+    `analytics/costs.py::effective_short_borrow_bps` — overriding the flat `cm.short_borrow_bps`
+    for callers that track per-symbol short exposure and want specific hard-to-borrow names
+    priced individually. `None` (the default) reproduces exactly today's flat-rate behavior.
 
     The financing base rate uses the historical daily FRED series (TB3MS/DFF, see
     `app/core/risk_free_rates.py`) when it's been synced, reindexed/forward-filled onto
@@ -526,19 +596,46 @@ def apply_cost_model(
     # term is computable as a single vectorized pandas op with no dependency on the prior day's
     # NAV. Only the *dollar* series (revolver_draw, commission, ...) need `prev_nav`, and those
     # are recovered afterward from `nav.shift(1)` once `nav` itself is known via `cumprod`.
+    is_reg_t = cm.margin_mode == "reg_t"
+    collateral_ratio = cm.reg_t_initial_margin_short if is_reg_t else cm.collateral_haircut
+    # A margin debit balance (long exposure bought on margin) is borrowed dollar-for-dollar --
+    # no stock-loan-style gross-up applies to it, unlike short-sale collateral. Institutional
+    # mode's `collateral_haircut` gross-up on the long side is itself a modeling simplification
+    # (see CostModel docstring); `reg_t` mode drops it since Reg T has no such concept.
+    long_draw_multiplier = 1.0 if is_reg_t else cm.collateral_haircut
+
     long_excess = (long_exposure - 1.0).clip(lower=0.0)  # long exposure bought on margin, beyond 1.0x NAV
-    short_required = short_exposure * cm.collateral_haircut  # what the lender requires as collateral
+    short_required = short_exposure * collateral_ratio  # what the lender/Reg T requires as collateral
     owned_long = long_exposure.clip(upper=1.0)  # unencumbered long exposure -- not itself on margin
-    available_collateral = owned_long / cm.collateral_haircut  # symmetric haircut, posted collateral is worth less than face value
+    available_collateral = owned_long / collateral_ratio  # symmetric ratio, posted collateral is worth less than face value
     short_shortfall = (short_required - available_collateral).clip(lower=0.0)
 
-    draw_frac = long_excess * cm.collateral_haircut + short_shortfall  # revolver draw / prev_nav
+    draw_frac = long_excess * long_draw_multiplier + short_shortfall  # revolver draw / prev_nav
     financing_rate = base_rate_daily + cm.financing_spread
+
+    if is_reg_t:
+        # Diagnostic-only compliance flags -- see the docstring above and the CostModel module
+        # docstring. Never blocks a trade or forces a position change.
+        reg_t_initial_violation = (long_exposure > 1.0 / cm.reg_t_initial_margin_long) | (short_shortfall > 0)
+        reg_t_required_maintenance = (
+            long_exposure * cm.reg_t_maintenance_margin_long
+            + short_exposure * cm.reg_t_maintenance_margin_short
+        )
+        reg_t_maintenance_call = reg_t_required_maintenance > 1.0
+        reg_t_initial_violation_days = int(reg_t_initial_violation.sum())
+        reg_t_maintenance_call_days = int(reg_t_maintenance_call.sum())
+    else:
+        reg_t_initial_violation_days = 0
+        reg_t_maintenance_call_days = 0
 
     commission_frac = turnover * (cm.commission_bps / 10_000)
     slippage_frac = turnover * (cm.slippage_bps / 10_000)
     financing_frac = draw_frac * financing_rate / 252
-    short_borrow_frac = short_exposure * (cm.short_borrow_bps / 10_000) / 252
+    if short_borrow_bps_series is not None and not short_borrow_bps_series.empty:
+        borrow_bps = short_borrow_bps_series.reindex(dates).fillna(cm.short_borrow_bps)
+    else:
+        borrow_bps = pd.Series(cm.short_borrow_bps, index=dates)
+    short_borrow_frac = short_exposure * (borrow_bps / 10_000) / 252
     mer_frac = pd.Series(cm.mer_annual / 252, index=dates)
 
     total_cost_frac = commission_frac + slippage_frac + financing_frac + short_borrow_frac + mer_frac
@@ -578,6 +675,8 @@ def apply_cost_model(
         "financing_expense_ratio_annualized": financing_expense_ratio,
         "short_borrow_expense_ratio_annualized": short_borrow_expense_ratio,
         "mer_realized_annualized": mer_realized_annualized,
+        "reg_t_initial_violation_days": reg_t_initial_violation_days,
+        "reg_t_maintenance_call_days": reg_t_maintenance_call_days,
         "total_expense_ratio_annualized": (
             trading_expense_ratio
             + financing_expense_ratio

@@ -36,6 +36,11 @@ class EngineSettings(BaseModel):
     financing_spread: float = 0.01
     collateral_haircut: float = 1.02
     short_borrow_bps: float = 30.0
+    margin_mode: str = "institutional"  # institutional | reg_t
+    reg_t_initial_margin_long: float = 0.50
+    reg_t_initial_margin_short: float = 1.50
+    reg_t_maintenance_margin_long: float = 0.25
+    reg_t_maintenance_margin_short: float = 0.30
 
 
 def load_settings() -> EngineSettings:
@@ -59,4 +64,9 @@ def default_cost_model(settings: EngineSettings) -> CostModel:
         financing_spread=settings.financing_spread,
         collateral_haircut=settings.collateral_haircut,
         short_borrow_bps=settings.short_borrow_bps,
+        margin_mode=settings.margin_mode,
+        reg_t_initial_margin_long=settings.reg_t_initial_margin_long,
+        reg_t_initial_margin_short=settings.reg_t_initial_margin_short,
+        reg_t_maintenance_margin_long=settings.reg_t_maintenance_margin_long,
+        reg_t_maintenance_margin_short=settings.reg_t_maintenance_margin_short,
     )

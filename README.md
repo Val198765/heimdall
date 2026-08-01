@@ -11,20 +11,24 @@ a strategy, both **ex ante** (forecasted risk/exposures before the fact) and **e
 
 ## Status
 
-Functional. Backend engine, data pipeline, and all four frontend sections (Overview,
-Strategy Console, Portfolio Builder, Risk & Optimization) are wired up and verified against
-real Norgate data. Not yet wired to a live broker — see [Roadmap](#roadmap).
+Functional. Backend engine, data pipeline, and all five frontend sections (Overview,
+Strategy Console, Portfolio Builder, Risk & Optimization, Live Trading) are wired up and
+verified against real Norgate data. Live Trading connects to Interactive Brokers paper
+accounts only — see [Roadmap](#roadmap) for what's still open.
 
 ## Quickstart
 
 Prerequisites: Python 3.12+, Node 22+, and the [Norgate Data Updater](https://norgatedata.com/)
-running locally (Windows only — see [Data & the Norgate cache](#data--the-norgate-cache)).
+running locally (Windows only — see [Data & the Norgate cache](#data--the-norgate-cache)). A
+Norgate Data subscription is required for real price/index data — see that section for what
+runs without one.
 
 ```bash
 # Backend
 cd backend
 python -m venv .venv
 .venv/Scripts/pip install -e ".[dev]"     # .venv/bin/pip on macOS/Linux
+cp .env.example .env                       # optional — only needed for FRED key / live trading
 .venv/Scripts/python -m uvicorn app.main:app --port 8000
 
 # Frontend (separate terminal)
@@ -36,6 +40,13 @@ npm run dev
 Open `http://localhost:3000`. The frontend expects the backend at `http://localhost:8000/api`
 by default — override with `NEXT_PUBLIC_API_URL` if needed.
 
+Everything above gets you backtesting, strategy building, portfolio construction, and risk/
+optimization. Two pieces are optional and only matter if you need them:
+- **Live paper trading** needs Interactive Brokers TWS/Gateway running locally — see
+  [backend/README.md](backend/README.md#optional-live-paper-trading-interactive-brokers).
+- **A real historical risk-free rate series** (`scripts/sync_risk_free_rates.py`) is a nice-to-
+  have one-time backfill from FRED; everything falls back to a flat Settings value without it.
+
 ## What's here
 
 | Section | Route | What it does |
@@ -43,7 +54,8 @@ by default — override with `NEXT_PUBLIC_API_URL` if needed.
 | Overview | `/` | Dashboard: AUM/exposure/revolver header stats, gross-vs-net-vs-benchmark chart, cost waterfall, NAV/financing chart, net-of-cost analytics, saved strategies |
 | Strategy Console | `/strategies` | Write an `on_rebalance` strategy in Python — against a fixed symbol list or a dynamic index universe — run it against real Norgate data, and save it to the strategy library |
 | Portfolio Builder | `/portfolio` | Mix multiple strategy sleeves (pick saved strategies or write ad-hoc code) with an allocation dial each, see the blended portfolio net of costs vs. benchmark |
-| Risk & Optimization | `/risk` | Bounds-constrained mean-variance optimizer across sleeves, with risk-profile presets, an efficient frontier chart, and net-of-cost performance |
+| Risk & Optimization | `/risk` | Bounds-constrained mean-variance/risk-budgeted/Treynor-Black optimizer across sleeves, with risk-profile presets, an efficient frontier chart, stress testing, and net-of-cost performance |
+| Live Trading | `/live` | Connect to an IBKR paper account, see current holdings vs. target weights, and place holdings-aware rebalancing orders through the same strategy/portfolio code path used in backtests |
 | Settings | `/settings` | Universe, benchmark, rebalance timing, leverage cap, mode, and the cost/financing model defaults (AUM, commission, slippage, MER, financing rate/spread, collateral haircut) |
 
 ## Cost & financing model
@@ -103,21 +115,26 @@ analytics on as an afterthought. Heimdall is built around a few constraints inst
 ```
 backend/
   app/
-    data/       # DataFeed protocol + adapters: NorgateFeed (live), CachedFeed (Parquet),
-                #   CompositeFeed (cache-first w/ live fallback), JMTLBlendedFeed (stub)
+    data/       # DataFeed protocol + adapters: NorgateFeed (live), DuckDBFeed (Parquet cache),
+                #   CompositeFeed (cache-first w/ live fallback)
     engine/     # Strategy protocol, BacktestEngine (N -> N+1 timing + cost/NAV walk),
                 #   strategy code runner, sleeves.py (multi-sleeve blending)
-    analytics/  # ex_post.py (realized: IR, tracking error, Sharpe, drawdown),
-                #   ex_ante.py (stub — forecasted risk), optimizer.py (mean-variance),
+    analytics/  # ex_post.py (realized metrics), ex_ante.py (Ledoit-Wolf shrinkage covariance +
+                #   forecasted TE/VaR/CVaR), optimizer.py (mean-variance, risk-budgeted,
+                #   Michaud resampling), fundamental_law.py, attribution.py (Brinson-Fachler),
+                #   crowding.py, liquidity.py, stress_testing.py, treynor_black.py,
                 #   costs.py (CostModel: commission/slippage/MER/financing/collateral)
-    live/       # Live execution adapter interface (stub)
+    live/       # IBKR paper-trading execution adapter (ibkr_client.py wraps ib_async),
+                #   holdings-aware rebalancing, client-id pooling
+    reporting/  # Tear-sheet export (PDF via reportlab/matplotlib, Excel via openpyxl)
     api/        # FastAPI routes — one module per resource, schemas.py for shared response shapes
-    core/       # Settings persistence, strategy library persistence, app config
+    core/       # Settings persistence, strategy/portfolio library persistence, blotter store,
+                #   app config
   scripts/      # Norgate smoke tests + the cache sync ETL job
   tests/        # pytest suite (synthetic data, no live Norgate connection required)
 frontend/
   src/app/
-    page.tsx, strategies/, portfolio/, risk/, settings/   # the five sections
+    page.tsx, strategies/, portfolio/, risk/, live/, settings/   # the six sections
     components/    # NavShell, PerformanceChart & MultiSeriesChart (lightweight-charts),
                    #   AllocationDial, FrontierChart, WaterfallChart, StrategyPicker, StatTile
   src/lib/api.ts   # fetch helpers, reads NEXT_PUBLIC_API_URL
@@ -130,14 +147,20 @@ docs/
 
 The `norgatedata` Python library talks to the Norgate Data Updater over local IPC — that
 updater only runs on Windows, and repeated IPC calls are too slow for a backtest loop.
-Heimdall splits acquisition from consumption:
+Heimdall splits acquisition from consumption.
+
+Windows: `scripts/setup/download_norgate_data_updater.ps1` downloads the Data Updater installer
+and launches it (skips the download if it's already installed, checked via the Windows registry;
+pass `-Force` to reinstall anyway). Installing needs no login — a paid, active Norgate Data
+subscription is only needed afterward, to actually sync real data through it.
 
 - **Acquisition (Windows-only):** `backend/scripts/sync_norgate_cache.py` pulls EOD bars and
   index membership via `norgatedata` and writes them to Parquet under `backend/data/cache/`.
   Run it once per close — matches the EOD-only rebalance timing anyway.
-- **Consumption (portable):** `CachedFeed` reads that Parquet cache; `CompositeFeed` (what
-  every API route actually uses) tries the cache first and falls back to live Norgate on a
-  miss. This is what lets the engine/backend run on Linux — only the sync step needs Windows.
+- **Consumption (portable):** `DuckDBFeed` reads that Parquet cache as one bulk multi-symbol SQL
+  scan; `CompositeFeed` (what every API route actually uses, see `data/default_feed.py`) tries
+  the cache first and falls back to live Norgate on a miss. This is what lets the engine/backend
+  run on Linux — only the sync step needs Windows.
 
 ```bash
 cd backend
@@ -160,10 +183,27 @@ npx tsc --noEmit                             # typecheck
 
 ## Roadmap
 
-- Blend the actual JMTL index-series engine (leverage/roll logic) into `jmtl_feed.py` — currently a pass-through stub.
-- Ex ante risk model (forecasted tracking error / VaR) — `analytics/ex_ante.py` is a stub pending a model choice (factor vs. sample covariance).
-- Live broker execution adapter — `live/execution.py` defines the interface, nothing implements it yet.
-- Per-security short-borrow ("hard to borrow") fees — the cost model currently treats all
-  exposure beyond 1.0x NAV uniformly (long or short) for financing purposes; a real short
-  desk prices individual names very differently.
-- Hard execution timeout / stronger isolation for user strategy code if this is ever exposed beyond a single trusted operator (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#strategy-code-execution-trust-model)).
+See [docs/ROADMAP.md](docs/ROADMAP.md) for the full history of what's shipped and
+[docs/ENGINE_ISSUES.md](docs/ENGINE_ISSUES.md) / [docs/FUTURE_IDEAS.md](docs/FUTURE_IDEAS.md) for
+open work. As of 2026-08-01, a cash/collateral audit plus every item previously listed here
+(execution timeouts, per-security short-borrow fees, Michaud resampling's standalone cost) have
+all shipped — see [docs/ENGINE_ISSUES.md](docs/ENGINE_ISSUES.md) §9 for the audit (two real bugs
+found and fixed: a whole-share-mode leverage cap that silently capped exposure at 1.0x, and
+Portfolio Builder/Risk & Optimization having no cash-floor enforcement at all) and
+[docs/ROADMAP.md](docs/ROADMAP.md) for the rest. What remains genuinely open:
+
+- **Full process isolation for strategy code** — the execution-timeout work above bounds *slow*
+  code (a wall-clock deadline between rebalance days, plus a background-job runtime limit), but
+  neither can forcibly kill a single `on_rebalance` call that itself hangs (an actual infinite
+  loop). That needs subprocess-based execution with a real OS-level kill signal — a bigger
+  architectural change, only worth it if this is ever exposed beyond a single trusted operator
+  (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#strategy-code-execution-trust-model)).
+- **A GICS fundamental factor model** as a v2 beyond the PCA statistical factor model, if PCA's
+  purely statistical decomposition proves insufficient in practice (see
+  [docs/FUTURE_IDEAS.md](docs/FUTURE_IDEAS.md) #5).
+
+## License
+
+Apache 2.0 — see [LICENSE](LICENSE). Note that a [Norgate Data](https://norgatedata.com/)
+subscription (and its Windows-only Data Updater) is required to pull real price/index data;
+that's a separate paid third-party service, not covered by this repo's license.

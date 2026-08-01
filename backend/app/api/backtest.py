@@ -5,7 +5,7 @@ from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, model_validator
 
 from app.analytics.costs import CostModel
-from app.analytics.ex_post import compute_metrics
+from app.analytics.ex_post import compute_metrics, net_exposure_scaled_benchmark_return
 from app.analytics.param_walk_forward import param_grid_walk_forward
 from app.api.schemas import (
     BenchmarkComparison,
@@ -85,6 +85,11 @@ class RunBacktestResponse(BaseModel):
     series: list[SeriesPoint] = []
     gross_metrics: Metrics | None = None
     net_metrics: Metrics | None = None
+    # Net-of-cost metrics against the benchmark scaled by this strategy's own day-by-day net
+    # (long-minus-short) exposure, instead of the full benchmark_symbol return -- the fairer
+    # comparison for a strategy whose net market exposure isn't a fixed 1.0x (a dollar-neutral
+    # L/S sleeve chief among them). See analytics/ex_post.py::net_exposure_scaled_benchmark_return.
+    exposure_scaled_net_metrics: Metrics | None = None
     cost_totals: CostTotals | None = None
     leverage_series: list[LeveragePoint] = []
     additional_benchmarks: list[BenchmarkComparison] = []
@@ -178,6 +183,11 @@ def _run_backtest_internal(
     risk_free = effective_risk_free_rate(settings.risk_free_rate)
     gross_metrics = Metrics(**compute_metrics(result.portfolio_returns, result.benchmark_returns, risk_free))
     net_metrics = Metrics(**compute_metrics(result.net_returns, result.benchmark_returns, risk_free))
+    net_exposure = result.long_exposure.sub(result.short_exposure, fill_value=0.0)
+    exposure_scaled_benchmark = net_exposure_scaled_benchmark_return(net_exposure, result.benchmark_returns)
+    exposure_scaled_net_metrics = Metrics(
+        **compute_metrics(result.net_returns, exposure_scaled_benchmark, risk_free)
+    )
     cost_totals = CostTotals(**result.cost_totals) if result.cost_totals else None
     leverage_series = build_leverage_series(result.nav, result.leverage_ratio, result.revolver_draw)
     additional_benchmarks = compute_benchmark_comparisons(
@@ -198,6 +208,7 @@ def _run_backtest_internal(
         series=series,
         gross_metrics=gross_metrics,
         net_metrics=net_metrics,
+        exposure_scaled_net_metrics=exposure_scaled_net_metrics,
         cost_totals=cost_totals,
         leverage_series=leverage_series,
         additional_benchmarks=additional_benchmarks,

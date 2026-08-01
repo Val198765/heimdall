@@ -4,7 +4,17 @@ Used to run slow, synchronous work (e.g. a large-universe daily-rebalance backte
 request thread so a client can poll for progress instead of holding one HTTP request open for
 however long the run takes. Single-process, in-memory only -- fine for this app's one-user/
 one-process dev deployment; would need a real queue (Celery/RQ/etc.) behind multiple workers.
-"""
+
+`_JOB_MAX_RUNTIME_SECONDS`: a polling client is told a job has "timed out" (status -> "error")
+if it's been running longer than this, even though the underlying daemon thread is NOT actually
+killed -- Python has no clean way to forcibly stop a running thread. This is a real, meaningful
+improvement over the status quo (a client that would otherwise poll forever with no feedback at
+all if a single strategy call hangs -- e.g. an actual infinite loop inside one `on_rebalance`
+call, which `BacktestEngine.run`'s own `max_execution_seconds` loop-level deadline can't catch
+either, since that call never returns control to check it), but it is NOT a hard kill: the
+runaway thread keeps consuming CPU in the background until it finishes on its own or the process
+restarts. Full isolation would need subprocess-based execution with an OS-level kill signal, a
+bigger architectural change -- see docs/ARCHITECTURE.md's trust model section."""
 
 from __future__ import annotations
 
@@ -16,6 +26,7 @@ from dataclasses import dataclass
 from typing import Any
 
 _JOB_TTL_SECONDS = 30 * 60
+_JOB_MAX_RUNTIME_SECONDS = 15 * 60
 
 
 @dataclass
@@ -50,7 +61,20 @@ def create_job() -> Job:
 
 def get_job(job_id: str) -> Job | None:
     with _lock:
-        return _jobs.get(job_id)
+        job = _jobs.get(job_id)
+        if (
+            job is not None
+            and job.status == "running"
+            and time.time() - job.created_at > _JOB_MAX_RUNTIME_SECONDS
+        ):
+            job.status = "error"
+            job.error = (
+                f"Job exceeded the {_JOB_MAX_RUNTIME_SECONDS // 60:.0f}-minute execution limit "
+                f"and was marked failed -- this does not stop whatever is still running in the "
+                f"background (see this module's docstring), but no further progress will be "
+                f"reported for it."
+            )
+        return job
 
 
 def run_in_background(job: Job, fn: Callable[[Callable[[int, int], None]], Any]) -> None:

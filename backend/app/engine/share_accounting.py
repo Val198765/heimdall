@@ -22,7 +22,12 @@ by share:
 - `min_cash_pct` reserves a floor fraction of NAV as uninvested cash; `max_gross_leverage` caps
   gross dollar exposure as a multiple of NAV (negative cash = margin borrowing funds the rest)
   -- whichever constraint is tighter binds, applied by uniformly scaling the strategy's target
-  weights down (never up) to fit.
+  weights down (never up) to fit, via `engine/exposure.py::investable_fraction` (shared with
+  `live/rebalance.py` so the two can't silently diverge again -- this module's own inline
+  version of the formula previously had a real bug: `min(max_gross_leverage, max(0.0, 1.0 -
+  min_cash_pct))` evaluates to `min(max_gross_leverage, 1.0)` whenever `min_cash_pct == 0` (the
+  default), silently capping gross exposure at 1.0x even when a higher `max_gross_leverage` was
+  explicitly configured -- fixed 2026-08-01, see docs/ENGINE_ISSUES.md).
 - Idle or borrowed cash earns/costs nothing *inside* this walk -- financing interest on any
   leverage is charged afterward by the same `apply_cost_model` the default engine uses, fed by
   this module's `leverage` series. That keeps the gross-vs-cost separation identical to the
@@ -36,6 +41,8 @@ internally, so it's a drop-in alternative feed into `apply_cost_model` -- everyt
 from __future__ import annotations
 
 import pandas as pd
+
+from app.engine.exposure import investable_fraction
 
 
 def run_share_based(
@@ -80,7 +87,7 @@ def run_share_based(
         if signal_day in execute_day_of
     }
 
-    investable_fraction = min(max_gross_leverage, max(0.0, 1.0 - min_cash_pct))
+    investable = investable_fraction(min_cash_pct, max_gross_leverage)
 
     cash = aum
     pending_cash = 0.0
@@ -119,8 +126,8 @@ def run_share_based(
             gross_weight = sum(abs(w) for w in target_weights.values())
             scale = (
                 1.0
-                if gross_weight <= investable_fraction or gross_weight == 0
-                else investable_fraction / gross_weight
+                if gross_weight <= investable or gross_weight == 0
+                else investable / gross_weight
             )
 
             new_shares: dict[str, float] = {}

@@ -27,6 +27,63 @@ def test_optimize_mean_variance_mode(client: TestClient):
     assert body["mode"] == "risk_aversion"
     assert set(body["weights"].keys()) == {"sleeve-a", "sleeve-b"}
     assert body["sleeve_fundamental_law"].keys() == {"sleeve-a", "sleeve-b"}
+    assert body["exposure_scaled_net_metrics"] is not None
+    assert "active_return_annualized" in body["exposure_scaled_net_metrics"]
+
+
+def test_optimize_pca_factor_covariance_model(client: TestClient):
+    resp = client.post(
+        "/api/risk/optimize",
+        json={
+            "sleeves": _sleeves(),
+            "benchmark_symbol": "SPY",
+            "start": "2024-01-01",
+            "end": "2024-02-15",
+            "covariance_model": "pca_factor",
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["covariance_model_used"] == "pca_factor"
+    assert body["pca_explained_variance_ratio"] is not None
+    assert body["ex_ante_tracking_error_annualized"] is not None
+
+
+def test_optimize_pca_factor_falls_back_to_shrinkage_when_n_factors_too_large(client: TestClient):
+    resp = client.post(
+        "/api/risk/optimize",
+        json={
+            "sleeves": _sleeves(),
+            "benchmark_symbol": "SPY",
+            "start": "2024-01-01",
+            "end": "2024-02-15",
+            "covariance_model": "pca_factor",
+            "n_factors": 5,
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["covariance_model_used"] == "shrinkage"
+    assert body["pca_explained_variance_ratio"] is None
+
+
+def test_optimize_rejects_unknown_covariance_model(client: TestClient):
+    resp = client.post(
+        "/api/risk/optimize",
+        json={
+            "sleeves": _sleeves(),
+            "benchmark_symbol": "SPY",
+            "start": "2024-01-01",
+            "end": "2024-02-15",
+            "covariance_model": "bogus",
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is False
+    assert "covariance_model" in body["error"]
 
 
 def test_optimize_risk_budgeted_mode(client: TestClient):
@@ -83,6 +140,88 @@ def test_optimize_min_variance_mode(client: TestClient):
     assert body["ok"] is True
     assert body["mode"] == "min_variance"
     assert sum(body["weights"].values()) == pytest.approx(1.0, abs=1e-6)
+
+
+SHORT_ONLY_CODE = """
+def on_rebalance(snapshot):
+    return {"AAA": -0.5, "BBB": -0.5}
+"""
+
+
+def test_optimize_per_security_short_borrow_override_increases_cost(client: TestClient):
+    def run(overrides):
+        return client.post(
+            "/api/risk/optimize",
+            json={
+                "sleeves": [
+                    {"name": "sleeve-a", "code": SHORT_ONLY_CODE, "symbols": ["AAA", "BBB"],
+                     "min_weight": 0.0, "max_weight": 1.0},
+                ],
+                "benchmark_symbol": "SPY",
+                "start": "2024-01-01",
+                "end": "2024-02-15",
+                "optimize_mode": "custom",
+                "weighting_code": (
+                    "def compute_weights(mu, cov, sleeve_returns, bounds, max_gross_leverage):\n"
+                    "    return {\"sleeve-a\": 1.0}\n"
+                ),
+                "cost_model": {"short_borrow_bps_overrides": overrides},
+            },
+        ).json()
+
+    flat = run({})
+    hard_to_borrow = run({"AAA": 500.0})
+    assert flat["ok"] is True
+    assert hard_to_borrow["ok"] is True
+    assert (
+        hard_to_borrow["cost_totals"]["total_short_borrow"]
+        > flat["cost_totals"]["total_short_borrow"] * 2
+    )
+
+
+def test_optimize_custom_weighting_script_ignoring_max_gross_leverage_is_still_capped(client: TestClient):
+    # A custom script that deliberately ignores the max_gross_leverage it's handed and returns
+    # gross exposure far above the cap -- regression test for a real gap (fixed 2026-08-01):
+    # `optimize_mode="custom"` used to have nothing enforcing the cap after the script ran.
+    resp = client.post(
+        "/api/risk/optimize",
+        json={
+            "sleeves": _sleeves(),
+            "benchmark_symbol": "SPY",
+            "start": "2024-01-01",
+            "end": "2024-02-15",
+            "optimize_mode": "custom",
+            "max_gross_leverage": 1.0,
+            "weighting_code": (
+                "def compute_weights(mu, cov, sleeve_returns, bounds, max_gross_leverage):\n"
+                "    names = list(mu.index)\n"
+                "    return {name: 5.0 for name in names}\n"  # gross 10.0, ignores the 1.0 cap
+            ),
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    gross = sum(abs(w) for w in body["weights"].values())
+    assert gross == pytest.approx(1.0, abs=1e-6)
+
+
+def test_optimize_min_cash_pct_reserves_cash_regardless_of_mode(client: TestClient):
+    resp = client.post(
+        "/api/risk/optimize",
+        json={
+            "sleeves": _sleeves(),
+            "benchmark_symbol": "SPY",
+            "start": "2024-01-01",
+            "end": "2024-02-15",
+            "min_cash_pct": 0.3,
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    gross = sum(abs(w) for w in body["weights"].values())
+    assert gross <= 0.70 + 1e-6
 
 
 def test_optimize_custom_weighting_script(client: TestClient):

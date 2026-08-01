@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from pydantic import BaseModel
 
+from app.engine.exposure import scale_to_investable_fraction
 from app.live.costs import estimate_commission, estimate_slippage, estimate_trade_cost
 
 
@@ -44,23 +45,9 @@ def _investable_scale(
 ) -> float:
     """Shared by `generate_trade_list` and `compute_rebalance_stats` so "after" exposure
     figures always reflect the same leverage-cap scaling the actual trade list was built with,
-    not a separately-derived approximation.
-
-    `max_gross_leverage` is the real cap on gross exposure -- values above 1.0 mean genuine
-    margin leverage, which this account's buying power supports. `min_cash_pct` is a separate,
-    independent floor: only when it's actually set (>0) does it additionally reduce exposure to
-    reserve that much of NAV as uninvested cash. It must never silently act as an implicit 1.0x
-    ceiling the way `min(max_gross_leverage, 1 - min_cash_pct)` does when `min_cash_pct == 0` --
-    that would make it impossible to ever exceed 1.0x gross even with a raised leverage cap."""
-    investable_fraction = max_gross_leverage
-    if min_cash_pct > 0:
-        investable_fraction = min(investable_fraction, max(0.0, 1.0 - min_cash_pct))
-    gross_weight = sum(abs(w) for w in target_weights.values())
-    return (
-        1.0
-        if gross_weight <= investable_fraction or gross_weight == 0
-        else investable_fraction / gross_weight
-    )
+    not a separately-derived approximation. Thin wrapper over `engine/exposure.py` -- see that
+    module for the formula itself and why it must be shared, not reimplemented per call site."""
+    return scale_to_investable_fraction(target_weights, min_cash_pct, max_gross_leverage)
 
 
 def generate_trade_list(

@@ -114,6 +114,8 @@ type OptimizeResponse = {
   volatility_annualized: number;
   ex_ante_tracking_error_annualized: number | null;
   ex_ante_var_95: number | null;
+  covariance_model_used: string;
+  pca_explained_variance_ratio: number | null;
   transfer_coefficient: number | null;
   sleeve_fundamental_law: Record<string, SleeveFundamentalLaw>;
   series: { date: string; blended_gross_cum_return: number; blended_net_cum_return: number; benchmark_cum_return: number }[];
@@ -211,6 +213,7 @@ export default function RiskPage() {
   const [runResampling, setRunResampling] = useState(false);
   const [nResamples, setNResamples] = useState(300);
   const [parallelSleeves, setParallelSleeves] = useState(false);
+  const [covarianceModel, setCovarianceModel] = useState<"shrinkage" | "pca_factor">("shrinkage");
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState<{ completed: number; total: number } | null>(null);
   const [result, setResult] = useState<OptimizeResponse | null>(null);
@@ -281,6 +284,7 @@ export default function RiskPage() {
     run_resampling: runResampling,
     n_resamples: nResamples,
     parallel_sleeves: parallelSleeves,
+    covariance_model: covarianceModel,
   });
 
   const [exporting, setExporting] = useState<"pdf" | "excel" | null>(null);
@@ -326,6 +330,8 @@ export default function RiskPage() {
             volatility_annualized: 0,
             ex_ante_tracking_error_annualized: null,
             ex_ante_var_95: null,
+            covariance_model_used: "shrinkage",
+            pca_explained_variance_ratio: null,
             transfer_coefficient: null,
             sleeve_fundamental_law: {},
             series: [],
@@ -352,6 +358,8 @@ export default function RiskPage() {
         volatility_annualized: 0,
         ex_ante_tracking_error_annualized: null,
         ex_ante_var_95: null,
+        covariance_model_used: "shrinkage",
+        pca_explained_variance_ratio: null,
         transfer_coefficient: null,
         sleeve_fundamental_law: {},
         series: [],
@@ -976,6 +984,24 @@ export default function RiskPage() {
                   />
                 </label>
               )}
+              <label className="mt-3 block w-56">
+                <span className="panel-label mb-1 block">Ex-ante covariance model</span>
+                <select
+                  className="input"
+                  value={covarianceModel}
+                  onChange={(e) => setCovarianceModel(e.target.value as "shrinkage" | "pca_factor")}
+                >
+                  <option value="shrinkage">Ledoit-Wolf shrinkage (default)</option>
+                  <option value="pca_factor">PCA statistical factor model</option>
+                </select>
+              </label>
+              <p className="mt-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                Which risk model produces the ex-ante tracking error/VaR below (and drives the risk-budgeted
+                objective, if selected above). PCA decomposes sleeve return variance into a small number of
+                systematic factors plus per-sleeve idiosyncratic risk — with only a handful of sleeves there may
+                not be room for a meaningful factor count, in which case this silently falls back to shrinkage
+                (see the model badge in the results below).
+              </p>
               <label className="mt-3 flex items-center gap-2 text-[12px] font-medium">
                 <input
                   type="checkbox"
@@ -1122,6 +1148,16 @@ export default function RiskPage() {
             <StatTile label="Ex Ante Tracking Error" value={pct(result.ex_ante_tracking_error_annualized)} />
             <StatTile label="Ex Ante VaR 95% (daily)" value={pct(result.ex_ante_var_95, 2)} tone="bad" />
             <StatTile label="Transfer Coefficient" value={num(result.transfer_coefficient)} />
+            <StatTile
+              label="Covariance Model"
+              value={
+                result.covariance_model_used === "pca_factor"
+                  ? `PCA (${pct(result.pca_explained_variance_ratio, 0)} var. explained)`
+                  : covarianceModel === "pca_factor"
+                    ? "Shrinkage (PCA fallback)"
+                    : "Shrinkage"
+              }
+            />
             <StatTile
               label="Mode"
               value={

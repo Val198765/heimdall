@@ -94,6 +94,11 @@ export type BacktestResultShape = {
   series: BacktestSeriesPoint[];
   gross_metrics: Metrics | null;
   net_metrics: Metrics | null;
+  // Net-of-cost metrics against the benchmark scaled by this run's own day-by-day net
+  // (long-minus-short) exposure -- the fairer benchmark for a book whose net market exposure
+  // isn't a fixed 1.0x (a dollar-neutral L/S sleeve chief among them). See
+  // backend/app/analytics/ex_post.py::net_exposure_scaled_benchmark_return.
+  exposure_scaled_net_metrics?: Metrics | null;
   cost_totals: CostTotals | null;
   leverage_series: LeveragePoint[];
   additional_benchmarks?: BenchmarkComparison[];
@@ -227,16 +232,17 @@ const EX_POST_METRIC_CATEGORIES: MetricCategory[] = [
 /** Gross/net toggle for the ex-post metrics block. Net mode additionally shows each metric's
  * delta vs. gross underneath — e.g. Sharpe (net) 1.12, "-0.55 vs gross" — so the cost drag on
  * every metric is visible at a glance, not just the two return series in the chart above. */
-function ExPostAnalytics({ gm, nm }: { gm: Metrics; nm: Metrics }) {
-  const [mode, setMode] = useState<"gross" | "net">("net");
-  const active = mode === "gross" ? gm : nm;
+function ExPostAnalytics({ gm, nm, esm }: { gm: Metrics; nm: Metrics; esm?: Metrics | null }) {
+  const [mode, setMode] = useState<"gross" | "net" | "exposure_scaled">("net");
+  const active = mode === "gross" ? gm : mode === "exposure_scaled" ? esm ?? nm : nm;
+  const modes = esm ? (["gross", "net", "exposure_scaled"] as const) : (["gross", "net"] as const);
 
   return (
     <div>
       <div className="mb-3 flex items-center justify-between">
         <div className="panel-label">Ex Post Analytics</div>
         <div className="flex gap-1">
-          {(["gross", "net"] as const).map((m) => (
+          {modes.map((m) => (
             <button
               key={m}
               onClick={() => setMode(m)}
@@ -246,11 +252,26 @@ function ExPostAnalytics({ gm, nm }: { gm: Metrics; nm: Metrics }) {
                 color: mode === m ? "var(--plane)" : "var(--text-secondary)",
               }}
             >
-              {m}
+              {m === "exposure_scaled" ? "vs exposure-scaled benchmark" : m}
             </button>
           ))}
         </div>
       </div>
+      {mode === "exposure_scaled" && (
+        <p className="mb-3 text-[10.5px]" style={{ color: "var(--text-muted)" }}>
+          Net returns against the benchmark scaled by this run&apos;s own day-by-day net
+          (long-minus-short) exposure, instead of the full benchmark return — the fairer
+          comparison when net market exposure isn&apos;t a fixed 1.0x (a dollar-neutral L/S book
+          chief among them). Trust Active Return, Tracking Error, Information Ratio, and Hit Rate
+          here — they&apos;re direct differences, well-behaved at any exposure level, including
+          exactly zero. Treat Beta, Jensen&apos;s Alpha, Correlation/R², Treynor, M², and the
+          capture ratios with caution when net exposure stays persistently small: they&apos;re
+          all regression- or ratio-based against the scaled benchmark&apos;s own variance, which
+          shrinks along with net exposure — a small denominator can inflate an otherwise-modest
+          relationship into an extreme-looking number (e.g. a beta far from a plausible range)
+          without indicating anything is actually wrong with the strategy.
+        </p>
+      )}
       <div className="grid gap-5">
         {EX_POST_METRIC_CATEGORIES.map((category) => (
           <div key={category.label}>
@@ -274,7 +295,7 @@ function ExPostAnalytics({ gm, nm }: { gm: Metrics; nm: Metrics }) {
                 return (
                   <div key={m.key}>
                     <StatTile
-                      label={`${m.label} (${mode})`}
+                      label={`${m.label} (${mode === "exposure_scaled" ? "exposure-scaled" : mode})`}
                       value={format(value, m.digits)}
                       tone={m.baseTone ? m.baseTone(value) : undefined}
                     />
@@ -302,8 +323,9 @@ function ExPostAnalytics({ gm, nm }: { gm: Metrics; nm: Metrics }) {
         ))}
       </div>
       <p className="mt-3 text-[10.5px]" style={{ color: "var(--text-muted)" }}>
-        Benchmark Sharpe: {num(gm.benchmark_sharpe)} (same under gross and net — computed from the
-        benchmark&apos;s own returns, unaffected by this fund&apos;s costs).
+        {mode === "exposure_scaled"
+          ? `Benchmark Sharpe: ${num((esm ?? nm).benchmark_sharpe)} (of the exposure-scaled benchmark series, not the raw benchmark_symbol).`
+          : `Benchmark Sharpe: ${num(gm.benchmark_sharpe)} (same under gross and net — computed from the benchmark's own returns, unaffected by this fund's costs).`}
       </p>
     </div>
   );
@@ -493,7 +515,7 @@ export function BacktestResultPanel({
         </div>
       )}
 
-      {gm && nm && <ExPostAnalytics gm={gm} nm={nm} />}
+      {gm && nm && <ExPostAnalytics gm={gm} nm={nm} esm={result.exposure_scaled_net_metrics} />}
 
       {result.additional_benchmarks && result.additional_benchmarks.length > 0 && (
         <div>

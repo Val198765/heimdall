@@ -16,6 +16,7 @@ from app.analytics.ex_post import (
     kurtosis,
     m2_measure,
     max_drawdown_duration_days,
+    net_exposure_scaled_benchmark_return,
     omega_ratio,
     r_squared,
     sharpe_ratio,
@@ -44,6 +45,38 @@ def test_tracking_error_positive_when_returns_diverge():
     portfolio = pd.Series([0.02, -0.01, 0.01, 0.0, 0.015], index=idx)
     benchmark = pd.Series([0.01, -0.02, 0.005, 0.0, 0.01], index=idx)
     assert tracking_error(portfolio, benchmark) > 0
+
+
+def test_net_exposure_scaled_benchmark_return_is_zero_at_zero_net_exposure():
+    idx = pd.date_range("2024-01-01", periods=5)
+    benchmark = pd.Series([0.01, -0.02, 0.005, 0.0, 0.01], index=idx)
+    net_exposure = pd.Series([0.0, 0.0, 0.0, 0.0, 0.0], index=idx)
+    scaled = net_exposure_scaled_benchmark_return(net_exposure, benchmark)
+    assert (scaled == 0).all()
+
+
+def test_net_exposure_scaled_benchmark_return_matches_full_benchmark_at_unit_exposure():
+    idx = pd.date_range("2024-01-01", periods=5)
+    benchmark = pd.Series([0.01, -0.02, 0.005, 0.0, 0.01], index=idx)
+    net_exposure = pd.Series([1.0] * 5, index=idx)
+    scaled = net_exposure_scaled_benchmark_return(net_exposure, benchmark)
+    pd.testing.assert_series_equal(scaled, benchmark, check_names=False)
+
+
+def test_net_exposure_scaled_benchmark_return_scales_proportionally():
+    idx = pd.date_range("2024-01-01", periods=3)
+    benchmark = pd.Series([0.02, -0.04, 0.01], index=idx)
+    net_exposure = pd.Series([0.1, -0.2, 0.0], index=idx)
+    scaled = net_exposure_scaled_benchmark_return(net_exposure, benchmark)
+    np.testing.assert_allclose(scaled.to_numpy(), [0.002, 0.008, 0.0])
+
+
+def test_net_exposure_scaled_benchmark_return_fills_missing_exposure_days_with_zero():
+    idx = pd.date_range("2024-01-01", periods=3)
+    benchmark = pd.Series([0.02, -0.04, 0.01], index=idx)
+    net_exposure = pd.Series([0.5], index=idx[:1])
+    scaled = net_exposure_scaled_benchmark_return(net_exposure, benchmark)
+    np.testing.assert_allclose(scaled.to_numpy(), [0.01, 0.0, 0.0])
 
 
 def test_sharpe_ratio_nan_when_no_variance():

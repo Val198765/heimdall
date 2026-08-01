@@ -21,6 +21,11 @@ type EngineSettings = {
   financing_spread: number;
   collateral_haircut: number;
   short_borrow_bps: number;
+  margin_mode: "institutional" | "reg_t";
+  reg_t_initial_margin_long: number;
+  reg_t_initial_margin_short: number;
+  reg_t_maintenance_margin_long: number;
+  reg_t_maintenance_margin_short: number;
 };
 
 type DataCoverage = {
@@ -201,15 +206,80 @@ export default function SettingsPage() {
           </div>
           <RiskFreeRateStatusNote rfStatus={rfStatus} />
 
-          <Field label="Collateral haircut (% — 102% is standard securities-lending/repo margin)">
-            <input
-              type="number"
-              step="0.5"
+          <Field label="Margin mode">
+            <select
               className="input"
-              value={settings.collateral_haircut * 100}
-              onChange={(e) => update("collateral_haircut", (parseFloat(e.target.value) || 0) / 100)}
-            />
+              value={settings.margin_mode}
+              onChange={(e) => update("margin_mode", e.target.value as "institutional" | "reg_t")}
+            >
+              <option value="institutional">Institutional (stock-loan/repo collateral)</option>
+              <option value="reg_t">Reg T / FINRA Rule 4210</option>
+            </select>
           </Field>
+
+          {settings.margin_mode === "institutional" && (
+            <Field label="Collateral haircut (% — 102% is standard securities-lending/repo margin)">
+              <input
+                type="number"
+                step="0.5"
+                className="input"
+                value={settings.collateral_haircut * 100}
+                onChange={(e) => update("collateral_haircut", (parseFloat(e.target.value) || 0) / 100)}
+              />
+            </Field>
+          )}
+
+          {settings.margin_mode === "reg_t" && (
+            <>
+              <div className="grid grid-cols-2 gap-3">
+                <Field label="Initial margin — long (%)">
+                  <input
+                    type="number"
+                    step="1"
+                    className="input"
+                    value={settings.reg_t_initial_margin_long * 100}
+                    onChange={(e) => update("reg_t_initial_margin_long", (parseFloat(e.target.value) || 0) / 100)}
+                  />
+                </Field>
+                <Field label="Initial margin — short (%)">
+                  <input
+                    type="number"
+                    step="1"
+                    className="input"
+                    value={settings.reg_t_initial_margin_short * 100}
+                    onChange={(e) => update("reg_t_initial_margin_short", (parseFloat(e.target.value) || 0) / 100)}
+                  />
+                </Field>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <Field label="Maintenance margin — long (%)">
+                  <input
+                    type="number"
+                    step="1"
+                    className="input"
+                    value={settings.reg_t_maintenance_margin_long * 100}
+                    onChange={(e) => update("reg_t_maintenance_margin_long", (parseFloat(e.target.value) || 0) / 100)}
+                  />
+                </Field>
+                <Field label="Maintenance margin — short (%)">
+                  <input
+                    type="number"
+                    step="1"
+                    className="input"
+                    value={settings.reg_t_maintenance_margin_short * 100}
+                    onChange={(e) => update("reg_t_maintenance_margin_short", (parseFloat(e.target.value) || 0) / 100)}
+                  />
+                </Field>
+              </div>
+              <p className="-mt-3 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                Defaults are the actual Reg T / FINRA 4210 regulatory floors. This prices
+                financing using these static percentages and flags (but never enforces) days
+                that would breach the initial-margin ceiling or maintenance minimums — see{" "}
+                <code className="tabular">app/analytics/costs.py</code>. Not real portfolio
+                margining (TIMS) and not a liquidation engine.
+              </p>
+            </>
+          )}
 
           <Field label="Short borrow fee (bps/yr — stock-loan fee on short exposure)">
             <input
@@ -222,8 +292,8 @@ export default function SettingsPage() {
           </Field>
           <p className="-mt-3 text-[11px]" style={{ color: "var(--text-muted)" }}>
             Short collateral is funded first from this fund&apos;s own unencumbered long
-            exposure (haircut-adjusted), then the revolver for any shortfall — see{" "}
-            <code className="tabular">app/analytics/costs.py</code>.
+            exposure (ratio-adjusted per the selected margin mode), then the revolver for any
+            shortfall — see <code className="tabular">app/analytics/costs.py</code>.
           </p>
 
           <Field label="Max gross leverage">

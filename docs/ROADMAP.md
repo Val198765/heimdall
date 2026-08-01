@@ -198,9 +198,10 @@ The larger-build tier from `docs/FUTURE_IDEAS.md` (#1, #3, #16):
   estimation noise. Off by default (meaningfully more compute than the rest of the endpoint);
   toggled on via a checkbox + resample-count input in Risk & Optimization.
 
-### K. Live execution
-`live/execution.py` remains an unimplemented stub (`ExecutionAdapter` protocol only) — no
-broker/API has been chosen yet. Deferred pending that decision.
+### K. Live execution — done (2026-07-31)
+`live/execution.py`'s `IBKRExecutionAdapter` implements the `ExecutionAdapter` protocol against
+Interactive Brokers (via `ibkr_client`), submitting to IB Gateway's paper-trading port only (see
+`PaperGuardError`). See §N below for the trade-blotter/audit-trail integration built on top of it.
 
 ## Next up
 
@@ -317,5 +318,116 @@ Full numbers, the fix, and remaining low-priority items (#12: `200-day Trend Rot
 `.tail(200).mean()`, negligible absolute cost) are in
 [ENGINE_ISSUES.md §8](ENGINE_ISSUES.md#8-strategy-library-performance-audit-2026-08-01) and its
 punch list.
+
+### PCA factor risk model — done (2026-08-01)
+`analytics/factor_model.py` implements the PCA statistical factor model sketched in
+[FUTURE_IDEAS.md](FUTURE_IDEAS.md#5-a-real-factor-risk-model-beyond-shrinkage-covariance--done-2026-08-01):
+`fit_pca_factors` eigendecomposes the sample covariance and keeps the top-k principal components
+as systematic factors, `pca_factor_covariance` reconstructs an N x N covariance from them. Wired
+into `/risk/optimize` as an opt-in `covariance_model` (`"shrinkage"` default, `"pca_factor"`
+alternative), falling back to shrinkage (reported, not silent) when there isn't room for even one
+factor below both the observation and sleeve count. A Risk & Optimization UI toggle and stat tile
+expose the choice and the resulting explained-variance ratio. 276 backend tests passing (was
+273).
+
+### Net-exposure-scaled benchmark for active return — done (2026-08-01)
+A dollar-neutral L/S sleeve's negative "Active Return" vs. a fixed benchmark (e.g. SPY) is a
+benchmark-choice artifact, not necessarily evidence of a bad strategy: comparing a ~0-net-exposure
+book against a beta-1 benchmark makes it look like it's "trailing" something it was never actually
+exposed to. `analytics/ex_post.py::net_exposure_scaled_benchmark_return(net_exposure,
+benchmark_returns)` scales the benchmark's return by the strategy's own day-by-day net
+(long-minus-short) exposure instead of assuming a fixed 1.0x exposure or a flat 0% cash
+benchmark — net exposure near but not exactly zero (real books hold a small cash/collateral
+sliver) is handled naturally, with no special-casing needed. Wired into `/backtest/run`,
+`/portfolio/backtest`, and `/risk/optimize` as a new `exposure_scaled_net_metrics` response field
+(reusing `compute_metrics` wholesale against the scaled benchmark), and a third "vs
+exposure-scaled benchmark" toggle in `BacktestResultPanel` alongside the existing gross/net view.
+6 new tests (4 in `test_ex_post.py`, 1 each in `test_api_backtest.py`/`test_api_portfolio.py`/
+`test_api_risk.py`) — 282 backend tests passing (was 276).
+
+**Real finding from verifying this against live data**: regression-based metrics fed the scaled
+benchmark (beta, Jensen's alpha, correlation/R², Treynor, M², capture ratios) can become
+numerically extreme (observed beta ~110, alpha ~440% annualized on an otherwise unremarkable
+book) when net exposure stays persistently small, since the scaled benchmark then has very low
+variance and any regression against it divides by that near-zero denominator. This is a genuine,
+expected property of the math, not a bug — documented in the function's docstring and the UI
+caption, which steers users to the four non-regression metrics (`active_return_annualized`,
+`tracking_error`, `information_ratio`, `hit_rate`) as the reliable ones at low net exposure; those
+were the actual point of this feature and stay well-behaved at any exposure level including zero.
+
+### Per-security short-borrow fees — done (2026-08-01)
+The cost model's `short_borrow_bps` (30bps/year) was a single flat rate applied to all short
+exposure uniformly, documented as a simplification since this codebase has no per-symbol
+borrow-rate data source. `analytics/costs.py::effective_short_borrow_bps(weights_history,
+cost_model)` computes a per-day short-exposure-weighted average rate, blending a new
+`CostModel.short_borrow_bps_overrides: dict[str, float]` (symbol -> bps) against the flat default
+for any shorted name without an override — a user-supplied override map (there's still no live
+borrow-rate feed integrated), but now a real fund can model a specific hard-to-borrow name
+differently from a general-collateral one. Wired transparently into `BacktestEngine.run` (single
+strategy) via the realized-day weights matrix already computed internally, and into
+`/portfolio/backtest`/`/risk/optimize` via the existing `blended_weights_history` helper — no new
+required parameters, `short_borrow_bps_overrides={}` (the default) reproduces exactly today's
+flat-rate behavior. 6 new tests (3 in `test_costs.py`, 1 each in `test_api_backtest.py` via the
+engine wiring already covered, `test_api_portfolio.py`, `test_api_risk.py`) confirming an
+override materially changes charged cost — 301 backend tests passing (was 295 after the audit).
+
+### Execution timeout for strategy code — done (2026-08-01)
+Two independent, honestly-scoped safety nets against slow/runaway strategy code, replacing "no
+timeout at all" (previously flagged in README's Roadmap and ARCHITECTURE.md's trust model
+section as the biggest open gap for exposing this beyond a single trusted operator):
+- **Loop-level deadline** (`BacktestEngine.run`'s new `max_execution_seconds`, default 60s):
+  checked between rebalance days, raising `StrategyExecutionTimeout` if cumulative strategy-code
+  time exceeds it. Catches the common case -- a strategy that keeps returning normally but
+  accumulates too much time across many rebalance days (an accidental O(n^2) loop, reading far
+  more history than needed) -- and integrates for free with every API handler's existing
+  `except Exception` fallback (surfaced as a normal `ok=False, error=...` response, no new
+  wiring needed).
+- **Job-level runtime limit** (`core/jobs.py`, 15 minutes): a polling client is told a background
+  job has failed after this long even if the underlying daemon thread is still running --
+  Python has no clean way to forcibly kill a thread, so this doesn't stop a single `on_rebalance`
+  call that itself hangs (an actual infinite loop inside one call never returns control to check
+  anything), but it's a real improvement over a client polling forever with zero feedback.
+
+**Honestly still not solved**: neither mechanism provides OS-level process isolation or a hard
+kill of a single hung call -- that would need subprocess-based execution with an explicit
+terminate signal, a bigger architectural change not made here. This remains, as documented, "a
+trusted-operator research console, not a hard sandbox for untrusted code" (see
+ARCHITECTURE.md) -- these two additions bound the *damage from slow code*, not malicious code.
+7 new tests (3 in `test_backtest.py`, 4 in new `test_jobs.py`) — 309 backend tests passing (was
+302).
+
+### New non-momentum L/S strategy: L/S Low-Volatility Anomaly (S&P 500) — done (2026-08-01)
+Saved to the library as a real end-to-end exercise of the cash/collateral/short-borrow fixes
+above, not a momentum variant: long the bottom decile / short the top decile of trailing 60-day
+realized volatility across the S&P 500, equal-weighted, dollar-neutral (0.5x gross long, 0.5x
+gross short). Same matrix-stacking vectorization as Low-Volatility Anomaly (S&P 100), extended
+to also short the top decile.
+
+Run 2025-01-01→2026-07-24 (388 trading days) against real data: net exposure held at exactly
+0.0000 every day (genuinely dollar-neutral by construction, not just close), gross exposure a
+flat 1.0x, cost breakdown sane (commission $16.8k, slippage $84k — the larger, liquidity-
+dependent piece, as documented — financing $13.3k from the residual collateral shortfall, short
+borrow $24.5k, MER $133k, TER 2.04% annualized, each line item arithmetically consistent with
+the total). Confirmed the per-security short-borrow override actually matters: overriding two
+names (PLTR/TSLA) to 350bps/150bps vs. the flat 30bps default raised total short-borrow cost from
+$19,960 to $24,490 (~23%) on the same run. Confirmed the new Portfolio Builder cash-floor
+enforcement works end to end: the same strategy run through `/portfolio/backtest` with
+`min_cash_pct=0.10` reported `capital_allocation_leverage=0.90` exactly; with no cash floor set,
+exactly `1.0` (today's behavior, unchanged).
+
+**Real-world result, not a bug**: net return -26.29% vs. SPY's +26.96% over the window -- the
+low-vol anomaly's short-the-high-vol leg loses heavily during a strong momentum/growth-driven
+bull market (the exact regime dependence already documented for the long-only S&P 100 version:
+"typically lags in a strong momentum-driven bull market"), here fully realized as an outright
+loss rather than just underperformance, since the short leg is directly exposed to whatever
+high-beta/high-vol names rallied hardest.
+
+### Engine audit punch list — fully closed (2026-08-01)
+The last two open items in [ENGINE_ISSUES.md](ENGINE_ISSUES.md)'s punch list both landed:
+`200-day Trend Rotation` got the same numpy-matrix vectorization as RSI/MACD/Low-Vol Anomaly
+(verified byte-identical output), and Michaud resampling's standalone cost was finally measured
+in isolation on a real 5-sleeve blend (~1.46s at the default 300 resamples) — confirming it was
+never worth optimizing further at this terminal's sleeve counts. See ENGINE_ISSUES.md's punch
+list for both.
 
 See [FUTURE_IDEAS.md](FUTURE_IDEAS.md) for what's still deferred and why.

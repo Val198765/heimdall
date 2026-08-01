@@ -76,3 +76,25 @@ def test_min_cash_pct_scales_down_target_exposure():
 
     # A full (100%) target weight with a 20% cash floor should only deploy ~80% gross exposure.
     assert leverage.loc[dates[1]] <= 0.81
+
+
+def test_max_gross_leverage_above_1x_is_respected_with_default_min_cash_pct():
+    """Regression test for a real bug (fixed 2026-08-01): the old inline formula
+    `min(max_gross_leverage, max(0.0, 1.0 - min_cash_pct))` evaluates to
+    `min(max_gross_leverage, 1.0)` whenever `min_cash_pct == 0` (the default), silently capping
+    gross exposure at 1.0x even when a strategy explicitly requested 2x leverage -- exactly the
+    "2x Leveraged SPY (daily reset)" demo strategy's documented use case. See
+    `engine/exposure.py::investable_fraction`."""
+    dates = pd.date_range("2024-01-01", periods=3, freq="B")
+    bars = {"AAA": _bars(dates, close=[100.0, 100.0, 100.0])}
+    weights_history = _weights_history([dates[0]], weight=2.0)
+    execute_day_of = {dates[0]: dates[1]}
+
+    _, _, leverage = run_share_based(
+        weights_history, bars, list(dates), execute_day_of, aum=10_000.0,
+        min_cash_pct=0.0, max_gross_leverage=2.0,
+    )
+
+    # A 2.0x target weight with min_cash_pct=0.0 (the default) and max_gross_leverage=2.0 should
+    # actually deploy ~2.0x gross exposure, not get silently clamped to 1.0x.
+    assert leverage.loc[dates[1]] == pytest.approx(2.0, rel=1e-6)

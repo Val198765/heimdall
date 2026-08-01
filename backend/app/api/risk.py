@@ -12,10 +12,11 @@ import pandas as pd
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, model_validator
 
-from app.analytics.costs import CostModel
+from app.analytics.costs import CostModel, effective_short_borrow_bps
 from app.analytics.crowding import DEFAULT_FACTOR_PROXIES
 from app.analytics.ex_ante import forecast_tracking_error, forecast_var, shrinkage_covariance
-from app.analytics.ex_post import compute_metrics
+from app.analytics.ex_post import compute_metrics, net_exposure_scaled_benchmark_return
+from app.analytics.factor_model import fit_pca_factors, pca_factor_covariance
 from app.analytics.fundamental_law import (
     breadth,
     effective_breadth,
@@ -45,6 +46,7 @@ from app.core.settings_store import default_cost_model, load_settings
 from app.data.default_feed import default_feed
 from app.data.feed import get_eod_bars_bulk
 from app.engine.backtest import BacktestResult, apply_cost_model
+from app.engine.exposure import scale_to_investable_fraction
 from app.engine.runner import StrategyRunError
 from app.engine.sleeves import (
     SleeveSpec,
@@ -134,6 +136,27 @@ class OptimizeRequest(BaseModel):
     # real 5-sleeve blend, at the cost of every worker re-fetching its own price data). Only
     # actually parallelizes when there's more than one sleeve.
     parallel_sleeves: bool = False
+    # Ex-ante risk model used for TE/VaR/CVaR and (in "risk_budget" mode) the optimizer itself:
+    #  - "shrinkage" (default): Ledoit-Wolf shrinkage covariance (see analytics/ex_ante.py) --
+    #    an undifferentiated N x N estimate, well-conditioned but with no notion of "how much of
+    #    this risk is one common factor vs. independent per-sleeve risk."
+    #  - "pca_factor": PCA statistical factor model (analytics/factor_model.py) -- decomposes
+    #    variance into `n_factors` systematic components plus per-sleeve idiosyncratic
+    #    variance. Needs `n_factors < min(observations, sleeves)` to be meaningful; with the
+    #    small sleeve counts this terminal typically runs with, there may not be room for a
+    #    useful factor count -- falls back to shrinkage (reported via `covariance_model_used`)
+    #    rather than erroring when that's the case.
+    covariance_model: str = "shrinkage"
+    n_factors: int | None = None
+    # Cash floor applied to the *chosen* allocation after solving, regardless of optimize_mode --
+    # closes two real gaps found auditing cash/collateral handling (2026-08-01): built-in modes
+    # (risk_aversion/risk_budget/volatility_target/min_variance/treynor_black) already respect
+    # `max_gross_leverage` as a hard constraint of their own solve, but had no cash-floor concept
+    # at all; `optimize_mode="custom"` receives `max_gross_leverage` as an input its own script
+    # can choose to ignore, with nothing enforcing it afterward. `min_cash_pct=0.0` (the default)
+    # is a no-op -- see `engine/exposure.py::scale_to_investable_fraction`, applied uniformly to
+    # the final `weights` right after they're solved, whichever mode produced them.
+    min_cash_pct: float = 0.0
 
 
 class OptimizeSeriesPoint(BaseModel):
@@ -196,6 +219,11 @@ class OptimizeResponse(BaseModel):
     volatility_annualized: float = 0.0
     ex_ante_tracking_error_annualized: float | None = None
     ex_ante_var_95: float | None = None
+    covariance_model_used: str = "shrinkage"
+    pca_explained_variance_ratio: float | None = None
+    # Net-of-cost metrics against the benchmark scaled by the chosen allocation's own day-by-day
+    # net (long-minus-short) exposure -- see analytics/ex_post.py::net_exposure_scaled_benchmark_return.
+    exposure_scaled_net_metrics: Metrics | None = None
     transfer_coefficient: float | None = None
     sleeve_fundamental_law: dict[str, SleeveFundamentalLaw] = {}
     series: list[OptimizeSeriesPoint] = []
@@ -318,10 +346,38 @@ def _optimize_portfolio_internal(
     sample_cov = returns_frame.cov()
     bounds = {s.name: (s.min_weight, s.max_weight) for s in request.sleeves}
 
-    # Ledoit-Wolf shrinkage covariance: the forecasted (ex ante) risk model used for the
-    # risk-budgeted mode and for the ex-ante TE/VaR reported below, as distinct from the raw
-    # sample covariance mean-variance mode still uses (see analytics/ex_ante.py).
-    ex_ante_cov = shrinkage_covariance(returns_frame) if len(returns_frame) >= 2 else sample_cov
+    if request.covariance_model not in ("shrinkage", "pca_factor"):
+        return (
+            OptimizeResponse(
+                ok=False, error=f"Unknown covariance_model: {request.covariance_model!r}"
+            ),
+            None, None, None,
+        )
+
+    # Ex-ante risk model used for the risk-budgeted mode and for the ex-ante TE/VaR reported
+    # below, as distinct from the raw sample covariance mean-variance mode still uses (see
+    # analytics/ex_ante.py). Default is Ledoit-Wolf shrinkage; "pca_factor" swaps in the PCA
+    # statistical factor model (analytics/factor_model.py) when there's enough (observations,
+    # sleeves) room for the requested factor count to mean anything.
+    covariance_model_used = "shrinkage"
+    pca_explained_variance_ratio: float | None = None
+    if len(returns_frame) < 2:
+        ex_ante_cov = sample_cov
+    elif request.covariance_model == "pca_factor":
+        t, n = returns_frame.shape
+        n_factors = request.n_factors if request.n_factors is not None else max(1, min(n - 1, 3))
+        if n_factors < min(t, n):
+            pca_model = fit_pca_factors(returns_frame, n_factors=n_factors)
+            ex_ante_cov = pca_factor_covariance(pca_model)
+            covariance_model_used = "pca_factor"
+            pca_explained_variance_ratio = float(pca_model.explained_variance_ratio.sum())
+        else:
+            # Not enough room for even one factor below both dimensions (e.g. 2 sleeves, or
+            # fewer observations than sleeves) -- fall back rather than error, since this is a
+            # small-universe limitation of the model, not a user mistake.
+            ex_ante_cov = shrinkage_covariance(returns_frame)
+    else:
+        ex_ante_cov = shrinkage_covariance(returns_frame)
 
     mode = request.optimize_mode
     if mode not in VALID_OPTIMIZE_MODES:
@@ -393,6 +449,30 @@ def _optimize_portfolio_internal(
             for name in bounds
         ]
 
+    # Cash-floor / leverage-cap enforcement on the *final* allocation, regardless of which mode
+    # produced it -- see OptimizeRequest.min_cash_pct's docstring. A no-op for built-in modes
+    # under default settings (they already respect max_gross_leverage internally), but this is
+    # the only enforcement `optimize_mode="custom"` gets, and the only place min_cash_pct is
+    # respected at all. Applied after the treynor_black diagnostics above (computed from the
+    # unscaled solve) rather than before, and to `treynor_black_core_weight`/each diagnostic's
+    # `active_weight` too, so every reported number reflects the same final, consistent,
+    # capped allocation instead of the core weight silently drifting out of sync with `weights`.
+    leverage_scale = scale_to_investable_fraction(
+        weights.to_dict(), request.min_cash_pct, request.max_gross_leverage
+    )
+    weights = weights * leverage_scale
+    if treynor_black_core_weight is not None:
+        treynor_black_core_weight *= leverage_scale
+    treynor_black_diagnostics = [
+        TreynorBlackSleeveResult(
+            sleeve=d.sleeve,
+            alpha_annualized=d.alpha_annualized,
+            market_beta=d.market_beta,
+            active_weight=d.active_weight * leverage_scale,
+        )
+        for d in treynor_black_diagnostics
+    ]
+
     expected_return, volatility = portfolio_stats(weights, mu, sample_cov)
 
     # Constraint-drag diagnostic: solve the same objective with per-sleeve bounds/leverage
@@ -462,9 +542,13 @@ def _optimize_portfolio_internal(
         ]
 
     cost_model = request.cost_model or default_cost_model(settings)
+    short_borrow_bps_series = effective_short_borrow_bps(
+        blended_weights_history(sleeve_results, weights), cost_model
+    )
     net_returns, nav, revolver_draw, cost_totals = apply_cost_model(
         blended_gross, blended_turnover, blended_leverage, cost_model,
         long_exposure=blended_long, short_exposure=blended_short,
+        short_borrow_bps_series=short_borrow_bps_series,
     )
 
     gross_cum = (1 + blended_gross).cumprod() - 1
@@ -488,6 +572,11 @@ def _optimize_portfolio_internal(
     risk_free = effective_risk_free_rate(settings.risk_free_rate)
     gross_metrics = Metrics(**compute_metrics(blended_gross, benchmark_returns, risk_free))
     net_metrics = Metrics(**compute_metrics(net_returns, benchmark_returns, risk_free))
+    blended_net_exposure = blended_long.sub(blended_short, fill_value=0.0)
+    exposure_scaled_benchmark = net_exposure_scaled_benchmark_return(blended_net_exposure, benchmark_returns)
+    exposure_scaled_net_metrics = Metrics(
+        **compute_metrics(net_returns, exposure_scaled_benchmark, risk_free)
+    )
     frontier = efficient_frontier(mu, sample_cov, bounds, request.max_gross_leverage, n_points=12)
     additional_benchmarks = compute_benchmark_comparisons(
         default_feed, request.compare_benchmark_symbols, net_returns, risk_free
@@ -501,6 +590,9 @@ def _optimize_portfolio_internal(
         volatility_annualized=volatility * (252**0.5),
         ex_ante_tracking_error_annualized=ex_ante_te,
         ex_ante_var_95=ex_ante_var95,
+        covariance_model_used=covariance_model_used,
+        pca_explained_variance_ratio=pca_explained_variance_ratio,
+        exposure_scaled_net_metrics=exposure_scaled_net_metrics,
         transfer_coefficient=tc,
         sleeve_fundamental_law=sleeve_fundamental_law,
         series=series,

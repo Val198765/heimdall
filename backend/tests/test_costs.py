@@ -1,7 +1,7 @@
 import pandas as pd
 import pytest
 
-from app.analytics.costs import CostModel
+from app.analytics.costs import CostModel, effective_short_borrow_bps
 from app.core import risk_free_rates
 from app.engine.backtest import apply_cost_model
 
@@ -173,3 +173,115 @@ def test_no_short_exposure_matches_pre_short_collateral_behavior():
     )
     assert without_split[3]["total_financing"] == pytest.approx(with_split[3]["total_financing"])
     assert without_split[2].equals(with_split[2])  # revolver_draw series identical
+
+
+def test_reg_t_mode_uses_150pct_not_102pct_for_short_collateral():
+    # Same 20% long / 100% short setup as the institutional-mode shortfall test, but reg_t
+    # mode's 150% short initial margin (not the 102% stock-loan haircut) should drive a
+    # materially larger shortfall/draw.
+    gross, turnover, leverage, long_exp, short_exp = _make_long_short_series(5, long=0.2, short=1.0)
+    institutional = CostModel(mer_annual=0.0, commission_bps=0.0, slippage_bps=0.0, short_borrow_bps=0.0)
+    reg_t = CostModel(mer_annual=0.0, commission_bps=0.0, slippage_bps=0.0, short_borrow_bps=0.0,
+                       margin_mode="reg_t")
+
+    _, _, institutional_draw, _ = apply_cost_model(
+        gross, turnover, leverage, institutional, long_exposure=long_exp, short_exposure=short_exp
+    )
+    _, _, reg_t_draw, _ = apply_cost_model(
+        gross, turnover, leverage, reg_t, long_exposure=long_exp, short_exposure=short_exp
+    )
+
+    expected_shortfall = 1.0 * reg_t.reg_t_initial_margin_short - (0.2 / reg_t.reg_t_initial_margin_short)
+    assert reg_t_draw.iloc[0] == pytest.approx(reg_t.aum * expected_shortfall)
+    assert reg_t_draw.iloc[0] > institutional_draw.iloc[0]
+
+
+def test_reg_t_initial_violation_flags_leverage_beyond_2x():
+    cm = CostModel(margin_mode="reg_t", mer_annual=0.0, commission_bps=0.0, slippage_bps=0.0,
+                    financing_base_rate=0.0, financing_spread=0.0)
+
+    gross, turnover, leverage = _make_series(5, gross_return=0.0, turnover=0.0, leverage=2.5)
+    _, _, _, cost_totals = apply_cost_model(gross, turnover, leverage, cm)
+    assert cost_totals["reg_t_initial_violation_days"] == 5
+
+    gross, turnover, leverage = _make_series(5, gross_return=0.0, turnover=0.0, leverage=1.5)
+    _, _, _, cost_totals = apply_cost_model(gross, turnover, leverage, cm)
+    assert cost_totals["reg_t_initial_violation_days"] == 0
+
+
+def test_reg_t_maintenance_call_flags_combined_requirement_over_nav():
+    gross, turnover, leverage, long_exp, short_exp = _make_long_short_series(5, long=3.0, short=1.5)
+    cm = CostModel(margin_mode="reg_t", mer_annual=0.0, commission_bps=0.0, slippage_bps=0.0,
+                    financing_base_rate=0.0, financing_spread=0.0)
+    # 3.0*0.25 + 1.5*0.30 = 1.2 > 1.0 -> maintenance call every day
+    _, _, _, cost_totals = apply_cost_model(
+        gross, turnover, leverage, cm, long_exposure=long_exp, short_exposure=short_exp
+    )
+    assert cost_totals["reg_t_maintenance_call_days"] == 5
+
+
+def test_institutional_mode_is_unaffected_by_reg_t_fields_existing():
+    # Regression guard: adding margin_mode/reg_t_* fields must not change default behavior.
+    gross, turnover, leverage, long_exp, short_exp = _make_long_short_series(10, long=0.6, short=0.5)
+    cm = CostModel(mer_annual=0.0, commission_bps=0.0, slippage_bps=0.0, short_borrow_bps=0.0)
+    assert cm.margin_mode == "institutional"
+    _, _, revolver_draw, cost_totals = apply_cost_model(
+        gross, turnover, leverage, cm, long_exposure=long_exp, short_exposure=short_exp
+    )
+    assert (revolver_draw == 0).all()
+    assert cost_totals["reg_t_initial_violation_days"] == 0
+    assert cost_totals["reg_t_maintenance_call_days"] == 0
+
+
+def test_effective_short_borrow_bps_empty_overrides_returns_empty_series():
+    dates = pd.date_range("2024-01-01", periods=3, freq="B")
+    weights_history = pd.DataFrame({"AAA": [0.3, 0.3, 0.3], "BBB": [-0.5, -0.5, -0.5]}, index=dates)
+    cm = CostModel()  # no overrides configured -- the default
+    result = effective_short_borrow_bps(weights_history, cm)
+    assert result.empty
+
+
+def test_effective_short_borrow_bps_blends_overrides_by_short_exposure():
+    dates = pd.date_range("2024-01-01", periods=2, freq="B")
+    # AAA short 0.2, BBB short 0.6 (hard to borrow at 200bps), CCC long only (irrelevant).
+    weights_history = pd.DataFrame(
+        {"AAA": [-0.2, -0.2], "BBB": [-0.6, -0.6], "CCC": [0.5, 0.5]}, index=dates
+    )
+    cm = CostModel(short_borrow_bps=30.0, short_borrow_bps_overrides={"BBB": 200.0})
+    result = effective_short_borrow_bps(weights_history, cm)
+    # weighted average: (0.2*30 + 0.6*200) / 0.8 = 157.5
+    expected = (0.2 * 30.0 + 0.6 * 200.0) / 0.8
+    assert result.iloc[0] == pytest.approx(expected)
+
+
+def test_effective_short_borrow_bps_defaults_flat_rate_on_a_no_short_day():
+    dates = pd.date_range("2024-01-01", periods=1, freq="B")
+    weights_history = pd.DataFrame({"AAA": [0.5]}, index=dates)  # long only, no shorts
+    cm = CostModel(short_borrow_bps=30.0, short_borrow_bps_overrides={"AAA": 200.0})
+    result = effective_short_borrow_bps(weights_history, cm)
+    assert result.iloc[0] == pytest.approx(30.0)
+
+
+def test_apply_cost_model_uses_per_security_short_borrow_rate():
+    gross, turnover, leverage, long_exp, short_exp = _make_long_short_series(252, long=0.0, short=0.6)
+    dates = gross.index
+    # Blend of a hard-to-borrow name (400bps) and a general-collateral name (30bps), weighted
+    # 0.5/0.1 -- matches the 0.6 short_exp used above.
+    weights_history = pd.DataFrame(
+        {"HTB": [-0.5] * len(dates), "GC": [-0.1] * len(dates)}, index=dates
+    )
+    cm = CostModel(mer_annual=0.0, commission_bps=0.0, slippage_bps=0.0, short_borrow_bps=30.0,
+                    short_borrow_bps_overrides={"HTB": 400.0},
+                    financing_base_rate=0.0, financing_spread=0.0)
+    borrow_series = effective_short_borrow_bps(weights_history, cm)
+
+    flat_result = apply_cost_model(
+        gross, turnover, leverage, cm, long_exposure=long_exp, short_exposure=short_exp
+    )
+    per_security_result = apply_cost_model(
+        gross, turnover, leverage, cm, long_exposure=long_exp, short_exposure=short_exp,
+        short_borrow_bps_series=borrow_series,
+    )
+    # The blended rate (0.5*400 + 0.1*30)/0.6 ~= 338.3bps is far above the flat 30bps default --
+    # per-security pricing must charge substantially more.
+    assert per_security_result[3]["total_short_borrow"] > flat_result[3]["total_short_borrow"] * 5

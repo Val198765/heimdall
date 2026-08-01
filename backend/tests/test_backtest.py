@@ -3,8 +3,10 @@ from datetime import date
 import pandas as pd
 import pytest
 
+import time
+
 from app.analytics.costs import CostModel
-from app.engine.backtest import BacktestEngine, _rebalance_signal_days
+from app.engine.backtest import BacktestEngine, StrategyExecutionTimeout, _rebalance_signal_days
 
 
 class FakeFeed:
@@ -391,3 +393,60 @@ def test_membership_eligibility_caps_growth_but_allows_shrink_after_departure():
     assert len(sell_attempt) > 0
     # Strategy asked for 0.0 -- shrinking toward 0 is allowed.
     assert weights.loc[sell_attempt, "OLDCO"].fillna(0).abs().max() < 1e-9
+
+
+class SlowStrategy:
+    """Sleeps a bit on every call -- simulates a strategy whose per-day cost accumulates too
+    much cumulative time across a long backtest, to exercise the loop-level execution deadline
+    without needing a real slow computation."""
+
+    def __init__(self, seconds_per_call: float) -> None:
+        self.seconds_per_call = seconds_per_call
+
+    def on_rebalance(self, snapshot):
+        time.sleep(self.seconds_per_call)
+        symbols = list(snapshot.bars.keys())
+        weight = 1.0 / len(symbols)
+        return {s: weight for s in symbols}
+
+
+def test_max_execution_seconds_raises_on_a_slow_strategy():
+    engine = BacktestEngine(FakeFeed())
+    with pytest.raises(StrategyExecutionTimeout, match="execution time limit"):
+        engine.run(
+            SlowStrategy(seconds_per_call=0.05),
+            universe=["AAA", "BBB"],
+            benchmark_symbol="SPY",
+            start=date(2024, 1, 1),
+            end=date(2024, 3, 1),  # ~40 trading days * 0.05s = ~2s of strategy time
+            max_execution_seconds=0.1,
+        )
+
+
+def test_max_execution_seconds_none_disables_the_deadline():
+    # A slow strategy over a short window still completes fine when the deadline is disabled --
+    # confirms `max_execution_seconds=None` is a real opt-out, not just a very large default.
+    engine = BacktestEngine(FakeFeed())
+    result = engine.run(
+        SlowStrategy(seconds_per_call=0.05),
+        universe=["AAA", "BBB"],
+        benchmark_symbol="SPY",
+        start=date(2024, 1, 1),
+        end=date(2024, 1, 10),
+        max_execution_seconds=None,
+    )
+    assert not result.weights_history.empty
+
+
+def test_max_execution_seconds_default_does_not_trip_on_a_fast_strategy():
+    # The default 60s ceiling must not affect any normal, fast-running backtest -- regression
+    # guard against the default being set too aggressively.
+    engine = BacktestEngine(FakeFeed())
+    result = engine.run(
+        SlowStrategy(seconds_per_call=0.0),
+        universe=["AAA", "BBB"],
+        benchmark_symbol="SPY",
+        start=date(2024, 1, 1),
+        end=date(2024, 3, 1),
+    )
+    assert not result.weights_history.empty

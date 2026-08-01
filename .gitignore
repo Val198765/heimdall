@@ -15,8 +15,17 @@ frontend/out/
 frontend/next-env.d.ts
 npm-debug.log*
 
-# Runtime state
-backend/data/
+# Runtime state -- backend/data/ holds machine-local settings/library JSON files and the
+# Norgate Parquet cache, none of which belong in source control except strategies.json (the
+# shipped demo library) and a .gitkeep so the cache directory exists in a fresh clone.
+backend/data/*
+!backend/data/strategies.json
+!backend/data/cache/
+backend/data/cache/*
+!backend/data/cache/.gitkeep
+
+# Downloaded installers -- see scripts/setup/download_*.ps1
+installers/
 
 # Env / secrets
 .env

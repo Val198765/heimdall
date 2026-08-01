@@ -10,8 +10,8 @@ import pandas as pd
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, model_validator
 
-from app.analytics.costs import CostModel
-from app.analytics.ex_post import compute_metrics
+from app.analytics.costs import CostModel, effective_short_borrow_bps
+from app.analytics.ex_post import compute_metrics, net_exposure_scaled_benchmark_return
 from app.api.schemas import (
     BenchmarkComparison,
     CostTotals,
@@ -25,6 +25,7 @@ from app.core.risk_free_rates import effective_risk_free_rate
 from app.core.settings_store import default_cost_model, load_settings
 from app.data.default_feed import default_feed
 from app.engine.backtest import apply_cost_model
+from app.engine.exposure import scale_to_investable_fraction
 from app.engine.runner import StrategyRunError
 from app.engine.sleeves import (
     SleeveSpec,
@@ -67,6 +68,16 @@ class BlendRequest(BaseModel):
     # for the measurements behind this. Only actually parallelizes (one OS process per sleeve)
     # when there's more than one sleeve; a single-sleeve blend ignores this.
     parallel_sleeves: bool = False
+    # Both `None`/`0.0` (the defaults) reproduce exactly today's behavior: sleeve weights are
+    # used as-is, with no cap -- "sleeves need not sum to 1" (see SleeveInput). Set either to
+    # actually enforce a ceiling: `max_gross_leverage` caps sum(|sleeve weight|); `min_cash_pct`
+    # additionally reserves that fraction of NAV as uninvested cash. Whichever binds tighter
+    # scales every sleeve's weight down proportionally (never up) -- see
+    # `engine/exposure.py::scale_to_investable_fraction`, the same formula whole-share accounting
+    # and live rebalancing use. Before this, Portfolio Builder had no cash-floor or leverage-cap
+    # concept at all -- a real gap surfaced auditing cash/collateral handling (2026-08-01).
+    max_gross_leverage: float | None = None
+    min_cash_pct: float = 0.0
 
 
 class BlendSeriesPoint(BaseModel):
@@ -98,6 +109,12 @@ class BlendResponse(BaseModel):
     sleeve_series: dict[str, list[SleevePoint]] = {}
     gross_metrics: Metrics | None = None
     net_metrics: Metrics | None = None
+    # Net-of-cost metrics against the benchmark scaled by the blend's own day-by-day net
+    # (long-minus-short) exposure, instead of the full benchmark_symbol return -- the fairer
+    # comparison when the blend's net market exposure isn't a fixed 1.0x (e.g. a dollar-neutral
+    # L/S sleeve blended with a beta sleeve). See
+    # analytics/ex_post.py::net_exposure_scaled_benchmark_return.
+    exposure_scaled_net_metrics: Metrics | None = None
     cost_totals: CostTotals | None = None
     leverage_series: list[LeveragePoint] = []
     additional_benchmarks: list[BenchmarkComparison] = []
@@ -149,6 +166,19 @@ def _run_portfolio_backtest_internal(
         return BlendResponse(ok=False, error=str(exc)), None, None, None
 
     weights = pd.Series({s.name: s.weight for s in request.sleeves})
+
+    # Cash-floor / leverage-cap enforcement -- see BlendRequest's docstring on these two fields.
+    # `float("inf")` when `max_gross_leverage` is unset reproduces exactly today's uncapped
+    # behavior (scale stays 1.0) unless `min_cash_pct` alone is set, since
+    # `investable_fraction` only tightens via the cash floor when it's actually > 0.
+    effective_max_leverage = (
+        request.max_gross_leverage if request.max_gross_leverage is not None else float("inf")
+    )
+    leverage_scale = scale_to_investable_fraction(
+        weights.to_dict(), request.min_cash_pct, effective_max_leverage
+    )
+    weights = weights * leverage_scale
+
     capital_allocation_leverage = float(weights.abs().sum())
 
     blended_gross, blended_turnover, blended_leverage, blended_long, blended_short = blend_sleeves(
@@ -157,9 +187,13 @@ def _run_portfolio_backtest_internal(
     benchmark_returns = benchmark_returns.reindex(blended_gross.index).fillna(0)
 
     cost_model = request.cost_model or default_cost_model(settings)
+    short_borrow_bps_series = effective_short_borrow_bps(
+        blended_weights_history(sleeve_results, weights), cost_model
+    )
     net_returns, nav, revolver_draw, cost_totals = apply_cost_model(
         blended_gross, blended_turnover, blended_leverage, cost_model,
         long_exposure=blended_long, short_exposure=blended_short,
+        short_borrow_bps_series=short_borrow_bps_series,
     )
 
     gross_cum = (1 + blended_gross).cumprod() - 1
@@ -191,6 +225,11 @@ def _run_portfolio_backtest_internal(
     risk_free = effective_risk_free_rate(settings.risk_free_rate)
     gross_metrics = Metrics(**compute_metrics(blended_gross, benchmark_returns, risk_free))
     net_metrics = Metrics(**compute_metrics(net_returns, benchmark_returns, risk_free))
+    blended_net_exposure = blended_long.sub(blended_short, fill_value=0.0)
+    exposure_scaled_benchmark = net_exposure_scaled_benchmark_return(blended_net_exposure, benchmark_returns)
+    exposure_scaled_net_metrics = Metrics(
+        **compute_metrics(net_returns, exposure_scaled_benchmark, risk_free)
+    )
 
     additional_benchmarks = compute_benchmark_comparisons(
         default_feed, request.compare_benchmark_symbols, net_returns, risk_free
@@ -213,6 +252,7 @@ def _run_portfolio_backtest_internal(
         sleeve_series=sleeve_series,
         gross_metrics=gross_metrics,
         net_metrics=net_metrics,
+        exposure_scaled_net_metrics=exposure_scaled_net_metrics,
         cost_totals=CostTotals(**cost_totals),
         leverage_series=build_leverage_series(nav, blended_leverage, revolver_draw),
         additional_benchmarks=additional_benchmarks,

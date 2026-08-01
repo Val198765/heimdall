@@ -1,3 +1,4 @@
+import pytest
 from fastapi.testclient import TestClient
 
 from tests.conftest import EQUAL_WEIGHT_CODE
@@ -32,6 +33,91 @@ def test_run_backtest_returns_ok_with_series_and_metrics(client: TestClient):
     assert "liquidity" in body
     assert "factor_correlations" in body
     assert "sector_exposure_over_time" in body
+
+
+def test_run_backtest_returns_exposure_scaled_net_metrics(client: TestClient):
+    resp = client.post(
+        "/api/backtest/run",
+        json={
+            "code": EQUAL_WEIGHT_CODE,
+            "symbols": ["AAA", "BBB"],
+            "benchmark_symbol": "SPY",
+            "start": "2024-01-01",
+            "end": "2024-02-15",
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["exposure_scaled_net_metrics"] is not None
+    assert "active_return_annualized" in body["exposure_scaled_net_metrics"]
+    # Fully long, no leverage -- net exposure is 1.0x every day, so the exposure-scaled
+    # benchmark should be identical to the plain benchmark, and both metrics sets should match.
+    assert body["exposure_scaled_net_metrics"]["active_return_annualized"] == pytest.approx(
+        body["net_metrics"]["active_return_annualized"], rel=1e-9
+    )
+
+
+DOLLAR_NEUTRAL_CODE = """
+def on_rebalance(snapshot):
+    return {"AAA": 0.5, "BBB": -0.5}
+"""
+
+
+def test_run_backtest_exposure_scaled_metrics_near_zero_for_dollar_neutral_strategy(client: TestClient):
+    # Benchmark against AAA (trending, real variance in FakeFeed) rather than SPY (flat in
+    # FakeFeed) so the distinction below is actually observable: a flat benchmark would make
+    # net_metrics' own beta undefined too, masking the point being tested.
+    resp = client.post(
+        "/api/backtest/run",
+        json={
+            "code": DOLLAR_NEUTRAL_CODE,
+            "symbols": ["AAA", "BBB"],
+            "benchmark_symbol": "AAA",
+            "start": "2024-01-01",
+            "end": "2024-02-15",
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    # Net exposure is 0.5 - 0.5 == 0 every day -- the exposure-scaled benchmark is a flat zero
+    # series (no variance), so beta/alpha against it are undefined (nan), same convention as
+    # jensens_alpha_beta against any other constant benchmark -- unlike net_metrics, which
+    # (unfairly, for a dollar-neutral book) regresses the same returns against the real,
+    # trending AAA benchmark.
+    assert body["exposure_scaled_net_metrics"]["beta"] is None
+    assert body["net_metrics"]["beta"] is not None
+
+
+SHORT_ONLY_CODE = """
+def on_rebalance(snapshot):
+    return {"AAA": -0.5, "BBB": -0.5}
+"""
+
+
+def test_run_backtest_per_security_short_borrow_override_increases_cost(client: TestClient):
+    def run(overrides):
+        return client.post(
+            "/api/backtest/run",
+            json={
+                "code": SHORT_ONLY_CODE,
+                "symbols": ["AAA", "BBB"],
+                "benchmark_symbol": "SPY",
+                "start": "2024-01-01",
+                "end": "2024-02-15",
+                "cost_model": {"short_borrow_bps_overrides": overrides},
+            },
+        ).json()
+
+    flat = run({})
+    hard_to_borrow = run({"AAA": 500.0})
+    assert flat["ok"] is True
+    assert hard_to_borrow["ok"] is True
+    assert (
+        hard_to_borrow["cost_totals"]["total_short_borrow"]
+        > flat["cost_totals"]["total_short_borrow"] * 2
+    )
 
 
 def test_run_backtest_liquidity_reports_days_to_liquidate_per_symbol(client: TestClient):

@@ -9,6 +9,7 @@ from pathlib import Path
 from pydantic import BaseModel
 
 from app.analytics.costs import CostModel
+from app.analytics.taxes import TaxModel
 
 SETTINGS_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "settings.json"
 
@@ -43,6 +44,16 @@ class EngineSettings(BaseModel):
     reg_t_maintenance_margin_short: float = 0.30
     allow_revolver: bool = False  # fund-level revolver switch -- see CostModel.allow_revolver
 
+    # US federal tax-lot estimation defaults (see app/analytics/taxes.py) -- mirrors the
+    # cost-model pattern above: `tax_enabled=False` reproduces exactly today's behavior (no tax
+    # modeling at all) until an operator opts in, same as every other field group here.
+    tax_enabled: bool = False
+    tax_short_term_rate: float = 0.37
+    tax_long_term_rate: float = 0.20
+    tax_dividend_rate: float = 0.20
+    tax_wash_sale_enabled: bool = True
+    tax_additional_rate: float = 0.0
+
 
 def load_settings() -> EngineSettings:
     if not SETTINGS_PATH.exists():
@@ -71,4 +82,15 @@ def default_cost_model(settings: EngineSettings) -> CostModel:
         reg_t_maintenance_margin_long=settings.reg_t_maintenance_margin_long,
         reg_t_maintenance_margin_short=settings.reg_t_maintenance_margin_short,
         allow_revolver=settings.allow_revolver,
+    )
+
+
+def default_tax_model(settings: EngineSettings) -> TaxModel:
+    return TaxModel(
+        enabled=settings.tax_enabled,
+        short_term_rate=settings.tax_short_term_rate,
+        long_term_rate=settings.tax_long_term_rate,
+        dividend_rate=settings.tax_dividend_rate,
+        wash_sale_enabled=settings.tax_wash_sale_enabled,
+        additional_rate=settings.tax_additional_rate,
     )

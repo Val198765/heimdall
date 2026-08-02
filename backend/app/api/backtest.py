@@ -7,6 +7,7 @@ from pydantic import BaseModel, model_validator
 from app.analytics.costs import CostModel
 from app.analytics.ex_post import compute_metrics, net_exposure_scaled_benchmark_return
 from app.analytics.param_walk_forward import param_grid_walk_forward
+from app.analytics.taxes import TaxModel
 from app.api.schemas import (
     BenchmarkComparison,
     CostTotals,
@@ -26,11 +27,11 @@ from app.api.schemas import (
 )
 from app.core.jobs import create_job, get_job, run_in_background
 from app.core.risk_free_rates import effective_risk_free_rate
-from app.core.settings_store import default_cost_model, load_settings
+from app.core.settings_store import default_cost_model, default_tax_model, load_settings
 from app.data.default_feed import default_feed
 from app.engine.backtest import BacktestEngine, BacktestResult, universe_data_key
 from app.engine.runner import CodeStrategy, StrategyRunError, compile_on_rebalance
-from app.reporting.tear_sheet import TearSheetData, build_run_params, render_excel, render_pdf
+from app.reporting.tear_sheet import TearSheetData, build_run_params, render_excel, render_pdf, report_filename
 
 router = APIRouter(prefix="/backtest", tags=["backtest"])
 
@@ -47,6 +48,11 @@ class RunBacktestRequest(BaseModel):
     min_cash_pct: float = 0.0
     max_gross_leverage: float = 1.0
     lookback_days: int = 0
+    # US federal tax-lot estimation (see analytics/taxes.py, engine/tax_lots.py) -- only takes
+    # effect when `tax_model.enabled` is True, and requires `whole_shares=True` (the engine
+    # raises a clear error otherwise, since there's no cost basis to track without real share
+    # lots). `None` (the default) reproduces exactly today's behavior: no tax modeling at all.
+    tax_model: TaxModel | None = None
     # Additional symbols to compare net returns against beyond `benchmark_symbol` (which stays
     # the alpha-vs-beta anchor for every other metric) -- e.g. compare a strategy against both
     # SPY and QQQ at once instead of only one benchmark per run.
@@ -109,6 +115,10 @@ class RunBacktestResponse(BaseModel):
     # Correlation of net returns to a basket of factor/style proxy ETFs -- crowding risk, see
     # docs/FUTURE_IDEAS.md #13.
     factor_correlations: list[FactorCorrelation] = []
+    # Populated only when `tax_model.enabled` was set on the request (requires whole_shares=True)
+    # -- see analytics/taxes.py::compute_tax_summary and engine/tax_lots.py.
+    tax_summary: dict | None = None
+    realized_gains: list[dict] = []
     diagnostics: Diagnostics | None = None
     error: str | None = None
 
@@ -130,6 +140,14 @@ def _run_backtest_internal(
     report from the same run."""
     settings = load_settings()
     cost_model = request.cost_model or default_cost_model(settings)
+    # Settings-level tax default only applies when whole_shares=True -- tax-lot tracking is
+    # meaningless without real share lots (see BacktestEngine.run's validation), so an operator
+    # who turns on `tax_enabled` in Settings must not have every ordinary continuous-weight
+    # backtest start raising an error; it only takes effect on runs where it's actually usable,
+    # same as `min_cash_pct`/`max_gross_leverage`'s own whole_shares-only scope.
+    tax_model = request.tax_model
+    if tax_model is None and request.whole_shares:
+        tax_model = default_tax_model(settings)
 
     lookback_days = 0
     try:
@@ -159,6 +177,7 @@ def _run_backtest_internal(
             data_cache=data_cache,
             enforce_membership_eligibility=request.enforce_membership_eligibility,
             progress_cb=progress_cb,
+            tax_model=tax_model,
         )
     except StrategyRunError as exc:
         return RunBacktestResponse(ok=False, error=str(exc)), None, None
@@ -223,6 +242,8 @@ def _run_backtest_internal(
         sector_exposure_over_time=sector_exposure_over_time,
         liquidity=liquidity,
         factor_correlations=factor_correlations,
+        tax_summary=result.tax_summary,
+        realized_gains=result.realized_gains,
         diagnostics=Diagnostics(
             elapsed_seconds=result.elapsed_seconds,
             empty_weight_days=result.empty_weight_days,
@@ -298,6 +319,8 @@ def _build_tear_sheet_data(
         margin_ledger=getattr(result, "margin_ledger", None),
         margin_events=getattr(result, "margin_events", None) or [],
         run_params=build_run_params(cost_model, request.min_cash_pct, request.max_gross_leverage),
+        tax_summary=response.tax_summary,
+        realized_gains=response.realized_gains,
     )
 
 
@@ -306,11 +329,12 @@ def export_backtest_report_pdf(request: RunBacktestRequest) -> Response:
     response, result, bars_by_symbol = _run_backtest_internal(request)
     if not response.ok or result is None:
         raise HTTPException(status_code=400, detail=response.error or "Backtest failed.")
-    pdf_bytes = render_pdf(_build_tear_sheet_data(request, response, result, bars_by_symbol))
+    tear_sheet_data = _build_tear_sheet_data(request, response, result, bars_by_symbol)
+    pdf_bytes = render_pdf(tear_sheet_data)
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
-        headers={"Content-Disposition": "attachment; filename=tear_sheet.pdf"},
+        headers={"Content-Disposition": f"attachment; filename={report_filename(tear_sheet_data.name, 'pdf')}"},
     )
 
 
@@ -319,11 +343,12 @@ def export_backtest_report_excel(request: RunBacktestRequest) -> Response:
     response, result, bars_by_symbol = _run_backtest_internal(request)
     if not response.ok or result is None:
         raise HTTPException(status_code=400, detail=response.error or "Backtest failed.")
-    xlsx_bytes = render_excel(_build_tear_sheet_data(request, response, result, bars_by_symbol))
+    tear_sheet_data = _build_tear_sheet_data(request, response, result, bars_by_symbol)
+    xlsx_bytes = render_excel(tear_sheet_data)
     return Response(
         content=xlsx_bytes,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": "attachment; filename=tear_sheet.xlsx"},
+        headers={"Content-Disposition": f"attachment; filename={report_filename(tear_sheet_data.name, 'xlsx')}"},
     )
 
 

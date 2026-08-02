@@ -12,6 +12,58 @@ except where marked "not yet measured."
 
 ---
 
+## 10. Tax-lot tracking: open gaps found while walking through real L/S and beta-fund runs (2026-08-02)
+
+**Context**: US federal tax-lot cost-basis tracking (`engine/tax_lots.py`, `analytics/taxes.py`)
+shipped this session, wired into `BacktestEngine.run`/`/backtest/run` behind `whole_shares=True`.
+Verified end to end against two real runs on cached Dow/SPY data (an L/S 20-1 Momentum sleeve and
+a 70% SPY / 30% momentum-tilt blend) plus an independent audit agent -- all tax arithmetic
+(cost basis, gain, wash-sale disallowance, short/long-term netting, tax owed) checked out exactly
+by hand. Two real, unresolved gaps surfaced in the process, not yet fixed:
+
+**Gap A: `whole_shares=True` mode has no long/short split, so tax tracking silently blinds the
+cost model to an L/S strategy's entire short leg.** `engine/share_accounting.py::run_share_based`
+computes one combined `leverage` series (gross exposure, no sign split); `engine/backtest.py`
+(lines ~458-463) then feeds that whole thing into `long_exposure` and hard-codes
+`short_exposure=0.0` whenever `whole_shares=True` -- a pre-existing, documented limitation
+("real short-share mechanics... are a bigger lift than this pass covers"), but tax-lot tracking's
+`whole_shares=True` requirement means turning tax tracking on for *any* L/S strategy now also
+turns short-borrow cost and Reg T short-collateral modeling *off*, with nothing in the API
+response warning of it. Verified concretely: running the same dollar-neutral L/S Dow strategy
+with `whole_shares=True` + `tax_model.enabled=True` showed `total_short_borrow=$0.00` and
+`short_mv=$0.00` in every margin-ledger row, vs. `$12,046`/`~$5.02M` respectively in the same
+strategy run the normal way (`whole_shares=False`). Fix would mean giving `run_share_based` real
+signed per-symbol share positions (long and short) instead of one unsigned leverage number --
+a genuine feature build, not a quick patch.
+
+**Gap B: `TaxLotTracker` never gives short positions lot-based cost-basis tracking at all**
+(`engine/tax_lots.py`'s own documented simplification) -- a short's realized P&L never enters
+`realized_gains`/`tax_summary`, only the long leg's. Independent of Gap A, but compounds with it:
+for an L/S strategy in whole-share mode, both the cost model *and* the tax model are blind to the
+short side, which could easily read as "the short book made/cost nothing" rather than "not
+modeled yet."
+
+**Gap C: tax-lot tracking is single-strategy only, not reachable from Portfolio Builder or Risk &
+Optimization.** `engine/sleeves.py`'s two `engine.run(...)` call sites (`_run_one_sleeve_in_process`,
+the sequential loop in `compute_sleeve_returns`) never pass `tax_model`, and `BlendRequest`/
+`OptimizeRequest` have no `tax_model` field at all -- confirmed zero matches outside
+`api/backtest.py`. `TearSheetData.tax_summary` is fully wired to render in both PDF and Excel, so
+a `/portfolio/backtest/report/pdf` or `/risk/optimize/report/pdf` export can never populate it,
+with nothing signaling why. Intentional scope boundary for this session (real lot tracking only
+makes sense where `whole_shares` is even reachable, which today is single-strategy `/backtest/run`
+only), not an oversight -- listed here so it isn't rediscovered as a mystery later.
+
+**Gap D: no frontend UI for tax settings.** `EngineSettings.tax_*` fields and
+`settings_store.py::default_tax_model` exist and are exercised by `/api/settings` + a passing
+test, but the Settings page has no tax toggle/rate inputs, and Strategy Console/Portfolio
+Builder have no `tax_model` control either -- reachable only via direct API calls today.
+
+None of these are correctness bugs in what's shipped (the tax arithmetic itself is verified
+correct); they're scope boundaries worth closing in priority order A > C > D > B if/when tax
+modeling needs to cover L/S and multi-sleeve books, not just long-only single-strategy ones.
+
+---
+
 ## 0. Already fixed this session
 
 - **Backtest progress bar**: `POST /backtest/run/start` + `GET /backtest/run/{job_id}` (backend

@@ -35,6 +35,47 @@ def test_run_backtest_returns_ok_with_series_and_metrics(client: TestClient):
     assert "sector_exposure_over_time" in body
 
 
+def test_tax_model_settings_default_applies_only_under_whole_shares(client: TestClient):
+    """Regression test for the settings_store.py wiring gap: turning on tax_enabled via
+    Settings should populate tax_summary on a whole_shares=True run that omits tax_model
+    entirely, but must NOT make an ordinary continuous-weight run start failing."""
+    settings = client.get("/api/settings").json()
+    settings["tax_enabled"] = True
+    settings["tax_short_term_rate"] = 0.30
+    resp = client.put("/api/settings", json=settings)
+    assert resp.status_code == 200
+
+    whole_shares_resp = client.post(
+        "/api/backtest/run",
+        json={
+            "code": EQUAL_WEIGHT_CODE,
+            "symbols": ["AAA", "BBB"],
+            "benchmark_symbol": "BBB",
+            "start": "2024-01-01",
+            "end": "2024-02-15",
+            "whole_shares": True,
+        },
+    )
+    body = whole_shares_resp.json()
+    assert body["ok"] is True
+    assert body["tax_summary"] is not None
+
+    continuous_resp = client.post(
+        "/api/backtest/run",
+        json={
+            "code": EQUAL_WEIGHT_CODE,
+            "symbols": ["AAA", "BBB"],
+            "benchmark_symbol": "BBB",
+            "start": "2024-01-01",
+            "end": "2024-02-15",
+        },
+    )
+    continuous_body = continuous_resp.json()
+    assert continuous_body["ok"] is True
+    assert continuous_body["error"] is None
+    assert continuous_body["tax_summary"] is None
+
+
 def test_run_backtest_returns_exposure_scaled_net_metrics(client: TestClient):
     resp = client.post(
         "/api/backtest/run",

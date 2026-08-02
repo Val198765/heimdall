@@ -175,10 +175,17 @@ def test_no_short_exposure_matches_pre_short_collateral_behavior():
     assert without_split[2].equals(with_split[2])  # revolver_draw series identical
 
 
-def test_reg_t_mode_uses_150pct_not_102pct_for_short_collateral():
-    # Same 20% long / 100% short setup as the institutional-mode shortfall test, but reg_t
-    # mode's 150% short initial margin (not the 102% stock-loan haircut) should drive a
-    # materially larger shortfall/draw.
+def test_reg_t_mode_credits_short_sale_proceeds_institutional_mode_does_not():
+    # 20% long / 100% short: under real Reg T rules, a short sale's proceeds (100% of its value)
+    # are already held by the broker and self-fund most of the requirement -- only the
+    # "additional margin" on top (reg_t_initial_margin_short - 1.0 = 50%) needs the account's own
+    # equity, and here the 80% of NAV not tied up in the small long position easily covers that
+    # 50% (of the $1.0 short = 50% of NAV), so reg_t mode needs ZERO external financing.
+    # Institutional/repo mode has no such self-funding-by-proceeds concept -- the *entire*
+    # collateral_haircut-adjusted collateral must come from the fund's own assets -- so it still
+    # shows a real, large shortfall for the same exposure. This is a genuine economic difference
+    # between the two conventions (see CostModel's module docstring), not a bug in either: Reg T
+    # margin is meaningfully more capital-efficient for a short than repo-style collateral.
     gross, turnover, leverage, long_exp, short_exp = _make_long_short_series(5, long=0.2, short=1.0)
     institutional = CostModel(mer_annual=0.0, commission_bps=0.0, slippage_bps=0.0, short_borrow_bps=0.0)
     reg_t = CostModel(mer_annual=0.0, commission_bps=0.0, slippage_bps=0.0, short_borrow_bps=0.0,
@@ -187,13 +194,32 @@ def test_reg_t_mode_uses_150pct_not_102pct_for_short_collateral():
     _, _, institutional_draw, _, _ = apply_cost_model(
         gross, turnover, leverage, institutional, long_exposure=long_exp, short_exposure=short_exp
     )
-    _, _, reg_t_draw, _, _ = apply_cost_model(
+    _, _, reg_t_draw, cost_totals, _ = apply_cost_model(
         gross, turnover, leverage, reg_t, long_exposure=long_exp, short_exposure=short_exp
     )
 
-    expected_shortfall = 1.0 * reg_t.reg_t_initial_margin_short - (0.2 / reg_t.reg_t_initial_margin_short)
+    assert reg_t_draw.iloc[0] == pytest.approx(0.0)
+    assert cost_totals["reg_t_initial_violation_days"] == 0
+    assert institutional_draw.iloc[0] > 0
+
+
+def test_reg_t_mode_still_needs_financing_when_short_exceeds_spare_equity():
+    # 10% long / 300% short: the 50%-additional-margin short requirement (1.5 * 0.5 = 1.5x NAV)
+    # is far larger than the 90% of NAV not tied up in the long (0.9), so reg_t mode should show
+    # a real, correctly-sized shortfall -- confirms the fix isn't just "always zero for shorts."
+    gross, turnover, leverage, long_exp, short_exp = _make_long_short_series(5, long=0.1, short=3.0)
+    reg_t = CostModel(mer_annual=0.0, commission_bps=0.0, slippage_bps=0.0, short_borrow_bps=0.0,
+                       margin_mode="reg_t")
+
+    _, _, reg_t_draw, cost_totals, _ = apply_cost_model(
+        gross, turnover, leverage, reg_t, long_exposure=long_exp, short_exposure=short_exp
+    )
+
+    spare_equity = 1.0 - min(0.1, 1.0)
+    short_required = 3.0 * (reg_t.reg_t_initial_margin_short - 1.0)
+    expected_shortfall = short_required - spare_equity
     assert reg_t_draw.iloc[0] == pytest.approx(reg_t.aum * expected_shortfall)
-    assert reg_t_draw.iloc[0] > institutional_draw.iloc[0]
+    assert cost_totals["reg_t_initial_violation_days"] == 5
 
 
 def test_reg_t_initial_violation_flags_leverage_beyond_2x():

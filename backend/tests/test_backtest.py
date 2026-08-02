@@ -6,6 +6,7 @@ import pytest
 import time
 
 from app.analytics.costs import CostModel
+from app.analytics.taxes import TaxModel
 from app.engine.backtest import BacktestEngine, StrategyExecutionTimeout, _rebalance_signal_days
 
 
@@ -116,6 +117,90 @@ def test_dynamic_universe_is_point_in_time():
     after_join = weights.index[weights.index.date >= FakeFeed.NEWCO_JOINS]
     assert len(after_join) > 0
     assert (weights.loc[after_join, "NEWCO"].fillna(0) > 0).any()
+
+
+def test_tax_model_requires_whole_shares():
+    engine = BacktestEngine(FakeFeed())
+    with pytest.raises(ValueError, match="whole_shares=True"):
+        engine.run(
+            EqualWeight(), ["AAA", "BBB"], "BBB", date(2024, 1, 1), date(2024, 1, 15),
+            whole_shares=False, tax_model=TaxModel(enabled=True),
+        )
+
+
+def test_tax_model_disabled_is_a_no_op_even_under_whole_shares():
+    engine = BacktestEngine(FakeFeed())
+    result = engine.run(
+        EqualWeight(), ["AAA", "BBB"], "BBB", date(2024, 1, 1), date(2024, 1, 15),
+        whole_shares=True, tax_model=TaxModel(enabled=False),
+    )
+    assert result.tax_summary is None
+    assert result.realized_gains == []
+
+
+def test_whole_shares_with_tax_model_enabled_produces_a_tax_summary():
+    """AAA grows ~1%/day while BBB is flat -- a daily-rebalanced equal-weight book trims AAA
+    down to stay at 50/50 each day, realizing gains on the trimmed shares."""
+    engine = BacktestEngine(FakeFeed())
+    result = engine.run(
+        EqualWeight(), ["AAA", "BBB"], "BBB", date(2024, 1, 1), date(2024, 1, 20),
+        whole_shares=True, tax_model=TaxModel(enabled=True),
+    )
+
+    assert result.tax_summary is not None
+    assert len(result.realized_gains) > 0
+    # AAA only ever rises here, so every realized trim should be a gain, all short-term
+    # (well under the 365-day long-term threshold over a 20-day window).
+    assert all(rg["gain"] >= 0 for rg in result.realized_gains)
+    assert all(rg["term"] == "short" for rg in result.realized_gains)
+    assert result.tax_summary["realized_short_term_gain"] > 0
+    assert result.tax_summary["tax_owed"] > 0
+    assert result.tax_summary["after_tax_return"] is not None
+
+
+class DipThenRecoverFeed:
+    """A feed where AAA drops sharply then recovers, and BBB is flat -- lets a daily-rebalanced
+    equal-weight book realize a loss on AAA (trimmed on the way down) and then buy back in on the
+    recovery within the 30-day wash-sale window, unlike FakeFeed's AAA (which only ever rises)."""
+
+    def get_eod_bars(self, symbol: str, start: date, end: date) -> pd.DataFrame:
+        dates = pd.date_range(start, end, freq="B")
+        if symbol == "AAA":
+            close = []
+            for i in range(len(dates)):
+                if i < 5:
+                    close.append(100.0 * (0.95**i))  # sharp drop
+                else:
+                    close.append(close[-1] * 1.03)  # sharp recovery
+        else:
+            close = [100.0] * len(dates)
+        return pd.DataFrame({"close": close}, index=dates)
+
+    def get_index_constituents(self, index_symbol: str, as_of: date) -> list[str]:
+        return []
+
+    def get_universe_symbols(self, index_symbol: str) -> list[str]:
+        return []
+
+
+def test_wash_sale_enabled_false_suppresses_per_trade_flags_not_just_the_aggregate():
+    """Regression test: disabling wash_sale_enabled must stop individual realized_gains rows
+    from being marked wash_sale_disallowed, not just exclude them from the tax_owed netting."""
+    engine = BacktestEngine(DipThenRecoverFeed())
+
+    enabled = engine.run(
+        EqualWeight(), ["AAA", "BBB"], "BBB", date(2024, 1, 1), date(2024, 2, 1),
+        whole_shares=True, tax_model=TaxModel(enabled=True, wash_sale_enabled=True),
+    )
+    disabled = engine.run(
+        EqualWeight(), ["AAA", "BBB"], "BBB", date(2024, 1, 1), date(2024, 2, 1),
+        whole_shares=True, tax_model=TaxModel(enabled=True, wash_sale_enabled=False),
+    )
+
+    assert any(rg["gain"] < 0 for rg in enabled.realized_gains)  # sanity: losses did occur
+    assert any(rg["wash_sale_disallowed"] for rg in enabled.realized_gains)
+    assert not any(rg["wash_sale_disallowed"] for rg in disabled.realized_gains)
+    assert all(rg["disallowed_amount"] == 0.0 for rg in disabled.realized_gains)
 
 
 def test_cost_model_is_wired_through_engine_run():

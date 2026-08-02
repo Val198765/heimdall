@@ -43,6 +43,7 @@ from __future__ import annotations
 import pandas as pd
 
 from app.engine.exposure import investable_fraction
+from app.engine.tax_lots import TaxLotTracker
 
 
 def run_share_based(
@@ -53,11 +54,16 @@ def run_share_based(
     aum: float,
     min_cash_pct: float = 0.0,
     max_gross_leverage: float = 1.0,
+    tax_tracker: TaxLotTracker | None = None,
 ) -> tuple[pd.Series, pd.Series, pd.Series]:
     """`execute_day_of` maps each signal day to its execute day (close of N+1, same timing
     model as `BacktestEngine.run`) -- a rebalance happens on `day` iff `day` is a value in
     `execute_day_of`. Every day in `trading_days` still accrues dividends/splits and gets a
-    NAV mark, rebalance or not."""
+    NAV mark, rebalance or not.
+
+    `tax_tracker`, when supplied (see `engine/tax_lots.py`), is fed every touched symbol's
+    share delta and trade price at each rebalance -- purely an observer of the trades this
+    function already computes, no effect on the NAV walk itself."""
 
     # Pre-align both series onto the full `trading_days` axis as wide (day x symbol) matrices,
     # same trick as `BacktestEngine.run`'s `close_df` -- one bulk reindex/fillna up front instead
@@ -109,6 +115,11 @@ def run_share_based(
             div = div_row[ci] if ci is not None else 0.0
             if div:
                 pending_cash += qty * div
+                if tax_tracker is not None:
+                    # float(): `div` is a numpy scalar from the price-matrix row -- see
+                    # tax_lots.py::trade's own normalization comment for why this matters for
+                    # JSON serialization of the eventual tax summary.
+                    tax_tracker.dividend_income += float(qty * div)
 
         turnover_dollars = 0.0
 
@@ -145,6 +156,8 @@ def run_share_based(
                 if target_qty != 0:
                     new_shares[s] = target_qty
                 turnover_dollars += abs((target_qty - prior_qty) * price)
+                if tax_tracker is not None and target_qty != prior_qty:
+                    tax_tracker.trade(s, day, target_qty - prior_qty, price)
 
             traded_value = sum(
                 (new_shares.get(s, 0.0) - shares.get(s, 0.0)) * close_row[col_index[s]]

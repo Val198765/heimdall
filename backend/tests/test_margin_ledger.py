@@ -150,6 +150,69 @@ def test_free_cash_floor_forces_liquidation_when_no_revolver():
     assert result.cost_totals["forced_liquidation_days"] > 0
 
 
+def test_dollar_neutral_book_within_reg_t_needs_no_financing():
+    """Regression test for the short-side financing bug: a 0.5x long / 0.5x short dollar-neutral
+    book is well within Reg T's real initial-margin requirement (0.5*0.50 + 0.5*0.50 = 0.50 <=
+    1.0, using the correct "additional margin only" short rate) and should draw zero margin
+    debit -- the buggy formula (treating the full 150% short requirement as needing external
+    financing) previously computed a large nonzero margin_debit_balance here."""
+    n = 5
+    dates = pd.date_range("2024-01-01", periods=n, freq="B")
+    gross = pd.Series(0.0, index=dates)
+    turnover = pd.Series(0.0, index=dates)
+    long_exp = pd.Series(0.5, index=dates)
+    short_exp = pd.Series(0.5, index=dates)
+    cm = CostModel(margin_mode="reg_t", mer_annual=0.0, commission_bps=0.0, slippage_bps=0.0,
+                    financing_base_rate=0.0, financing_spread=0.0)
+
+    result = compute_margin_ledger(gross, turnover, long_exp, short_exp, cm, allow_revolver=False)
+
+    assert (result.ledger["margin_debit_balance"] == 0).all()
+    assert result.cost_totals["reg_t_initial_violation_days"] == 0
+    assert result.cost_totals["margin_call_days"] == 0
+    assert result.cost_totals["forced_liquidation_days"] == 0
+
+
+def test_short_collateral_ledger_column_reflects_full_reg_t_requirement():
+    """`short_collateral` in the ledger output is the full 150% Reg T requirement (for reporting
+    -- see the ledger's own column semantics), even though only the 50% additional-margin
+    portion needs financing (see `_financing_frac`'s docstring) -- this must not regress."""
+    n = 3
+    dates = pd.date_range("2024-01-01", periods=n, freq="B")
+    gross = pd.Series(0.0, index=dates)
+    turnover = pd.Series(0.0, index=dates)
+    long_exp = pd.Series(0.5, index=dates)
+    short_exp = pd.Series(0.5, index=dates)
+    cm = CostModel(margin_mode="reg_t", mer_annual=0.0, commission_bps=0.0, slippage_bps=0.0,
+                    financing_base_rate=0.0, financing_spread=0.0)
+
+    result = compute_margin_ledger(gross, turnover, long_exp, short_exp, cm, allow_revolver=False)
+
+    # short_collateral = short_mv * reg_t_initial_margin_short (1.5), independent of financing.
+    assert result.ledger["short_collateral"].iloc[0] == pytest.approx(
+        result.ledger["short_mv"].iloc[0] * cm.reg_t_initial_margin_short
+    )
+
+
+def test_heavily_short_book_beyond_spare_equity_does_trigger_initial_violation():
+    """A book with far more short exposure than the long side can spare equity for should still
+    correctly violate Reg T initial margin -- the fix must not make the check permissive for
+    every short exposure, only for the (very common) case that was previously mis-flagged."""
+    n = 3
+    dates = pd.date_range("2024-01-01", periods=n, freq="B")
+    gross = pd.Series(0.0, index=dates)
+    turnover = pd.Series(0.0, index=dates)
+    long_exp = pd.Series(0.1, index=dates)  # very little spare equity
+    short_exp = pd.Series(3.0, index=dates)  # heavily short
+    cm = CostModel(margin_mode="reg_t", mer_annual=0.0, commission_bps=0.0, slippage_bps=0.0,
+                    financing_base_rate=0.0, financing_spread=0.0)
+
+    result = compute_margin_ledger(gross, turnover, long_exp, short_exp, cm, allow_revolver=False)
+
+    # 0.1*0.50 + 3.0*0.50 = 1.55 > 1.0 -- a genuine Reg T initial-margin violation.
+    assert result.cost_totals["reg_t_initial_violation_days"] == n
+
+
 def test_institutional_mode_still_uses_vectorized_path_unaffected():
     # Regression guard: margin_mode="institutional" must never touch the day-by-day ledger --
     # apply_cost_model's dispatch only triggers on "reg_t".

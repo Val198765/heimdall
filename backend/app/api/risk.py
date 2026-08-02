@@ -61,7 +61,7 @@ from app.engine.sleeves import (
     sleeve_returns_frame,
 )
 from app.engine.weighting import VALID_OPTIMIZE_MODES, solve_sleeve_weights
-from app.reporting.tear_sheet import TearSheetData, build_run_params, render_excel, render_pdf
+from app.reporting.tear_sheet import TearSheetData, build_run_params, render_excel, render_pdf, report_filename
 
 router = APIRouter(prefix="/risk", tags=["risk"])
 
@@ -735,11 +735,12 @@ def export_optimize_report_pdf(request: OptimizeRequest) -> Response:
     response, sleeve_results, weights, data_cache, margin = _optimize_portfolio_internal(request)
     if not response.ok or sleeve_results is None:
         raise HTTPException(status_code=400, detail=response.error or "Optimization failed.")
-    pdf_bytes = render_pdf(_build_tear_sheet_data(request, response, sleeve_results, weights, data_cache, margin))
+    tear_sheet_data = _build_tear_sheet_data(request, response, sleeve_results, weights, data_cache, margin)
+    pdf_bytes = render_pdf(tear_sheet_data)
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
-        headers={"Content-Disposition": "attachment; filename=tear_sheet.pdf"},
+        headers={"Content-Disposition": f"attachment; filename={report_filename(tear_sheet_data.name, 'pdf')}"},
     )
 
 
@@ -748,11 +749,12 @@ def export_optimize_report_excel(request: OptimizeRequest) -> Response:
     response, sleeve_results, weights, data_cache, margin = _optimize_portfolio_internal(request)
     if not response.ok or sleeve_results is None:
         raise HTTPException(status_code=400, detail=response.error or "Optimization failed.")
-    xlsx_bytes = render_excel(_build_tear_sheet_data(request, response, sleeve_results, weights, data_cache, margin))
+    tear_sheet_data = _build_tear_sheet_data(request, response, sleeve_results, weights, data_cache, margin)
+    xlsx_bytes = render_excel(tear_sheet_data)
     return Response(
         content=xlsx_bytes,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": "attachment; filename=tear_sheet.xlsx"},
+        headers={"Content-Disposition": f"attachment; filename={report_filename(tear_sheet_data.name, 'xlsx')}"},
     )
 
 

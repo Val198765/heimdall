@@ -28,7 +28,7 @@ with daily interest charged on whatever balance is outstanding.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import pandas as pd
 
@@ -52,14 +52,31 @@ class MarginLedgerResult:
 def _financing_frac(
     long_exp: float, short_exp: float, collateral_ratio: float, long_draw_multiplier: float
 ) -> tuple[float, float, float]:
-    """(financing_frac, short_required_frac, owned_long_frac) for one day's exposure -- the same
-    formula `apply_cost_model` has always used for `draw_frac`, factored out so it can be
-    evaluated at a scaled-down (liquidated) exposure level too."""
+    """(financing_frac, short_required_frac, owned_long_frac) for one day's exposure.
+
+    `collateral_ratio` here is always `CostModel.reg_t_initial_margin_short` (this module only
+    ever runs in `margin_mode="reg_t"` -- see the module docstring) -- e.g. 1.50, meaning a short
+    sale's *total* Reg T requirement is 150% of its market value. Critically, 100% of that is
+    self-funded by the sale proceeds the broker already holds in the account; only the
+    remaining `collateral_ratio - 1.0` (the "50% additional margin" `CostModel`'s own docstring
+    describes) has to come from the account's own equity. `short_required` below is therefore
+    that *additional-margin-only* fraction, not the full `collateral_ratio` -- treating the full
+    150% as needing equity/financing (as an earlier version of this function did, copied from
+    the "institutional" collateral-pool model in `engine/backtest.py::apply_cost_model`, where
+    the full posted-collateral amount genuinely does need to come from the fund's own assets)
+    overstated Reg T financing need for any short exposure, producing a materially wrong
+    `margin_debit_balance`/financing cost and a `reg_t_initial_violation_days` diagnostic that
+    fired on nearly every day of an ordinary, fully-Reg-T-compliant dollar-neutral book.
+
+    `owned_long` (the cash-funded, i.e. not-bought-on-margin, portion of the long book) is the
+    only "spare" equity available to cover that additional short margin without external
+    financing -- equity already committed to owning the long isn't free to double as short
+    margin too."""
     long_excess = max(long_exp - 1.0, 0.0)
-    short_required = short_exp * collateral_ratio
     owned_long = min(long_exp, 1.0)
-    available_collateral = owned_long / collateral_ratio if collateral_ratio else 0.0
-    short_shortfall = max(short_required - available_collateral, 0.0)
+    spare_equity = max(1.0 - owned_long, 0.0)
+    short_required = short_exp * max(collateral_ratio - 1.0, 0.0)
+    short_shortfall = max(short_required - spare_equity, 0.0)
     financing_frac = long_excess * long_draw_multiplier + short_shortfall
     return financing_frac, short_required, owned_long
 
@@ -186,15 +203,16 @@ def compute_margin_ledger(
         target_short = float(short_exposure.iloc[i])
 
         # Initial-margin diagnostic -- unaffected by revolver/liquidation (Reg T's initial
-        # margin governs new credit extension at trade time, not ongoing maintenance).
-        if target_long > 1.0 / cm.reg_t_initial_margin_long:
+        # margin governs new credit extension at trade time, not ongoing maintenance). Same
+        # aggregate-rate-vs-equity shape as `_maintenance_ok` below, but with initial-margin
+        # rates: `reg_t_initial_margin_long` (0.50) directly against long exposure, and only the
+        # "additional margin" portion of the short rate (`reg_t_initial_margin_short - 1.0`,
+        # e.g. 0.50) against short exposure -- the other 100% of the short's requirement is
+        # self-funded by sale proceeds already held in the account, not a further equity draw
+        # (see `_financing_frac`'s docstring for the reasoning and the bug this replaced).
+        initial_short_rate = max(cm.reg_t_initial_margin_short - 1.0, 0.0)
+        if target_long * cm.reg_t_initial_margin_long + target_short * initial_short_rate > 1.0 + 1e-12:
             reg_t_initial_violation_days += 1
-        else:
-            _f, _sr, _ = _financing_frac(target_long, target_short, collateral_ratio, long_draw_multiplier)
-            required_short = target_short * collateral_ratio
-            available_collateral = min(target_long, 1.0) / collateral_ratio if collateral_ratio else 0.0
-            if required_short - available_collateral > 1e-12:
-                reg_t_initial_violation_days += 1
 
         scalar_broker = _max_compliant_scalar(
             target_long, target_short,

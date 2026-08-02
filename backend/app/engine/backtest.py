@@ -25,10 +25,12 @@ from datetime import date, timedelta
 import pandas as pd
 
 from app.analytics.costs import CostModel, effective_short_borrow_bps
+from app.analytics.taxes import TaxModel, compute_tax_summary
 from app.core.risk_free_rates import effective_risk_free_rate
 from app.data.feed import DataFeed, get_constituents_frame, get_eod_bars_bulk
 from app.engine.share_accounting import run_share_based
 from app.engine.strategy import LazyBars, MarketSnapshot, Strategy, precompute_slice_positions
+from app.engine.tax_lots import TaxLotTracker
 
 
 # Wall-clock ceiling on a single BacktestEngine.run() call -- see run()'s docstring on
@@ -82,6 +84,10 @@ class BacktestResult:
     # `BacktestEngine.run`'s "trim leading warmup" step. `None` means the series starts exactly
     # at the requested `start`, same as before this existed.
     first_active_date: date | None = None
+    # Populated only when a TaxModel with enabled=True is supplied (requires whole_shares=True
+    # -- see engine/tax_lots.py and analytics/taxes.py).
+    tax_summary: dict | None = None
+    realized_gains: list = field(default_factory=list)
 
 
 def _members_on(membership_frame: pd.DataFrame, as_of: pd.Timestamp) -> list[str]:
@@ -152,6 +158,7 @@ class BacktestEngine:
         enforce_membership_eligibility: bool = False,
         progress_cb: Callable[[int, int], None] | None = None,
         max_execution_seconds: float | None = DEFAULT_MAX_EXECUTION_SECONDS,
+        tax_model: TaxModel | None = None,
     ) -> BacktestResult:
         """Runs `strategy` over [start, end], asking it for new weights on each rebalance day
         per `rebalance_frequency` ("daily" | "weekly" | "monthly" -- see
@@ -222,6 +229,12 @@ class BacktestEngine:
         this remains a trusted-operator research console, not a hard sandbox for untrusted code."""
         if (universe is None) == (universe_index is None):
             raise ValueError("Provide exactly one of `universe` or `universe_index`.")
+        if tax_model is not None and tax_model.enabled and not whole_shares:
+            raise ValueError(
+                "tax-lot tracking requires whole_shares=True -- the default continuous-weight "
+                "engine never materializes real share counts, so there is no cost basis to "
+                "track gains against. See engine/tax_lots.py."
+            )
 
         run_start_time = time.perf_counter()
 
@@ -422,12 +435,16 @@ class BacktestEngine:
         gross_vals = (weights_full.to_numpy() * aligned_returns.to_numpy()).sum(axis=1)
         gross_returns = pd.Series(gross_vals, index=realize_days)
 
+        tax_tracker: TaxLotTracker | None = None
         if whole_shares:
             execute_day_of = {
                 trading_days_for_run[i]: trading_days_for_run[i + 1]
                 for i in range(len(trading_days_for_run) - 2)
             }
             share_aum = cost_model.aum if cost_model is not None else CostModel().aum
+            tax_tracker = (
+                TaxLotTracker() if tax_model is not None and tax_model.enabled else None
+            )
             gross_series, turnover_series, leverage_series = run_share_based(
                 weights_df,
                 bars_by_symbol,
@@ -436,6 +453,7 @@ class BacktestEngine:
                 aum=share_aum,
                 min_cash_pct=min_cash_pct,
                 max_gross_leverage=max_gross_leverage,
+                tax_tracker=tax_tracker,
             )
             # `run_share_based` doesn't yet track long/short exposure separately (real
             # short-share mechanics -- borrowed share counts, buy-to-cover -- are a bigger lift
@@ -473,7 +491,39 @@ class BacktestEngine:
             first_active_date=first_active_date,
         )
 
+        def _tax_kwargs(ending_nav: float) -> dict:
+            """`ending_nav` should be the *net* (post-cost) NAV when a cost model is applied --
+            tax is owed on what the fund actually ended up with, not a gross-of-cost estimate."""
+            if tax_tracker is None:
+                return {}
+            if tax_model.wash_sale_enabled:
+                tax_tracker.apply_wash_sale_rule()
+            # Else: leave every RealizedGain's wash_sale_disallowed/disallowed_amount at their
+            # dataclass defaults (False/0.0) -- gating here, not just in compute_tax_summary's
+            # netting, so a caller who disabled wash-sale checking doesn't see individual trades
+            # in the API/Excel `realized_gains` output flagged disallowed anyway.
+            realized_gains_out = []
+            for rg in tax_tracker.realized:
+                d = dict(rg.__dict__)
+                d["open_date"] = str(pd.Timestamp(d["open_date"]).date())
+                d["close_date"] = str(pd.Timestamp(d["close_date"]).date())
+                realized_gains_out.append(d)
+            return dict(
+                tax_summary=compute_tax_summary(
+                    tax_tracker.realized, tax_tracker.dividend_income, tax_model, share_aum, ending_nav
+                ),
+                realized_gains=realized_gains_out,
+            )
+
         if cost_model is None:
+            tax_result_kwargs = {}
+            if tax_tracker is not None:
+                gross_ending_nav = (
+                    float(gross_series.add(1.0).cumprod().iloc[-1] * share_aum)
+                    if not gross_series.empty
+                    else share_aum
+                )
+                tax_result_kwargs = _tax_kwargs(gross_ending_nav)
             return BacktestResult(
                 weights_history=weights_df,
                 portfolio_returns=gross_series,
@@ -483,6 +533,7 @@ class BacktestEngine:
                 long_exposure=long_exposure_series,
                 short_exposure=short_exposure_series,
                 **diagnostics_kwargs,
+                **tax_result_kwargs,
             )
 
         short_borrow_bps_series = effective_short_borrow_bps(weights_history_realized, cost_model)
@@ -492,6 +543,10 @@ class BacktestEngine:
             short_borrow_bps_series=short_borrow_bps_series,
             min_cash_pct=min_cash_pct,
         )
+        tax_result_kwargs = {}
+        if tax_tracker is not None:
+            net_ending_nav = float(nav.iloc[-1]) if not nav.empty else share_aum
+            tax_result_kwargs = _tax_kwargs(net_ending_nav)
 
         return BacktestResult(
             weights_history=weights_df,
@@ -508,6 +563,7 @@ class BacktestEngine:
             margin_ledger=ledger_extra.get("ledger"),
             margin_events=ledger_extra.get("events", []),
             **diagnostics_kwargs,
+            **tax_result_kwargs,
         )
 
 

@@ -14,6 +14,11 @@ type AccountResponse = {
   net_liquidation: number;
   total_cash_value: number;
   buying_power: number;
+  maint_margin_req: number;
+  init_margin_req: number;
+  available_funds: number;
+  excess_liquidity: number;
+  cushion: number;
   positions: Position[];
   error: string | null;
 };
@@ -222,7 +227,8 @@ export default function LiveTradingPage() {
       .catch((e) =>
         setAccount({
           ok: false, connected: false, account_id: "", net_liquidation: 0, total_cash_value: 0,
-          buying_power: 0, positions: [], error: String(e),
+          buying_power: 0, maint_margin_req: 0, init_margin_req: 0, available_funds: 0,
+          excess_liquidity: 0, cushion: 0, positions: [], error: String(e),
         })
       )
       .finally(() => setAccountLoading(false));
@@ -391,6 +397,27 @@ export default function LiveTradingPage() {
               <StatTile label="Cash" value={money(account.total_cash_value)} />
               <StatTile label="Buying Power" value={money(account.buying_power)} />
             </div>
+
+            <div className="mt-4 grid grid-cols-3 gap-4 border-t pt-3" style={{ borderColor: "var(--border)" }}>
+              <StatTile
+                label="Excess Liquidity"
+                value={money(account.excess_liquidity)}
+                tone={account.cushion < 0.1 ? "bad" : account.cushion < 0.25 ? "neutral" : "good"}
+              />
+              <StatTile label="Available Funds" value={money(account.available_funds)} />
+              <StatTile
+                label="Cushion"
+                value={`${(account.cushion * 100).toFixed(1)}%`}
+                tone={account.cushion < 0.1 ? "bad" : account.cushion < 0.25 ? "neutral" : "good"}
+              />
+            </div>
+            <p className="mt-2 text-[11px]" style={{ color: "var(--text-muted)" }}>
+              IBKR&apos;s own real-time margin figures for this account — Excess Liquidity is
+              the equity cushion above the maintenance requirement; IBKR force-liquidates
+              positions automatically if it hits $0. This is the broker&apos;s actual
+              enforcement, distinct from the Reg T diagnostics shown in backtest results (which
+              only price/flag a simulated book, never enforce anything).
+            </p>
 
             <div className="mt-4 border-t pt-3" style={{ borderColor: "var(--border)" }}>
               <div className="panel-label mb-2">Current Positions</div>

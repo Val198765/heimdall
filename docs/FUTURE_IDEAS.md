@@ -154,15 +154,13 @@ hand:
   active/passual combination would need; also the natural complement to the Fundamental Law
   panel already shipped.
 
-## 8. Test coverage for the API layer + CI
+## 8. Test coverage for the API layer + CI — done
 
-Every engine/analytics module has unit tests (40 now), but nothing exercises the FastAPI routes
-themselves (`api/backtest.py`, `api/portfolio.py`, `api/risk.py`, `api/universes.py`,
-`api/data_coverage.py`) — a request/response schema mismatch or wiring bug wouldn't be caught.
-There's also no CI (`.github/workflows`) — tests only run when someone remembers to run pytest
-locally. Both are mechanical to add (FastAPI's `TestClient` for the former, a standard
-Python-test GitHub Actions workflow for the latter) and meaningfully reduce regression risk
-given how much has changed in one session.
+`TestClient`-based tests now exist for every route module (`test_api_backtest.py`,
+`test_api_portfolio.py`, `test_api_risk.py`, `test_api_live.py`, `test_api_margin_reports.py`,
+`test_api_data_coverage.py`, `test_api_data_status.py`, `test_api_universes.py`,
+`test_api_symbols.py`, `test_api_portfolio_library.py`, `test_api_weighting_library.py`), and
+`.github/workflows/tests.yml` runs the suite in CI.
 
 ## 9. Live execution — done (2026-07-31)
 
@@ -437,8 +435,9 @@ branch. Summary of what shipped:
 
 **Also still queued from this same session**: the "remove obsolete comments/files" cleanup pass
 across everything touched 2026-08-01 (factor_model.py, exposure.py, the portfolio/risk cash-floor
-and short-borrow wiring, the new test files, `scripts/setup/*.ps1`) — flagged but not completed
-this session.
+and short-borrow wiring, the new test files) — checked 2026-08-03, no obsolete markers found in
+those files; `scripts/setup/*.ps1` no longer exists. Superseded by the broader settings/config
+simplification pass done 2026-08-03 (see git history).
 
 Sources consulted: [Bloomberg PORT / Aladdin / BarraOne feature comparison](https://gitnux.org/best/institutional-portfolio-management-software/),
 [Brinson-Fachler attribution](https://www.neoxam.com/datahub/performance-attribution-brinson-fachler-method-explained/),

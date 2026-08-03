@@ -73,6 +73,16 @@ type CostTotals = {
   financing_expense_ratio_annualized: number;
   mer_realized_annualized: number;
   total_expense_ratio_annualized: number;
+  total_interest_accrued?: number;
+  reg_t_initial_violation_days?: number;
+  reg_t_maintenance_call_days?: number;
+  margin_call_days?: number;
+  forced_liquidation_days?: number;
+  total_liquidated_value?: number;
+  revolver_draw_events?: number;
+  revolver_paydown_events?: number;
+  ending_revolver_balance?: number;
+  ending_margin_debit_balance?: number;
 };
 
 type LeveragePoint = { date: string; nav: number; leverage_ratio: number; revolver_draw: number };
@@ -85,6 +95,10 @@ type MarginLedgerPoint = {
   revolver_balance: number;
   free_cash: number;
   interest_accrued: number;
+  escrowed_short_proceeds: number;
+  initial_margin_required: number;
+  maintenance_margin_required: number;
+  buying_power: number;
   nav: number;
 };
 
@@ -198,6 +212,10 @@ function num(v: number | null | undefined, digits = 2): string {
   if (v === null || v === undefined) return "—";
   return v.toFixed(digits);
 }
+function dollar(v: number | null | undefined): string {
+  if (v === null || v === undefined) return "—";
+  return v.toLocaleString("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 });
+}
 function annualize(cumReturn: number, nDays: number): number {
   const years = Math.max(nDays / 252, 1 / 252);
   return Math.pow(1 + cumReturn, 1 / years) - 1;
@@ -225,6 +243,7 @@ export default function RiskPage() {
   const [runResampling, setRunResampling] = useState(false);
   const [nResamples, setNResamples] = useState(300);
   const [parallelSleeves, setParallelSleeves] = useState(false);
+  const [wholeShares, setWholeShares] = useState(false);
   const [covarianceModel, setCovarianceModel] = useState<"shrinkage" | "pca_factor">("shrinkage");
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState<{ completed: number; total: number } | null>(null);
@@ -297,6 +316,7 @@ export default function RiskPage() {
     n_resamples: nResamples,
     parallel_sleeves: parallelSleeves,
     covariance_model: covarianceModel,
+    whole_shares: wholeShares,
   });
 
   const [exporting, setExporting] = useState<"pdf" | "excel" | null>(null);
@@ -535,6 +555,10 @@ export default function RiskPage() {
       { name: "Margin debit", color: "#c98500", points: points.map((p) => ({ date: p.date, value: p.margin_debit_balance })) },
       { name: "Revolver balance", color: "#e66767", points: points.map((p) => ({ date: p.date, value: p.revolver_balance })) },
       { name: "Free cash", color: "#3987e5", points: points.map((p) => ({ date: p.date, value: p.free_cash })) },
+      { name: "Escrowed short proceeds", color: "#8b5cf6", points: points.map((p) => ({ date: p.date, value: p.escrowed_short_proceeds })) },
+      { name: "Initial margin required", color: "#0891b2", points: points.map((p) => ({ date: p.date, value: p.initial_margin_required })) },
+      { name: "Maintenance margin required", color: "#b45309", points: points.map((p) => ({ date: p.date, value: p.maintenance_margin_required })) },
+      { name: "Buying power", color: "#65a30d", points: points.map((p) => ({ date: p.date, value: p.buying_power })) },
     ];
   })();
 
@@ -1039,6 +1063,14 @@ export default function RiskPage() {
                 since every process re-fetches its own price data instead of sharing one cached fetch. Off by
                 default for that reason.
               </p>
+              <label className="mt-3 flex items-center gap-2 text-[12px] font-medium">
+                <input
+                  type="checkbox"
+                  checked={wholeShares}
+                  onChange={(e) => setWholeShares(e.target.checked)}
+                />
+                Whole shares (enables US tax-lot tracking in reports, per Settings)
+              </label>
             </Collapsible>
           </div>
 
@@ -1149,9 +1181,49 @@ export default function RiskPage() {
         <div className="panel mt-4 p-4">
           <div className="panel-label mb-3">
             Cash &amp; Margin Breakdown (Reg T) — long/short market value, margin debit,
-            revolver balance, free cash
+            revolver balance, free cash, escrow/margin-required/buying-power
           </div>
           <MultiSeriesChart series={marginBreakdownSeries} height={200} valueFormat="dollar" />
+        </div>
+      )}
+
+      {result?.ok && result.margin_ledger_series && result.margin_ledger_series.length > 0 && result.cost_totals && (
+        <div className="panel mt-4 p-4">
+          <div className="panel-label mb-3">Reg T / FINRA 4210 Compliance Diagnostics</div>
+          <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+            <StatTile
+              label="Initial Margin Violation Days"
+              value={String(result.cost_totals.reg_t_initial_violation_days ?? 0)}
+              tone={(result.cost_totals.reg_t_initial_violation_days ?? 0) > 0 ? "bad" : "good"}
+            />
+            <StatTile
+              label="Maintenance Call Days"
+              value={String(result.cost_totals.reg_t_maintenance_call_days ?? 0)}
+              tone={(result.cost_totals.reg_t_maintenance_call_days ?? 0) > 0 ? "bad" : "good"}
+            />
+            <StatTile
+              label="Forced Liquidation Days"
+              value={String(result.cost_totals.forced_liquidation_days ?? 0)}
+              tone={(result.cost_totals.forced_liquidation_days ?? 0) > 0 ? "bad" : "good"}
+            />
+            <StatTile
+              label="Total Liquidated ($)"
+              value={dollar(result.cost_totals.total_liquidated_value ?? 0)}
+              tone={(result.cost_totals.total_liquidated_value ?? 0) > 0 ? "bad" : "neutral"}
+            />
+            <StatTile
+              label="Revolver Draws / Paydowns"
+              value={`${result.cost_totals.revolver_draw_events ?? 0} / ${result.cost_totals.revolver_paydown_events ?? 0}`}
+            />
+            <StatTile label="Ending Revolver Balance" value={dollar(result.cost_totals.ending_revolver_balance ?? 0)} />
+            <StatTile label="Ending Margin Debit Balance" value={dollar(result.cost_totals.ending_margin_debit_balance ?? 0)} />
+            <StatTile label="Total Interest Accrued" value={dollar(result.cost_totals.total_interest_accrued ?? 0)} />
+          </div>
+          <p className="mt-2 text-[10.5px]" style={{ color: "var(--text-muted)" }}>
+            Diagnostic only — Reg T/FINRA 4210 figures are a simplified static-percentage model,
+            not real portfolio margining (TIMS) or an actual broker&apos;s house requirements
+            (typically stricter). See Settings for the exact percentages used.
+          </p>
         </div>
       )}
 

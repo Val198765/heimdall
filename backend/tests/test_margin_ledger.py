@@ -30,6 +30,34 @@ def test_no_leverage_never_draws_margin_debit_or_revolver():
     assert result.cost_totals["forced_liquidation_days"] == 0
 
 
+def test_dollar_neutral_book_reports_correct_escrow_and_margin_required_dollars():
+    """A fully Reg T-compliant 0.5x long / 0.5x short dollar-neutral book (the L/S low-vol
+    strategy's shape): no breach, so day_long/day_short == target, and the new dollar fields
+    should match the hand-computed Reg T formulas exactly on day one (prev_nav == aum)."""
+    n = 1
+    dates = pd.date_range("2024-01-01", periods=n, freq="B")
+    gross = pd.Series(0.0, index=dates)
+    turnover = pd.Series(0.0, index=dates)
+    long_exp = pd.Series(0.5, index=dates)
+    short_exp = pd.Series(0.5, index=dates)
+    cm = CostModel(margin_mode="reg_t", mer_annual=0.0, commission_bps=0.0, slippage_bps=0.0,
+                    financing_base_rate=0.0, financing_spread=0.0, aum=10_000_000.0)
+
+    result = compute_margin_ledger(gross, turnover, long_exp, short_exp, cm, allow_revolver=False)
+    row = result.ledger.iloc[0]
+    aum = cm.aum
+
+    assert result.cost_totals["margin_call_days"] == 0
+    assert row["escrowed_short_proceeds"] == pytest.approx(0.5 * aum)
+    # (0.5*0.50 [long initial] + 0.5*0.50 [short's "additional margin" only, 1.50-1.0]) * aum
+    assert row["initial_margin_required"] == pytest.approx((0.25 + 0.25) * aum)
+    # (0.5*0.25 [long maintenance] + 0.5*0.30 [short maintenance]) * aum
+    assert row["maintenance_margin_required"] == pytest.approx((0.125 + 0.15) * aum)
+    # No revolver/margin debit needed -- own long equity covers the short's additional margin.
+    assert row["margin_debit_balance"] == pytest.approx(0.0)
+    assert row["buying_power"] == pytest.approx(aum)
+
+
 def test_no_revolver_maintenance_breach_forces_liquidation():
     # 3.0x long, 0x short: 3.0*0.25 = 0.75 <= 1.0 -- NOT a breach on its own with default 25%
     # maintenance. Push leverage high enough (5.0x) that 5.0*0.25 = 1.25 > 1.0 -- a real breach.
@@ -254,7 +282,9 @@ def test_apply_cost_model_reg_t_dispatch_matches_direct_ledger_call():
     assert ledger_extra["ledger"] is not None
     assert list(ledger_extra["ledger"].columns) == [
         "long_mv", "short_mv", "short_collateral", "margin_debit_balance",
-        "revolver_balance", "free_cash", "interest_accrued", "nav",
+        "revolver_balance", "free_cash", "interest_accrued",
+        "escrowed_short_proceeds", "initial_margin_required",
+        "maintenance_margin_required", "buying_power", "nav",
     ]
 
 

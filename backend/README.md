@@ -64,7 +64,7 @@ app/
               #   persistence, trade blotter store
 scripts/
   sync_norgate_cache.py         # ETL: Norgate -> Parquet cache (run on Windows, once per close)
-  sync_risk_free_rates.py       # ETL: FRED -> risk-free rate Parquet cache (one-time backfill)
+  sync_risk_free_rates.py       # ETL: Norgate %3MTCM -> risk-free rate Parquet cache (one-time backfill)
   test_norgate_pull.py          # manual smoke test: pull real EOD bars
   test_norgate_constituents.py  # manual smoke test: pull real index membership
 tests/        # pytest suite — all synthetic data, no live Norgate connection required

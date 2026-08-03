@@ -87,14 +87,11 @@ exercises the Fundamental Law's IC calculation meaningfully.
   optimizer modules.
 
 ### E. Historical US risk-free rate series — done, confirmed live
-`scripts/sync_risk_free_rates.py` pulls 3-Month Treasury Bill (FRED `TB3MS`, monthly, back to
-1934 — covers 1950 with room to spare), Effective Federal Funds Rate (FRED `DFF`, daily, back
-to 1954-07-01) for modern-era daily granularity, and SOFR (FRED `SOFR`, daily, back to
-2018-04-03) as the current market-convention overnight rate now that LIBOR is fully phased out.
-Splices them into one daily series at
-`backend/data/cache/rates/risk_free_rate_daily.parquet` — see
-[DATA.md](DATA.md#risk-free-rate-cache) for the confirmed live-run results (27,965 rows,
-1950-present, clean splice boundary). `ex_post.py`'s Sharpe/Sortino and
+`scripts/sync_risk_free_rates.py` pulls `%3MTCM` (3-Month Treasury Constant Maturity rate) from
+Norgate — same connection as the price/universe data, no separate API key — and forward-fills
+it into one daily series at `backend/data/cache/rates/risk_free_rate_daily.parquet` (history
+depth depends on the local Norgate Data Updater license; see
+[DATA.md](DATA.md#risk-free-rate-cache)). `ex_post.py`'s Sharpe/Sortino and
 `engine/backtest.py`'s financing-cost calculation both now use the real historical rate for
 each date instead of one flat Settings scalar for the whole backtest, falling back to the flat
 value exactly as before when unsynced. A one-time backfill by design — no scheduled refresh.

@@ -31,6 +31,65 @@ def test_optimize_mean_variance_mode(client: TestClient):
     assert "active_return_annualized" in body["exposure_scaled_net_metrics"]
 
 
+def test_optimize_reg_t_mode_does_not_error(client: TestClient):
+    """Regression test mirroring the same fix in test_api_portfolio.py -- see that test's
+    docstring for the root cause (`blend_sleeve_margin_ledgers`'s `ledger_columns` omitted "nav")."""
+    resp = client.post(
+        "/api/risk/optimize",
+        json={
+            "sleeves": _sleeves(),
+            "benchmark_symbol": "SPY",
+            "start": "2024-01-01",
+            "end": "2024-02-15",
+            "cost_model": {"margin_mode": "reg_t"},
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert len(body["margin_ledger_series"]) > 0
+    assert body["margin_ledger_series"][0]["nav"] > 0
+
+
+def test_optimize_aggregates_tax_summary_across_sleeves(client: TestClient):
+    """Regression test for the tax-lot plumbing gap in the optimizer path -- mirrors the
+    same fix in api/portfolio.py."""
+    resp = client.post(
+        "/api/risk/optimize",
+        json={
+            "sleeves": _sleeves(),
+            "benchmark_symbol": "SPY",
+            "start": "2024-01-01",
+            "end": "2024-02-15",
+            "whole_shares": True,
+            "tax_model": {"enabled": True},
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["tax_summary"] is not None
+    assert "realized_short_term_gain" in body["tax_summary"]
+    assert isinstance(body["realized_gains"], list)
+
+
+def test_optimize_no_tax_summary_when_tax_model_omitted(client: TestClient):
+    resp = client.post(
+        "/api/risk/optimize",
+        json={
+            "sleeves": _sleeves(),
+            "benchmark_symbol": "SPY",
+            "start": "2024-01-01",
+            "end": "2024-02-15",
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["tax_summary"] is None
+    assert body["realized_gains"] == []
+
+
 def test_optimize_pca_factor_covariance_model(client: TestClient):
     resp = client.post(
         "/api/risk/optimize",

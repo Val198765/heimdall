@@ -75,21 +75,18 @@ slices per rebalance day to get point-in-time constituents (see
 
 ## Risk-free rate cache (`backend/data/cache/rates/risk_free_rate_daily.parquet`)
 
-Built by `scripts/sync_risk_free_rates.py`, **not** part of `sync_norgate_cache.py` (this data
-comes from FRED, not Norgate). Splices three FRED series into one daily annual-decimal rate
-back to 1950: `TB3MS` (3-Month T-Bill, monthly, pre-1954-07), `DFF` (Effective Fed Funds Rate,
-daily, 1954-07 onward — primary series throughout the modern era), and `SOFR` (daily, 2018-04+,
-stored alongside as `sofr_pct` for reference, not used in the splice). Columns: `rate_pct`
-(the spliced series, e.g. `3.63` means 3.63%/year), `source` (`"TB3MS"` or `"DFF"` per row),
-`sofr_pct`.
+Built by `scripts/sync_risk_free_rates.py`, **not** part of `sync_norgate_cache.py` (separate
+one-off script, same underlying Norgate connection). Pulls `%3MTCM` (3-Month Treasury Constant
+Maturity rate — the bond-equivalent-yield convention, not `%IRX`'s discount-rate convention)
+and forward-fills it onto every calendar day from its first observation through today. Columns:
+`rate_pct` (e.g. `3.63` means 3.63%/year), `source` (`"%3MTCM"`).
 
-Confirmed live 2026-07-25: 27,965 daily rows, 1950-01-01 through today, clean splice at the
-1954-07-01 boundary, no nulls in `rate_pct`, range 0.04%–22.36% (matches known Fed Funds
-history including the Volcker-era peak). Uses the official FRED API
-(`api.stlouisfed.org/fred/series/observations`) when `HEIMDALL_FRED_API_KEY` is set in
-`backend/.env` (free key: https://fred.stlouisfed.org/docs/api/api_key.html), else falls back
-to FRED's key-less public CSV export endpoint. No scheduled refresh — this was a deliberate
-one-time backfill, not a daily sync; re-run the script manually to bring it forward.
+History depth depends entirely on what the local Norgate Data Updater license provides — a
+fresh/trial NDU install may only cover the last couple of years, not decades back. Unlike the
+old FRED-based version of this script, there's no synthetic pre-series splice; dates outside
+the synced series' coverage fall back to the flat `EngineSettings.risk_free_rate` (see
+`core/risk_free_rates.py::effective_risk_free_rate`). No scheduled refresh — this is a
+deliberate one-time backfill, not a daily sync; re-run the script manually to bring it forward.
 
 `core/risk_free_rates.py::load_daily_risk_free_rate()` returns `None` gracefully when the
 parquet doesn't exist yet, so every caller (`ex_post.py`'s Sharpe/Sortino, and

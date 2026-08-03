@@ -92,7 +92,9 @@ def param_grid_walk_forward(
     if bool(symbols) == bool(universe_index):
         raise ValueError("Provide exactly one of `symbols` or `universe_index`.")
 
-    _on_rebalance, code_warmup_days, code_rebalance_frequency, param_grid = compile_on_rebalance(code)
+    _on_rebalance, code_warmup_days, code_rebalance_frequency, param_grid, _code_margin_mode = (
+        compile_on_rebalance(code)
+    )
     if not param_grid:
         raise StrategyRunError(
             "Strategy code has no PARAM_GRID declared -- nothing to optimize. Declare a "
@@ -111,7 +113,7 @@ def param_grid_walk_forward(
     total = len(combos)
     for i, combo in enumerate(combos):
         try:
-            on_rebalance, _wd, _rf, _pg = compile_on_rebalance(code, param_overrides=combo)
+            on_rebalance, _wd, _rf, _pg, _mm = compile_on_rebalance(code, param_overrides=combo)
             strategy = CodeStrategy(on_rebalance)
             result = engine.run(
                 strategy,

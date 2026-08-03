@@ -2,7 +2,7 @@ from collections.abc import Callable
 from datetime import date
 
 from fastapi import APIRouter, HTTPException, Response
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel
 
 from app.analytics.costs import CostModel
 from app.analytics.ex_post import compute_metrics, net_exposure_scaled_benchmark_return
@@ -17,6 +17,7 @@ from app.api.schemas import (
     MarginLedgerPoint,
     Metrics,
     SectorAttribution,
+    SleeveRunMixin,
     build_leverage_series,
     build_margin_ledger_series,
     compute_benchmark_comparisons,
@@ -24,6 +25,7 @@ from app.api.schemas import (
     compute_liquidity,
     compute_sector_attribution,
     compute_sector_exposure_over_time,
+    fills_to_dicts,
 )
 from app.core.jobs import create_job, get_job, run_in_background
 from app.core.risk_free_rates import effective_risk_free_rate
@@ -36,10 +38,7 @@ from app.reporting.tear_sheet import TearSheetData, build_run_params, render_exc
 router = APIRouter(prefix="/backtest", tags=["backtest"])
 
 
-class RunBacktestRequest(BaseModel):
-    code: str
-    symbols: list[str] | None = None
-    universe_index: str | None = None
+class RunBacktestRequest(SleeveRunMixin):
     benchmark_symbol: str
     start: date
     end: date
@@ -47,7 +46,6 @@ class RunBacktestRequest(BaseModel):
     whole_shares: bool = False
     min_cash_pct: float = 0.0
     max_gross_leverage: float = 1.0
-    lookback_days: int = 0
     # US federal tax-lot estimation (see analytics/taxes.py, engine/tax_lots.py) -- only takes
     # effect when `tax_model.enabled` is True, and requires `whole_shares=True` (the engine
     # raises a clear error otherwise, since there's no cost basis to track without real share
@@ -57,18 +55,6 @@ class RunBacktestRequest(BaseModel):
     # the alpha-vs-beta anchor for every other metric) -- e.g. compare a strategy against both
     # SPY and QQQ at once instead of only one benchmark per run.
     compare_benchmark_symbols: list[str] = []
-    # Only meaningful with `universe_index`: once on, a name can only be newly bought while it's
-    # an actual current index constituent, and a name already held when it drops out of the
-    # index can only be sold/covered toward 0, never added to -- see
-    # BacktestEngine.run's docstring for the full mechanics. Off by default (today's behavior:
-    # a departed name simply disappears from the strategy's view the day it leaves).
-    enforce_membership_eligibility: bool = False
-
-    @model_validator(mode="after")
-    def _exactly_one_universe_source(self) -> "RunBacktestRequest":
-        if bool(self.symbols) == bool(self.universe_index):
-            raise ValueError("Provide exactly one of `symbols` or `universe_index`.")
-        return self
 
 
 class SeriesPoint(BaseModel):
@@ -119,6 +105,13 @@ class RunBacktestResponse(BaseModel):
     # -- see analytics/taxes.py::compute_tax_summary and engine/tax_lots.py.
     tax_summary: dict | None = None
     realized_gains: list[dict] = []
+    # Per-trade blotter -- only populated in whole_shares=True mode (see engine/backtest.py's
+    # `Fill` dataclass; the default continuous-weight engine has no discrete trades to log).
+    fills: list[dict] = []
+    # The strategy code's own `RECOMMENDED_MARGIN_MODE` declaration, if any -- purely
+    # informational (see `engine/runner.py::compile_on_rebalance`); never silently overrides
+    # `cost_model.margin_mode`, which always reflects what this run actually used.
+    recommended_margin_mode: str | None = None
     diagnostics: Diagnostics | None = None
     error: str | None = None
 
@@ -151,7 +144,9 @@ def _run_backtest_internal(
 
     lookback_days = 0
     try:
-        on_rebalance, code_warmup_days, code_rebalance_frequency, _param_grid = compile_on_rebalance(request.code)
+        on_rebalance, code_warmup_days, code_rebalance_frequency, _param_grid, code_margin_mode = (
+            compile_on_rebalance(request.code)
+        )
         lookback_days = max(request.lookback_days, code_warmup_days)
         strategy = CodeStrategy(on_rebalance)
         engine = BacktestEngine(default_feed)
@@ -244,6 +239,8 @@ def _run_backtest_internal(
         factor_correlations=factor_correlations,
         tax_summary=result.tax_summary,
         realized_gains=result.realized_gains,
+        fills=fills_to_dicts(result.fills),
+        recommended_margin_mode=code_margin_mode,
         diagnostics=Diagnostics(
             elapsed_seconds=result.elapsed_seconds,
             empty_weight_days=result.empty_weight_days,
@@ -321,6 +318,7 @@ def _build_tear_sheet_data(
         run_params=build_run_params(cost_model, request.min_cash_pct, request.max_gross_leverage),
         tax_summary=response.tax_summary,
         realized_gains=response.realized_gains,
+        fills=response.fills,
     )
 
 
@@ -352,26 +350,15 @@ def export_backtest_report_excel(request: RunBacktestRequest) -> Response:
     )
 
 
-class ParamWalkForwardRequest(BaseModel):
-    code: str
-    symbols: list[str] | None = None
-    universe_index: str | None = None
+class ParamWalkForwardRequest(SleeveRunMixin):
     benchmark_symbol: str
     start: date
     end: date
-    lookback_days: int = 0
-    enforce_membership_eligibility: bool = False
     # Trading days used to search the strategy's own PARAM_GRID on each step, and trading days
     # that step's chosen combination is then held out-of-sample before the window rolls forward
     # and re-searches. Same convention/defaults as the sleeve-weight walk-forward endpoint.
     train_window_days: int = 126
     test_window_days: int = 21
-
-    @model_validator(mode="after")
-    def _exactly_one_universe_source(self) -> "ParamWalkForwardRequest":
-        if bool(self.symbols) == bool(self.universe_index):
-            raise ValueError("Provide exactly one of `symbols` or `universe_index`.")
-        return self
 
 
 class ParamWalkForwardSegmentResult(BaseModel):

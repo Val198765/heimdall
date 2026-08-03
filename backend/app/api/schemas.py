@@ -4,7 +4,7 @@ three endpoints report gross/net metrics and cost breakdowns identically."""
 from __future__ import annotations
 
 import pandas as pd
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 from app.analytics.attribution import brinson_fachler_over_time, sector_exposure_over_time
 from app.analytics.crowding import DEFAULT_FACTOR_PROXIES, factor_correlations
@@ -12,6 +12,48 @@ from app.analytics.ex_post import compute_metrics
 from app.analytics.liquidity import DEFAULT_ADV_WINDOW_DAYS, DEFAULT_PARTICIPATION_RATE, days_to_liquidate
 from app.data.cache_feed import read_sector_map
 from app.data.feed import DataFeed, get_constituents_frame, get_eod_bars_bulk
+
+
+def fills_to_dicts(fills: list) -> list[dict]:
+    """`engine/backtest.py::Fill` objects -> JSON-safe dicts for the `fills` response field /
+    Excel Trade_Blotter sheet -- shared by all three report endpoints (backtest/portfolio/risk),
+    same pattern as each endpoint's own realized-gains dict conversion."""
+    return [
+        {
+            "date": str(f.trade_date),
+            "symbol": f.symbol,
+            "side": f.side,
+            "reason": f.reason,
+            "quantity": f.quantity,
+            "price": f.price,
+            "trade_value": f.trade_value,
+            "commission": f.commission,
+            "slippage": f.slippage,
+        }
+        for f in fills
+    ]
+
+
+class SleeveRunMixin(BaseModel):
+    """Shared shape for "one strategy-code run scoped to a universe": `RunStrategyRequest`,
+    `RunBacktestRequest`, `SleeveInput` (Portfolio Builder), and `SleeveBoundsInput` (Risk &
+    Optimization) all used to redeclare these same four fields plus an identical validator --
+    consolidated here since a change to this shape (e.g. a new universe-source kind) previously
+    had to be made in four places in sync, with nothing enforcing that."""
+
+    symbols: list[str] | None = None
+    universe_index: str | None = None
+    code: str
+    lookback_days: int = 0
+    # Only meaningful with `universe_index` -- see BacktestEngine.run's docstring. Off by
+    # default (today's behavior: a departed name simply disappears from view the day it leaves).
+    enforce_membership_eligibility: bool = False
+
+    @model_validator(mode="after")
+    def _exactly_one_universe_source(self) -> "SleeveRunMixin":
+        if bool(self.symbols) == bool(self.universe_index):
+            raise ValueError("Provide exactly one of `symbols` or `universe_index`.")
+        return self
 
 
 class Metrics(BaseModel):
@@ -103,6 +145,17 @@ class MarginLedgerPoint(BaseModel):
     revolver_balance: float
     free_cash: float
     interest_accrued: float
+    # Dollar-denominated compliance fields, additive on top of the balances above -- see
+    # engine/margin_ledger.py's per-day loop for the exact formulas. `escrowed_short_proceeds`
+    # is the 100% of short market value the broker already holds (self-funding, not
+    # redeployable); `initial_margin_required`/`maintenance_margin_required` are the dollar
+    # versions of the Reg T/FINRA 4210 checks that drive `reg_t_initial_violation_days`/
+    # `reg_t_maintenance_call_days` in `CostTotals`; `buying_power` is NAV net of the financed
+    # margin debit balance.
+    escrowed_short_proceeds: float
+    initial_margin_required: float
+    maintenance_margin_required: float
+    buying_power: float
     nav: float
 
 
@@ -123,6 +176,10 @@ def build_margin_ledger_series(ledger: pd.DataFrame | None) -> list[MarginLedger
             revolver_balance=float(row["revolver_balance"]),
             free_cash=float(row["free_cash"]),
             interest_accrued=float(row["interest_accrued"]),
+            escrowed_short_proceeds=float(row["escrowed_short_proceeds"]),
+            initial_margin_required=float(row["initial_margin_required"]),
+            maintenance_margin_required=float(row["maintenance_margin_required"]),
+            buying_power=float(row["buying_power"]),
             nav=float(row["nav"]),
         )
         for d, row in ledger.iterrows()

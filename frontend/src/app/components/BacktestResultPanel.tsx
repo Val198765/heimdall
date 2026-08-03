@@ -45,6 +45,18 @@ export type CostTotals = {
   short_borrow_expense_ratio_annualized: number;
   mer_realized_annualized: number;
   total_expense_ratio_annualized: number;
+  // Reg T/FINRA 4210 diagnostics -- only populated when margin_mode="reg_t" (see
+  // engine/margin_ledger.py). These are flags/counts, never enforcement.
+  total_interest_accrued?: number;
+  reg_t_initial_violation_days?: number;
+  reg_t_maintenance_call_days?: number;
+  margin_call_days?: number;
+  forced_liquidation_days?: number;
+  total_liquidated_value?: number;
+  revolver_draw_events?: number;
+  revolver_paydown_events?: number;
+  ending_revolver_balance?: number;
+  ending_margin_debit_balance?: number;
 };
 
 export type LeveragePoint = { date: string; nav: number; leverage_ratio: number; revolver_draw: number };
@@ -60,6 +72,10 @@ export type MarginLedgerPoint = {
   revolver_balance: number;
   free_cash: number;
   interest_accrued: number;
+  escrowed_short_proceeds: number;
+  initial_margin_required: number;
+  maintenance_margin_required: number;
+  buying_power: number;
   nav: number;
 };
 
@@ -121,6 +137,9 @@ export type BacktestResultShape = {
   sector_exposure_over_time?: Record<string, Record<string, number>>;
   liquidity?: LiquidityPoint[];
   factor_correlations?: FactorCorrelation[];
+  // The strategy code's own `RECOMMENDED_MARGIN_MODE` declaration, if any -- purely
+  // informational, never applied automatically. See engine/runner.py::compile_on_rebalance.
+  recommended_margin_mode?: string | null;
   diagnostics?: Diagnostics | null;
   error: string | null;
 };
@@ -132,6 +151,10 @@ function pct(v: number | null | undefined, digits = 1): string {
 function num(v: number | null | undefined, digits = 2): string {
   if (v === null || v === undefined) return "—";
   return v.toFixed(digits);
+}
+function dollar(v: number | null | undefined): string {
+  if (v === null || v === undefined) return "—";
+  return v.toLocaleString("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 });
 }
 function annualize(cumReturn: number, nDays: number): number {
   const years = Math.max(nDays / 252, 1 / 252);
@@ -426,6 +449,10 @@ export function BacktestResultPanel({
         { name: "Margin debit", color: "#c98500", points: points.map((p) => ({ date: p.date, value: p.margin_debit_balance })) },
         { name: "Revolver balance", color: "#e66767", points: points.map((p) => ({ date: p.date, value: p.revolver_balance })) },
         { name: "Free cash", color: "#3987e5", points: points.map((p) => ({ date: p.date, value: p.free_cash })) },
+        { name: "Escrowed short proceeds", color: "#8b5cf6", points: points.map((p) => ({ date: p.date, value: p.escrowed_short_proceeds })) },
+        { name: "Initial margin required", color: "#0891b2", points: points.map((p) => ({ date: p.date, value: p.initial_margin_required })) },
+        { name: "Maintenance margin required", color: "#b45309", points: points.map((p) => ({ date: p.date, value: p.maintenance_margin_required })) },
+        { name: "Buying power", color: "#65a30d", points: points.map((p) => ({ date: p.date, value: p.buying_power })) },
       ];
     },
     [result?.margin_ledger_series],
@@ -480,8 +507,25 @@ export function BacktestResultPanel({
   const diag = result.diagnostics;
   const emptyDayShare = diag && diag.empty_weight_days > 0 ? diag.empty_weight_days / (result.series.length || 1) : 0;
 
+  const ranInRegT = (result.margin_ledger_series?.length ?? 0) > 0;
+  const recommendedMode = result.recommended_margin_mode;
+
   return (
     <div className="grid gap-4">
+      {recommendedMode && (
+        <div
+          className="no-print rounded px-2.5 py-1.5 text-[11px]"
+          style={{
+            background: "var(--panel-raised)",
+            color: recommendedMode === "reg_t" && !ranInRegT ? "var(--status-warning, #c98500)" : "var(--text-secondary)",
+          }}
+        >
+          Strategy declares <b>RECOMMENDED_MARGIN_MODE = "{recommendedMode}"</b>
+          {recommendedMode === "reg_t" && !ranInRegT
+            ? " — this run used institutional/102% mode instead. Switch margin_mode to reg_t in Settings to see the real Reg T ledger."
+            : " (matches this run)."}
+        </div>
+      )}
       <div className="no-print flex justify-end gap-2">
         {onExportPdf && (
           <button
@@ -550,9 +594,49 @@ export function BacktestResultPanel({
         <div>
           <div className="panel-label mb-3">
             Cash &amp; Margin Breakdown (Reg T) — long/short market value, margin debit,
-            revolver balance, free cash
+            revolver balance, free cash, escrow/margin-required/buying-power
           </div>
           <MultiSeriesChart series={marginBreakdownSeries} height={200} valueFormat="dollar" />
+        </div>
+      )}
+
+      {result.margin_ledger_series && result.margin_ledger_series.length > 0 && result.cost_totals && (
+        <div>
+          <div className="panel-label mb-3">Reg T / FINRA 4210 Compliance Diagnostics</div>
+          <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+            <StatTile
+              label="Initial Margin Violation Days"
+              value={String(result.cost_totals.reg_t_initial_violation_days ?? 0)}
+              tone={(result.cost_totals.reg_t_initial_violation_days ?? 0) > 0 ? "bad" : "good"}
+            />
+            <StatTile
+              label="Maintenance Call Days"
+              value={String(result.cost_totals.reg_t_maintenance_call_days ?? 0)}
+              tone={(result.cost_totals.reg_t_maintenance_call_days ?? 0) > 0 ? "bad" : "good"}
+            />
+            <StatTile
+              label="Forced Liquidation Days"
+              value={String(result.cost_totals.forced_liquidation_days ?? 0)}
+              tone={(result.cost_totals.forced_liquidation_days ?? 0) > 0 ? "bad" : "good"}
+            />
+            <StatTile
+              label="Total Liquidated ($)"
+              value={dollar(result.cost_totals.total_liquidated_value ?? 0)}
+              tone={(result.cost_totals.total_liquidated_value ?? 0) > 0 ? "bad" : "neutral"}
+            />
+            <StatTile
+              label="Revolver Draws / Paydowns"
+              value={`${result.cost_totals.revolver_draw_events ?? 0} / ${result.cost_totals.revolver_paydown_events ?? 0}`}
+            />
+            <StatTile label="Ending Revolver Balance" value={dollar(result.cost_totals.ending_revolver_balance ?? 0)} />
+            <StatTile label="Ending Margin Debit Balance" value={dollar(result.cost_totals.ending_margin_debit_balance ?? 0)} />
+            <StatTile label="Total Interest Accrued" value={dollar(result.cost_totals.total_interest_accrued ?? 0)} />
+          </div>
+          <p className="mt-2 text-[10.5px]" style={{ color: "var(--text-muted)" }}>
+            Diagnostic only — Reg T/FINRA 4210 figures are a simplified static-percentage model,
+            not real portfolio margining (TIMS) or an actual broker&apos;s house requirements
+            (typically stricter). See Settings for the exact percentages used.
+          </p>
         </div>
       )}
 

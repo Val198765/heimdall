@@ -44,6 +44,25 @@ def test_get_account_returns_broker_positions(client: TestClient, fake_ibkr_adap
     assert resp["positions"] == [{"symbol": "AAA", "quantity": 25.0}]
 
 
+def test_get_account_surfaces_ibkr_real_margin_figures(client: TestClient, fake_ibkr_adapter):
+    # These are IBKR's own broker-computed numbers (accountSummary()'s MaintMarginReq/
+    # InitMarginReq/AvailableFunds/ExcessLiquidity/Cushion) -- the actual margin-call
+    # enforcement mechanism for a live/paper account, distinct from the backtest-only Reg T
+    # simulation in engine/margin_ledger.py.
+    fake_ibkr_adapter.account_snapshot = AccountSnapshot(
+        net_liquidation=50_000.0, total_cash_value=10_000.0, buying_power=40_000.0,
+        positions={}, account_id="DU1234567",
+        maint_margin_req=12_000.0, init_margin_req=20_000.0,
+        available_funds=30_000.0, excess_liquidity=38_000.0, cushion=0.76,
+    )
+    resp = client.get("/api/live/account").json()
+    assert resp["maint_margin_req"] == 12_000.0
+    assert resp["init_margin_req"] == 20_000.0
+    assert resp["available_funds"] == 30_000.0
+    assert resp["excess_liquidity"] == 38_000.0
+    assert resp["cushion"] == 0.76
+
+
 def test_get_account_records_a_nav_snapshot(client: TestClient, fake_ibkr_adapter):
     fake_ibkr_adapter.account_snapshot = AccountSnapshot(
         net_liquidation=50_000.0, total_cash_value=10_000.0, buying_power=40_000.0, positions={},

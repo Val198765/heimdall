@@ -8,16 +8,22 @@ layer) computes `target_weights` via `live/target_weights.py` and hands them in,
 module's job strictly "given target weights and current prices, reconcile the real account
 against them."
 
-TODO(reg-t-live): the backtest engine's Reg T margin ledger (`engine/margin_ledger.py` --
-persistent margin debit/revolver balances, daily interest accrual, real forced liquidation on a
-maintenance breach when no revolver is allowed) is backtest/analytics-only as of this writing and
-is NOT wired into this live/paper execution path. This adapter currently has no concept of
-margin debit balance, revolver draw, short-sale collateral, free-cash floor, or margin calls at
-all -- it only reconciles target weights against current holdings. Before this path can be relied
-on for real account margin monitoring (as opposed to IBKR's own real-time margining, which is the
-actual enforcement mechanism today), the ledger model needs a live equivalent: a real per-day (or
-intraday) balance walk against actual account equity/positions from `AccountSnapshot`, not a
-backtest's simulated exposure series.
+Margin monitoring for this path (2026-08-03): `AccountSnapshot` now surfaces IBKR's own
+real-time margin figures (`maint_margin_req`, `init_margin_req`, `available_funds`,
+`excess_liquidity`, `cushion` -- see that dataclass's docstring), read from `accountSummary()`'s
+existing response with no extra broker round trip. `excess_liquidity` is the number that answers
+"how close to a real margin call is this account right now" -- IBKR force-liquidates when it
+hits 0, which is the actual enforcement mechanism for this account, today, regardless of
+anything this codebase computes.
+
+Deliberately NOT built: a live equivalent of `engine/margin_ledger.py`'s Reg T *simulation*
+(persistent margin-debit/revolver-balance walk, forced-liquidation modeling). That module exists
+to price/diagnose a *backtest*, which has no broker to ask; a live/paper account already has one,
+and re-deriving IBKR's own margin math independently would only risk drifting from the number
+that actually governs the account, for no benefit over reading it directly (as this now does).
+Revisit only if a concrete need emerges for something IBKR's own figures don't answer -- e.g.
+projecting a *future* maintenance requirement under a not-yet-submitted rebalance, which
+`IBKRExecutionAdapter.preview`'s what-if commission call is the natural place to extend.
 """
 
 from __future__ import annotations

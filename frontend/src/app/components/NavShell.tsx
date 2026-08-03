@@ -2,7 +2,35 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { apiGet } from "@/lib/api";
+
+const NAV_STATUS_REFRESH_MS = 20_000;
+const AUTO_REFRESH_STORAGE_KEY = "heimdall.autoRefreshConnections";
+
+type DataStatusResponse = { ndu_connected: boolean };
+type DataCoverageResponse = { prices: { symbol_count: number; symbols_with_errors: string[] } };
+type AccountResponse = { connected: boolean; account_id: string | null };
+
+type ConnectionState = {
+  ndu: boolean | null;
+  localDb: boolean | null;
+  ibkr: boolean | null;
+  ibkrAccountId: string | null;
+};
+
+const EMPTY_STATE: ConnectionState = { ndu: null, localDb: null, ibkr: null, ibkrAccountId: null };
+
+function StatusDot({ label, ok, detail }: { label: string; ok: boolean | null; detail?: string | null }) {
+  const color = ok === null ? "var(--text-muted)" : ok ? "var(--status-good)" : "var(--status-critical)";
+  return (
+    <span className="flex items-center gap-1.5">
+      <span className="h-1.5 w-1.5 rounded-full" style={{ background: color }} />
+      {label}
+      {detail && <span style={{ color: "var(--text-muted)" }}>({detail})</span>}
+    </span>
+  );
+}
 
 const SECTIONS = [
   {
@@ -27,11 +55,50 @@ const SECTIONS = [
 export function NavShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const [now, setNow] = useState<Date | null>(null);
+  const [conn, setConn] = useState<ConnectionState>(EMPTY_STATE);
+  const [autoRefresh, setAutoRefresh] = useState(true);
 
   useEffect(() => {
     const t = setInterval(() => setNow(new Date()), 1000);
     return () => clearInterval(t);
   }, []);
+
+  useEffect(() => {
+    const stored = window.localStorage.getItem(AUTO_REFRESH_STORAGE_KEY);
+    if (stored !== null) setAutoRefresh(stored === "true");
+  }, []);
+
+  const refreshConnections = useCallback(async () => {
+    const [ndu, coverage, account] = await Promise.allSettled([
+      apiGet<DataStatusResponse>("/data-status"),
+      apiGet<DataCoverageResponse>("/data-coverage"),
+      apiGet<AccountResponse>("/live/account"),
+    ]);
+    setConn({
+      ndu: ndu.status === "fulfilled" ? ndu.value.ndu_connected : false,
+      localDb:
+        coverage.status === "fulfilled"
+          ? coverage.value.prices.symbol_count > 0 && coverage.value.prices.symbols_with_errors.length === 0
+          : false,
+      ibkr: account.status === "fulfilled" ? account.value.connected : false,
+      ibkrAccountId: account.status === "fulfilled" ? account.value.account_id : null,
+    });
+  }, []);
+
+  useEffect(() => {
+    refreshConnections();
+    if (!autoRefresh) return;
+    const t = setInterval(refreshConnections, NAV_STATUS_REFRESH_MS);
+    return () => clearInterval(t);
+  }, [autoRefresh, refreshConnections]);
+
+  const toggleAutoRefresh = () => {
+    setAutoRefresh((prev) => {
+      const next = !prev;
+      window.localStorage.setItem(AUTO_REFRESH_STORAGE_KEY, String(next));
+      return next;
+    });
+  };
 
   return (
     <div className="app-shell flex h-screen w-full overflow-hidden" style={{ background: "var(--plane)" }}>
@@ -79,14 +146,25 @@ export function NavShell({ children }: { children: React.ReactNode }) {
           style={{ borderColor: "var(--border)" }}
         >
           <div className="flex items-center gap-3 text-[11px]" style={{ color: "var(--text-muted)" }}>
-            <span className="flex items-center gap-1.5">
-              <span
-                className="h-1.5 w-1.5 rounded-full"
-                style={{ background: "var(--status-good)" }}
+            <StatusDot label="NDU" ok={conn.ndu} />
+            <StatusDot label="IB GATEWAY" ok={conn.ibkr} detail={conn.ibkr ? conn.ibkrAccountId : null} />
+            <StatusDot label="LOCAL DB" ok={conn.localDb} />
+            <button
+              onClick={refreshConnections}
+              className="transition-colors hover:underline"
+              style={{ color: "var(--series-1)" }}
+            >
+              Refresh
+            </button>
+            <label className="flex items-center gap-1 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={autoRefresh}
+                onChange={toggleAutoRefresh}
+                className="h-3 w-3"
               />
-              LIVE FEED: NORGATE
-            </span>
-            <span>MODE: BACKTEST</span>
+              Auto-refresh
+            </label>
           </div>
           <div className="tabular text-[11px]" style={{ color: "var(--text-muted)" }}>
             {now

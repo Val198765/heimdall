@@ -1,8 +1,12 @@
+import asyncio
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.backtest import router as backtest_router
 from app.api.data_coverage import router as data_coverage_router
+from app.api.data_status import router as data_status_router
 from app.api.live import router as live_router
 from app.api.portfolio import router as portfolio_router
 from app.api.portfolio_library import router as portfolio_library_router
@@ -14,9 +18,23 @@ from app.api.strategy_library import router as strategy_library_router
 from app.api.symbols import router as symbols_router
 from app.api.universes import router as universes_router
 from app.api.weighting_library import router as weighting_library_router
+from app.core import auto_sync
 from app.core.config import settings
 
-app = FastAPI(title=settings.app_name)
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Keeps the Norgate/risk-free-rate cache fresh for as long as this server runs -- see
+    # app/core/auto_sync.py's module docstring. Cancelled cleanly on shutdown rather than left
+    # to be killed mid-subprocess-launch by process exit.
+    task = asyncio.create_task(auto_sync.run_auto_sync_loop())
+    try:
+        yield
+    finally:
+        task.cancel()
+
+
+app = FastAPI(title=settings.app_name, lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -35,6 +53,7 @@ app.include_router(risk_router, prefix="/api")
 app.include_router(strategy_library_router, prefix="/api")
 app.include_router(universes_router, prefix="/api")
 app.include_router(data_coverage_router, prefix="/api")
+app.include_router(data_status_router, prefix="/api")
 app.include_router(symbols_router, prefix="/api")
 app.include_router(weighting_library_router, prefix="/api")
 app.include_router(live_router, prefix="/api")

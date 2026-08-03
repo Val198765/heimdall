@@ -76,16 +76,17 @@ class CodeStrategy:
 
 
 _VALID_REBALANCE_FREQUENCIES = {"daily", "weekly", "monthly"}
+_VALID_MARGIN_MODES = {"institutional", "reg_t"}
 
 
 def compile_on_rebalance(
     code: str, param_overrides: dict[str, Any] | None = None
-) -> tuple[Any, int, str | None, dict[str, list] | None]:
+) -> tuple[Any, int, str | None, dict[str, list] | None, str | None]:
     """Compiles `code` (must define `on_rebalance(snapshot) -> dict[str, float]`) with the
     trimmed builtins namespace, and returns
-    `(on_rebalance, warmup_days, rebalance_frequency, param_grid)`. Shared by the strategy
-    console, single-strategy backtests, multi-strategy portfolio blends, and per-strategy-
-    parameter Walk-Forward.
+    `(on_rebalance, warmup_days, rebalance_frequency, param_grid, recommended_margin_mode)`.
+    Shared by the strategy console, single-strategy backtests, multi-strategy portfolio blends,
+    and per-strategy-parameter Walk-Forward.
 
     `warmup_days` comes from an optional module-level `WARMUP_DAYS = <int>` the strategy code
     itself can declare (calendar days) -- e.g. a 12-1 momentum signal needing ~273 trading days
@@ -116,7 +117,16 @@ def compile_on_rebalance(
     `PARAMS` dict *after* the code runs, so `on_rebalance` (which must read `PARAMS[...]` at
     call time, not capture a local constant once) sees the override on every subsequent call
     without needing to recompile -- this is how `param_walk_forward` evaluates one specific grid
-    combination without rewriting the code string per combination."""
+    combination without rewriting the code string per combination.
+
+    `recommended_margin_mode` comes from an optional module-level
+    `RECOMMENDED_MARGIN_MODE = "institutional" | "reg_t"` the strategy code can declare -- e.g. a
+    genuine dollar-neutral long/short book should declare `"reg_t"` since its short leg has a
+    real Reg T/FINRA 4210 margin story worth modeling, while a long-only strategy has no short
+    collateral to speak of and is fine under the default `"institutional"` cost convention.
+    Purely informational for callers to display/hint with (mirrors `REBALANCE_FREQUENCY`) --
+    it never silently overrides an explicit `cost_model.margin_mode` a caller/request already
+    set. Returns `None` when absent/invalid so callers fall back to their own default."""
 
     # `np` is available alongside `pd` so a strategy's per-symbol scoring can use bounded raw
     # numpy instead of chained pandas methods (`.tail().pct_change().dropna().std()` etc), each
@@ -150,7 +160,11 @@ def compile_on_rebalance(
         if isinstance(params, dict):
             params.update(param_overrides)
 
-    return on_rebalance, warmup_days, rebalance_frequency, param_grid
+    recommended_margin_mode = namespace.get("RECOMMENDED_MARGIN_MODE")
+    if recommended_margin_mode not in _VALID_MARGIN_MODES:
+        recommended_margin_mode = None
+
+    return on_rebalance, warmup_days, rebalance_frequency, param_grid, recommended_margin_mode
 
 
 def run_strategy_code(
@@ -186,7 +200,9 @@ def run_strategy_code(
         raise StrategyRunError("Provide exactly one of `symbols` or `universe_index`.")
 
     start_time = time.perf_counter()
-    on_rebalance, code_warmup_days, _code_rebalance_frequency, _param_grid = compile_on_rebalance(code)
+    on_rebalance, code_warmup_days, _code_rebalance_frequency, _param_grid, _code_margin_mode = (
+        compile_on_rebalance(code)
+    )
     effective_lookback_days = max(lookback_days, code_warmup_days)
     roster = feed.get_universe_symbols(universe_index) if universe_index else symbols
     fetch_start = start - timedelta(days=effective_lookback_days) if effective_lookback_days > 0 else start

@@ -28,7 +28,7 @@ runs without one.
 cd backend
 python -m venv .venv
 .venv/Scripts/pip install -e ".[dev]"     # .venv/bin/pip on macOS/Linux
-cp .env.example .env                       # optional — only needed for FRED key / live trading
+cp .env.example .env                       # optional — only needed for live trading
 .venv/Scripts/python -m uvicorn app.main:app --port 8000
 
 # Frontend (separate terminal)
@@ -45,7 +45,8 @@ optimization. Two pieces are optional and only matter if you need them:
 - **Live paper trading** needs Interactive Brokers TWS/Gateway running locally — see
   [backend/README.md](backend/README.md#optional-live-paper-trading-interactive-brokers).
 - **A real historical risk-free rate series** (`scripts/sync_risk_free_rates.py`) is a nice-to-
-  have one-time backfill from FRED; everything falls back to a flat Settings value without it.
+  have one-time backfill from Norgate (`%3MTCM`); everything falls back to a flat Settings value
+  without it.
 
 ## What's here
 

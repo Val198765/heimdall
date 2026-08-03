@@ -28,6 +28,74 @@ def test_portfolio_backtest_blends_sleeves(client: TestClient):
     assert "active_return_annualized" in body["exposure_scaled_net_metrics"]
 
 
+def test_portfolio_backtest_reg_t_mode_does_not_error(client: TestClient):
+    """Regression test: `blend_sleeve_margin_ledgers`'s `ledger_columns` list previously omitted
+    "nav", which `build_margin_ledger_series` unconditionally reads -- any reg_t-mode sleeve
+    blend raised a KeyError before this fix, uncaught because no existing test combined
+    margin_mode="reg_t" with the portfolio-blend endpoint."""
+    resp = client.post(
+        "/api/portfolio/backtest",
+        json={
+            "sleeves": [
+                {"name": "sleeve-a", "code": EQUAL_WEIGHT_CODE, "symbols": ["AAA", "BBB"], "weight": 1.0},
+            ],
+            "benchmark_symbol": "SPY",
+            "start": "2024-01-01",
+            "end": "2024-02-15",
+            "cost_model": {"margin_mode": "reg_t"},
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert len(body["margin_ledger_series"]) > 0
+    assert body["margin_ledger_series"][0]["nav"] > 0
+
+
+def test_portfolio_backtest_aggregates_tax_summary_across_sleeves(client: TestClient):
+    """Regression test for the tax-lot plumbing gap: the sleeve-blend endpoint never wired
+    whole_shares/tax_model through, so a fund-level Tax Summary was always silently absent."""
+    resp = client.post(
+        "/api/portfolio/backtest",
+        json={
+            "sleeves": [
+                {"name": "sleeve-a", "code": EQUAL_WEIGHT_CODE, "symbols": ["AAA", "BBB"], "weight": 0.6},
+                {"name": "sleeve-b", "code": EQUAL_WEIGHT_CODE, "symbols": ["AAA", "BBB"], "weight": 0.4},
+            ],
+            "benchmark_symbol": "SPY",
+            "start": "2024-01-01",
+            "end": "2024-02-15",
+            "whole_shares": True,
+            "tax_model": {"enabled": True},
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["tax_summary"] is not None
+    assert "realized_short_term_gain" in body["tax_summary"]
+    assert isinstance(body["realized_gains"], list)
+
+
+def test_portfolio_backtest_no_tax_summary_when_tax_model_omitted(client: TestClient):
+    resp = client.post(
+        "/api/portfolio/backtest",
+        json={
+            "sleeves": [
+                {"name": "sleeve-a", "code": EQUAL_WEIGHT_CODE, "symbols": ["AAA", "BBB"], "weight": 1.0},
+            ],
+            "benchmark_symbol": "SPY",
+            "start": "2024-01-01",
+            "end": "2024-02-15",
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["tax_summary"] is None
+    assert body["realized_gains"] == []
+
+
 def test_portfolio_backtest_uncapped_by_default_even_above_1x_gross(client: TestClient):
     # Two sleeves at full weight each (gross 2.0) with no max_gross_leverage/min_cash_pct set --
     # must reproduce today's uncapped behavior exactly (no silent scaling).

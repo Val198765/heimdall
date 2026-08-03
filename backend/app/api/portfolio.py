@@ -8,23 +8,26 @@ from datetime import date
 
 import pandas as pd
 from fastapi import APIRouter, HTTPException, Response
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel
 
 from app.analytics.costs import CostModel, effective_short_borrow_bps
 from app.analytics.ex_post import compute_metrics, net_exposure_scaled_benchmark_return
+from app.analytics.taxes import TaxModel, compute_tax_summary
 from app.api.schemas import (
     BenchmarkComparison,
     CostTotals,
     LeveragePoint,
     MarginLedgerPoint,
     Metrics,
+    SleeveRunMixin,
     build_leverage_series,
     build_margin_ledger_series,
     compute_benchmark_comparisons,
+    fills_to_dicts,
 )
 from app.core.jobs import create_job, get_job, run_in_background
 from app.core.risk_free_rates import effective_risk_free_rate
-from app.core.settings_store import default_cost_model, load_settings
+from app.core.settings_store import default_cost_model, default_tax_model, load_settings
 from app.data.default_feed import default_feed
 from app.engine.backtest import apply_cost_model
 from app.engine.exposure import scale_to_investable_fraction
@@ -43,27 +46,14 @@ from app.reporting.tear_sheet import TearSheetData, build_run_params, render_exc
 router = APIRouter(prefix="/portfolio", tags=["portfolio"])
 
 
-class SleeveInput(BaseModel):
+class SleeveInput(SleeveRunMixin):
     name: str
-    code: str
-    symbols: list[str] | None = None
-    universe_index: str | None = None
     weight: float  # capital allocation to this sleeve; sleeves need not sum to 1 (gross leverage)
-    lookback_days: int = 0
-    # Only meaningful with `universe_index` -- see BacktestEngine.run's docstring. Off by
-    # default (today's behavior: a departed name simply disappears from view the day it leaves).
-    enforce_membership_eligibility: bool = False
     # Sleeve-level opt-in for the fund's revolver -- only takes effect when the blend's
     # `cost_model.allow_revolver` is also True; a fund-level `False` always overrides this
     # regardless of what any sleeve sets. Only matters in `margin_mode="reg_t"` -- see
     # `engine/sleeves.py::blend_sleeve_margin_ledgers`.
     allow_revolver: bool = True
-
-    @model_validator(mode="after")
-    def _exactly_one_universe_source(self) -> "SleeveInput":
-        if bool(self.symbols) == bool(self.universe_index):
-            raise ValueError("Provide exactly one of `symbols` or `universe_index`.")
-        return self
 
 
 class BlendRequest(BaseModel):
@@ -87,6 +77,14 @@ class BlendRequest(BaseModel):
     # concept at all -- a real gap surfaced auditing cash/collateral handling (2026-08-01).
     max_gross_leverage: float | None = None
     min_cash_pct: float = 0.0
+    # US federal tax-lot estimation, applied identically to every sleeve then aggregated at the
+    # blend level (see `_run_portfolio_backtest_internal`'s tax-summary aggregation) -- same
+    # scoping as `api/backtest.py::RunBacktestRequest.tax_model`: only takes effect when
+    # `tax_model.enabled` is True, and requires `whole_shares=True` (each sleeve's own
+    # `BacktestEngine.run` call raises otherwise). `None` (the default) reproduces exactly
+    # today's behavior: no tax modeling at all.
+    whole_shares: bool = False
+    tax_model: TaxModel | None = None
 
 
 class BlendSeriesPoint(BaseModel):
@@ -129,6 +127,13 @@ class BlendResponse(BaseModel):
     margin_ledger_series: list[MarginLedgerPoint] = []
     additional_benchmarks: list[BenchmarkComparison] = []
     diagnostics: BlendDiagnostics | None = None
+    # Aggregated across every sleeve's own tax-lot tracking -- see `_run_portfolio_backtest_internal`.
+    # Populated only when `request.tax_model.enabled` was set (requires `whole_shares=True`).
+    tax_summary: dict | None = None
+    realized_gains: list[dict] = []
+    # Aggregated across every sleeve's own trade blotter -- only populated in whole_shares=True
+    # mode, same scoping as realized_gains above.
+    fills: list[dict] = []
     error: str | None = None
 
 
@@ -154,6 +159,10 @@ def _run_portfolio_backtest_internal(
     settings = load_settings()
     data_cache: dict = {}
 
+    tax_model = request.tax_model
+    if tax_model is None and request.whole_shares:
+        tax_model = default_tax_model(settings)
+
     try:
         sleeve_results, benchmark_returns = compute_sleeve_returns(
             [
@@ -171,6 +180,8 @@ def _run_portfolio_backtest_internal(
             progress_cb=progress_cb,
             data_cache=data_cache,
             parallel=request.parallel_sleeves,
+            whole_shares=request.whole_shares,
+            tax_model=tax_model,
         )
     except StrategyRunError as exc:
         return BlendResponse(ok=False, error=str(exc)), None, None, None, {"ledger": None, "events": []}
@@ -231,6 +242,31 @@ def _run_portfolio_backtest_internal(
             long_exposure=blended_long, short_exposure=blended_short,
             short_borrow_bps_series=short_borrow_bps_series,
         )
+
+    # Aggregate each sleeve's own tax-lot tracking (see `engine/sleeves.py::compute_sleeve_returns`'s
+    # `whole_shares`/`tax_model` params) into one fund-level summary -- concatenate every sleeve's
+    # realized-gains lots, sum their dividend income, then recompute short/long-term netting once
+    # across the combined lots (not by summing each sleeve's already-netted tax_owed, which would
+    # skip the real IRS cross-sleeve netting a single fund return would actually get).
+    combined_fills = fills_to_dicts([f for result in sleeve_results.values() for f in result.fills])
+
+    tax_summary = None
+    combined_realized_gains: list[dict] = []
+    if tax_model is not None and tax_model.enabled:
+        combined_dividend_income = 0.0
+        for result in sleeve_results.values():
+            if result.realized_gains:
+                combined_realized_gains.extend(result.realized_gains)
+            if result.tax_summary:
+                combined_dividend_income += result.tax_summary.get("dividend_income", 0.0)
+        if combined_realized_gains:
+            from types import SimpleNamespace
+
+            rg_objs = [SimpleNamespace(**rg) for rg in combined_realized_gains]
+            final_nav = float(nav.iloc[-1]) if len(nav) else cost_model.aum
+            tax_summary = compute_tax_summary(
+                rg_objs, combined_dividend_income, tax_model, cost_model.aum, final_nav
+            )
 
     gross_cum = (1 + blended_gross).cumprod() - 1
     net_cum = (1 + net_returns).cumprod() - 1
@@ -294,6 +330,9 @@ def _run_portfolio_backtest_internal(
         margin_ledger_series=build_margin_ledger_series(margin_ledger_df),
         additional_benchmarks=additional_benchmarks,
         diagnostics=diagnostics,
+        tax_summary=tax_summary,
+        realized_gains=combined_realized_gains,
+        fills=combined_fills,
     )
     return response, sleeve_results, weights, data_cache, {"ledger": margin_ledger_df, "events": margin_events}
 
@@ -374,6 +413,9 @@ def _build_tear_sheet_data(
         margin_ledger=margin.get("ledger"),
         margin_events=margin.get("events") or [],
         run_params=build_run_params(cost_model, request.min_cash_pct, request.max_gross_leverage),
+        tax_summary=response.tax_summary,
+        realized_gains=response.realized_gains,
+        fills=response.fills,
     )
 
 

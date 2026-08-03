@@ -7,8 +7,8 @@ Defaults are grounded in real market convention, not invented:
 - `financing_base_rate`/`financing_spread` (4.5% + 1.0%): SOFR-referenced portfolio/margin
   financing is typically priced as SOFR + a spread; institutional all-in rates run roughly
   5-7% (Stockstead "SBLOC Rates 2026"; LPL "SBLOC Pricing"). `financing_base_rate` is only the
-  fallback flat rate used when the historical FRED short-rate series hasn't been synced
-  (`scripts/sync_risk_free_rates.py`) -- once synced, `app/engine/backtest.py::apply_cost_model`
+  fallback flat rate used when the historical Norgate `%3MTCM` short-rate series hasn't been
+  synced (`scripts/sync_risk_free_rates.py`) -- once synced, `app/engine/backtest.py::apply_cost_model`
   charges each backtest day's actual historical rate instead, so a decades-long backtest isn't
   charged one flat 2026-era rate for financing drawn back in, say, the 2008 near-zero era.
 - `commission_bps`/`slippage_bps`: commissions are the small, roughly-fixed part of
@@ -104,7 +104,8 @@ class CostModel(BaseModel):
     flat-rate behavior for every symbol."""
     use_historical_financing_rate: bool = True
     """When True (the default), `apply_cost_model` charges each day's actual historical
-    FRED short rate instead of the flat `financing_base_rate` -- see the module docstring.
+    Norgate `%3MTCM` short rate instead of the flat `financing_base_rate` -- see the module
+    docstring.
     `ZERO_COST` sets this False so a "no cost" backtest is actually zero-cost regardless of
     whether the historical series has been synced."""
 

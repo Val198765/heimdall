@@ -30,6 +30,18 @@ class AccountSnapshot:
     buying_power: float
     positions: dict[str, float]  # symbol -> quantity (whole shares, can be negative for a short)
     account_id: str = ""
+    # IBKR's own real-time margin figures -- the actual enforcement mechanism for this account
+    # (unlike engine/margin_ledger.py's Reg T simulation, which only prices/diagnoses a
+    # *backtest*). `accountSummary()` already fetches these in its default tag set (see
+    # `reqAccountSummaryAsync`'s hardcoded `tags` string in ib_async), so reading them here is
+    # free -- no extra broker round trip.
+    maint_margin_req: float = 0.0  # current Reg T/portfolio-margin maintenance requirement
+    init_margin_req: float = 0.0  # current initial margin requirement
+    available_funds: float = 0.0  # equity available above the initial margin requirement
+    excess_liquidity: float = 0.0  # equity cushion above the maintenance requirement -- IBKR
+    # force-liquidates the account when this hits 0, so this is the single number that answers
+    # "how close is this account to a real margin call right now."
+    cushion: float = 0.0  # excess_liquidity / net_liquidation, IBKR's own 0-1 health ratio
 
 
 @dataclass
@@ -102,6 +114,11 @@ class IBKRClient:
             buying_power=float(values.get("BuyingPower", 0.0)),
             positions=positions,
             account_id=accounts[0] if accounts else "",
+            maint_margin_req=float(values.get("MaintMarginReq", 0.0)),
+            init_margin_req=float(values.get("InitMarginReq", 0.0)),
+            available_funds=float(values.get("AvailableFunds", 0.0)),
+            excess_liquidity=float(values.get("ExcessLiquidity", 0.0)),
+            cushion=float(values.get("Cushion", 0.0)),
         )
 
     def get_open_orders(self) -> list[OrderStatusSnapshot]:

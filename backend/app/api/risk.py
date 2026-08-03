@@ -10,7 +10,7 @@ from datetime import date
 
 import pandas as pd
 from fastapi import APIRouter, HTTPException, Response
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel
 
 from app.analytics.costs import CostModel, effective_short_borrow_bps
 from app.analytics.crowding import DEFAULT_FACTOR_PROXIES
@@ -30,6 +30,7 @@ from app.analytics.optimizer import (
     resampled_frontier,
 )
 from app.analytics.stress_testing import run_stress_tests
+from app.analytics.taxes import TaxModel, compute_tax_summary
 from app.analytics.treynor_black import MARKET_FACTOR_NAME, core_allocation, factor_adjusted_alpha
 from app.analytics.walk_forward import walk_forward_optimize
 from app.api.schemas import (
@@ -38,13 +39,15 @@ from app.api.schemas import (
     LeveragePoint,
     MarginLedgerPoint,
     Metrics,
+    SleeveRunMixin,
     build_leverage_series,
     build_margin_ledger_series,
     compute_benchmark_comparisons,
+    fills_to_dicts,
 )
 from app.core.jobs import create_job, get_job, run_in_background
 from app.core.risk_free_rates import effective_risk_free_rate
-from app.core.settings_store import default_cost_model, load_settings
+from app.core.settings_store import default_cost_model, default_tax_model, load_settings
 from app.data.default_feed import default_feed
 from app.data.feed import get_eod_bars_bulk
 from app.engine.backtest import BacktestResult, apply_cost_model
@@ -66,17 +69,10 @@ from app.reporting.tear_sheet import TearSheetData, build_run_params, render_exc
 router = APIRouter(prefix="/risk", tags=["risk"])
 
 
-class SleeveBoundsInput(BaseModel):
+class SleeveBoundsInput(SleeveRunMixin):
     name: str
-    code: str
-    symbols: list[str] | None = None
-    universe_index: str | None = None
     min_weight: float = 0.0
     max_weight: float = 1.0
-    lookback_days: int = 0
-    # Only meaningful with `universe_index` -- see BacktestEngine.run's docstring. Off by
-    # default (today's behavior: a departed name simply disappears from view the day it leaves).
-    enforce_membership_eligibility: bool = False
     # Purely informational for every mode except "treynor_black" (matches the same tag on
     # SavedPortfolioSleeve, see core/portfolio_store.py) -- under treynor_black, a sleeve tagged
     # "beta" is excluded from the active-alpha solve and its weight is set from the
@@ -88,12 +84,6 @@ class SleeveBoundsInput(BaseModel):
     # regardless of what any sleeve sets. Only matters in `margin_mode="reg_t"` -- see
     # `engine/sleeves.py::blend_sleeve_margin_ledgers`.
     allow_revolver: bool = True
-
-    @model_validator(mode="after")
-    def _exactly_one_universe_source(self) -> "SleeveBoundsInput":
-        if bool(self.symbols) == bool(self.universe_index):
-            raise ValueError("Provide exactly one of `symbols` or `universe_index`.")
-        return self
 
 
 class OptimizeRequest(BaseModel):
@@ -166,6 +156,12 @@ class OptimizeRequest(BaseModel):
     # is a no-op -- see `engine/exposure.py::scale_to_investable_fraction`, applied uniformly to
     # the final `weights` right after they're solved, whichever mode produced them.
     min_cash_pct: float = 0.0
+    # US federal tax-lot estimation, applied identically to every sleeve then aggregated at the
+    # blend level -- same scoping/semantics as `api/portfolio.py::BlendRequest.tax_model` (only
+    # takes effect when `tax_model.enabled`, requires `whole_shares=True`). `None` (the default)
+    # reproduces exactly today's behavior: no tax modeling at all.
+    whole_shares: bool = False
+    tax_model: TaxModel | None = None
 
 
 class OptimizeSeriesPoint(BaseModel):
@@ -247,6 +243,13 @@ class OptimizeResponse(BaseModel):
     resampled_weights: list[ResampledWeight] = []
     treynor_black: list[TreynorBlackSleeveResult] = []
     treynor_black_core_weight: float | None = None
+    # Aggregated across every sleeve's own tax-lot tracking -- see `_optimize_portfolio_internal`.
+    # Populated only when `request.tax_model.enabled` was set (requires `whole_shares=True`).
+    tax_summary: dict | None = None
+    realized_gains: list[dict] = []
+    # Aggregated across every sleeve's own trade blotter -- only populated in whole_shares=True
+    # mode, same scoping as realized_gains above.
+    fills: list[dict] = []
     error: str | None = None
 
 
@@ -329,6 +332,10 @@ def _optimize_portfolio_internal(
     settings = load_settings()
     data_cache: dict = {}
 
+    tax_model = request.tax_model
+    if tax_model is None and request.whole_shares:
+        tax_model = default_tax_model(settings)
+
     try:
         sleeve_results, benchmark_returns = compute_sleeve_returns(
             [
@@ -346,6 +353,8 @@ def _optimize_portfolio_internal(
             progress_cb=progress_cb,
             data_cache=data_cache,
             parallel=request.parallel_sleeves,
+            whole_shares=request.whole_shares,
+            tax_model=tax_model,
         )
     except StrategyRunError as exc:
         return OptimizeResponse(ok=False, error=str(exc)), None, None, None, {"ledger": None, "events": []}
@@ -584,6 +593,30 @@ def _optimize_portfolio_internal(
             short_borrow_bps_series=short_borrow_bps_series,
         )
 
+    # Aggregate each sleeve's own tax-lot tracking into one fund-level summary -- same approach
+    # as `api/portfolio.py::_run_portfolio_backtest_internal` (concatenate lots, sum dividend
+    # income, recompute netting once across the combined lots rather than summing already-netted
+    # per-sleeve tax_owed).
+    combined_fills = fills_to_dicts([f for result in sleeve_results.values() for f in result.fills])
+
+    tax_summary = None
+    combined_realized_gains: list[dict] = []
+    if tax_model is not None and tax_model.enabled:
+        combined_dividend_income = 0.0
+        for result in sleeve_results.values():
+            if result.realized_gains:
+                combined_realized_gains.extend(result.realized_gains)
+            if result.tax_summary:
+                combined_dividend_income += result.tax_summary.get("dividend_income", 0.0)
+        if combined_realized_gains:
+            from types import SimpleNamespace
+
+            rg_objs = [SimpleNamespace(**rg) for rg in combined_realized_gains]
+            final_nav = float(nav.iloc[-1]) if len(nav) else cost_model.aum
+            tax_summary = compute_tax_summary(
+                rg_objs, combined_dividend_income, tax_model, cost_model.aum, final_nav
+            )
+
     gross_cum = (1 + blended_gross).cumprod() - 1
     net_cum = (1 + net_returns).cumprod() - 1
     benchmark_cum = (1 + benchmark_returns).cumprod() - 1
@@ -647,6 +680,9 @@ def _optimize_portfolio_internal(
         resampled_weights=resampled_weights,
         treynor_black=treynor_black_diagnostics,
         treynor_black_core_weight=treynor_black_core_weight,
+        tax_summary=tax_summary,
+        realized_gains=combined_realized_gains,
+        fills=combined_fills,
     )
     return response, sleeve_results, weights, data_cache, {"ledger": margin_ledger_df, "events": margin_events}
 
@@ -727,6 +763,9 @@ def _build_tear_sheet_data(
         margin_ledger=margin.get("ledger"),
         margin_events=margin.get("events") or [],
         run_params=build_run_params(cost_model, request.min_cash_pct, request.max_gross_leverage),
+        tax_summary=response.tax_summary,
+        realized_gains=response.realized_gains,
+        fills=response.fills,
     )
 
 

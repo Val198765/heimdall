@@ -45,10 +45,22 @@ class StrategyExecutionTimeout(RuntimeError):
 
 @dataclass
 class Fill:
+    """One executed trade -- only produced in `whole_shares=True` mode (see
+    `engine/share_accounting.py`'s module docstring: the default continuous-weight engine never
+    materializes real share counts, so there is nothing discrete to log a trade against).
+    `commission`/`slippage` are estimated from the run's `CostModel` bps rates applied to this
+    trade's own dollar value -- the same convention the portfolio-level cost totals use, just
+    broken out per trade rather than aggregated; `None` when no cost model was supplied."""
+
     trade_date: date
     symbol: str
-    weight: float
+    side: str  # "Buy" | "Sell"
+    reason: str  # position-effect classification -- see share_accounting._trade_reason
+    quantity: float
     price: float
+    trade_value: float
+    commission: float | None = None
+    slippage: float | None = None
 
 
 @dataclass
@@ -436,6 +448,7 @@ class BacktestEngine:
         gross_returns = pd.Series(gross_vals, index=realize_days)
 
         tax_tracker: TaxLotTracker | None = None
+        blotter: list[dict] = []
         if whole_shares:
             execute_day_of = {
                 trading_days_for_run[i]: trading_days_for_run[i + 1]
@@ -445,7 +458,7 @@ class BacktestEngine:
             tax_tracker = (
                 TaxLotTracker() if tax_model is not None and tax_model.enabled else None
             )
-            gross_series, turnover_series, leverage_series = run_share_based(
+            gross_series, turnover_series, leverage_series, long_exposure_series, short_exposure_series = run_share_based(
                 weights_df,
                 bars_by_symbol,
                 trading_days_for_run,
@@ -454,13 +467,8 @@ class BacktestEngine:
                 min_cash_pct=min_cash_pct,
                 max_gross_leverage=max_gross_leverage,
                 tax_tracker=tax_tracker,
+                blotter=blotter,
             )
-            # `run_share_based` doesn't yet track long/short exposure separately (real
-            # short-share mechanics -- borrowed share counts, buy-to-cover -- are a bigger lift
-            # than this pass covers) -- treat all exposure as long, same as before this feature
-            # existed, rather than silently mis-costing short collateral in whole-share mode.
-            long_exposure_series = leverage_series
-            short_exposure_series = pd.Series(0.0, index=leverage_series.index)
             weights_history_realized = pd.DataFrame()
         else:
             gross_series = pd.Series(gross_returns).sort_index()
@@ -515,6 +523,28 @@ class BacktestEngine:
                 realized_gains=realized_gains_out,
             )
 
+        def _fills_out(cm: CostModel | None) -> list[Fill]:
+            """Attaches a per-trade commission/slippage estimate from `cm`'s bps rates -- same
+            convention `analytics/costs.py` uses portfolio-wide (bps of traded dollar value),
+            applied per trade here so the blotter's total reconciles with the reported cost
+            totals. `None` for both when no cost model was supplied (nothing to price against)."""
+            commission_bps = cm.commission_bps if cm is not None else None
+            slippage_bps = cm.slippage_bps if cm is not None else None
+            return [
+                Fill(
+                    trade_date=pd.Timestamp(t["date"]).date(),
+                    symbol=t["symbol"],
+                    side=t["side"],
+                    reason=t["reason"],
+                    quantity=t["quantity"],
+                    price=t["price"],
+                    trade_value=t["trade_value"],
+                    commission=(t["trade_value"] * commission_bps / 10_000) if commission_bps is not None else None,
+                    slippage=(t["trade_value"] * slippage_bps / 10_000) if slippage_bps is not None else None,
+                )
+                for t in blotter
+            ]
+
         if cost_model is None:
             tax_result_kwargs = {}
             if tax_tracker is not None:
@@ -532,6 +562,7 @@ class BacktestEngine:
                 leverage_ratio=leverage_series,
                 long_exposure=long_exposure_series,
                 short_exposure=short_exposure_series,
+                fills=_fills_out(None),
                 **diagnostics_kwargs,
                 **tax_result_kwargs,
             )
@@ -562,6 +593,7 @@ class BacktestEngine:
             cost_totals=cost_totals,
             margin_ledger=ledger_extra.get("ledger"),
             margin_events=ledger_extra.get("events", []),
+            fills=_fills_out(cost_model),
             **diagnostics_kwargs,
             **tax_result_kwargs,
         )
@@ -630,7 +662,7 @@ def apply_cost_model(
     for callers that track per-symbol short exposure and want specific hard-to-borrow names
     priced individually. `None` (the default) reproduces exactly today's flat-rate behavior.
 
-    The financing base rate uses the historical daily FRED series (TB3MS/DFF, see
+    The financing base rate uses the historical daily Norgate `%3MTCM` series (see
     `app/core/risk_free_rates.py`) when it's been synced, reindexed/forward-filled onto
     `gross_returns.index` exactly like the Sharpe/Sortino risk-free rate — so leverage drawn
     in, say, 2008's near-zero-rate regime isn't charged the same financing rate as leverage

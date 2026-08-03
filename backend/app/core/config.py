@@ -8,13 +8,8 @@ class Settings(BaseSettings):
     environment: str = "development"
 
     # Norgate Data connection is handled by the norgatedata library itself
-    # (via the locally installed Norgate Data Updater), no API key needed here.
-
-    # Optional: scripts/sync_risk_free_rates.py prefers the official FRED API
-    # (api.stlouisfed.org) when this is set, since it's the stable, versioned way to pull
-    # series data -- falling back to FRED's public (undocumented, key-less) CSV export
-    # endpoint when it's not. Get a free key at https://fred.stlouisfed.org/docs/api/api_key.html
-    fred_api_key: str | None = None
+    # (via the locally installed Norgate Data Updater), no API key needed here -- this also
+    # covers scripts/sync_risk_free_rates.py, which pulls the risk-free rate from Norgate too.
 
     # IB Gateway/TWS connection -- no credentials here, the running Gateway process already
     # holds an authenticated session; this is just the local socket to reach it. Defaults to

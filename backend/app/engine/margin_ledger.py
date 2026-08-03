@@ -44,7 +44,9 @@ class MarginLedgerResult:
     effective_long_exposure: pd.Series  # post-liquidation, fraction of prior NAV
     effective_short_exposure: pd.Series
     effective_gross_returns: pd.Series  # gross_returns scaled by that day's liquidation factor, pre-cost
-    ledger: pd.DataFrame  # long_mv, short_mv, short_collateral, margin_debit_balance, revolver_balance, free_cash, interest_accrued
+    ledger: pd.DataFrame  # long_mv, short_mv, short_collateral, margin_debit_balance, revolver_balance,
+    # free_cash, interest_accrued, escrowed_short_proceeds, initial_margin_required,
+    # maintenance_margin_required, buying_power, nav
     events: list[dict]
     cost_totals: dict
 
@@ -185,6 +187,10 @@ def compute_margin_ledger(
     revolver_vals = [0.0] * n
     free_cash_vals = [0.0] * n
     interest_vals = [0.0] * n
+    escrowed_short_proceeds_vals = [0.0] * n
+    initial_margin_required_vals = [0.0] * n
+    maintenance_margin_required_vals = [0.0] * n
+    buying_power_vals = [0.0] * n
     commission_vals = [0.0] * n
     slippage_vals = [0.0] * n
     short_borrow_vals = [0.0] * n
@@ -309,6 +315,18 @@ def compute_margin_ledger(
         revolver_vals[i] = new_revolver
         free_cash_vals[i] = day_free_cash_frac * prev_nav
         interest_vals[i] = interest_frac * prev_nav
+        # Additive reporting fields only -- none of these feed back into the cost/liquidation
+        # math above, they just name dollar quantities that were already implicit fractions.
+        escrowed_short_proceeds_vals[i] = day_short * prev_nav  # 100% of short MV, self-funding
+        # per `_financing_frac`'s docstring; not itself redeployable into buying longs.
+        initial_short_rate_i = max(cm.reg_t_initial_margin_short - 1.0, 0.0)
+        initial_margin_required_vals[i] = (
+            target_long * cm.reg_t_initial_margin_long + target_short * initial_short_rate_i
+        ) * prev_nav  # dollar version of the violation check above -- pre-liquidation target exposure.
+        maintenance_margin_required_vals[i] = (
+            day_long * maint_long + day_short * maint_short
+        ) * prev_nav  # dollar version of `_maintenance_ok` -- post-liquidation actual exposure.
+        buying_power_vals[i] = prev_nav - margin_debit_dollars
         commission_vals[i] = commission_frac * prev_nav
         slippage_vals[i] = slippage_frac * prev_nav
         short_borrow_vals[i] = short_borrow_frac * prev_nav
@@ -329,6 +347,10 @@ def compute_margin_ledger(
         "revolver_balance": revolver_vals,
         "free_cash": free_cash_vals,
         "interest_accrued": interest_vals,
+        "escrowed_short_proceeds": escrowed_short_proceeds_vals,
+        "initial_margin_required": initial_margin_required_vals,
+        "maintenance_margin_required": maintenance_margin_required_vals,
+        "buying_power": buying_power_vals,
         "nav": nav_vals,
     }, index=dates)
 

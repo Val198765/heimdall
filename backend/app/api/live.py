@@ -42,6 +42,15 @@ class AccountResponse(BaseModel):
     net_liquidation: float = 0.0
     total_cash_value: float = 0.0
     buying_power: float = 0.0
+    # IBKR's own real-time margin figures -- see AccountSnapshot's docstring in
+    # live/ibkr_client.py. This is the account's actual broker-enforced margin state, not a
+    # simulation -- `excess_liquidity` is the number that answers "how close to a real margin
+    # call is this account right now" (IBKR force-liquidates when it hits 0).
+    maint_margin_req: float = 0.0
+    init_margin_req: float = 0.0
+    available_funds: float = 0.0
+    excess_liquidity: float = 0.0
+    cushion: float = 0.0
     positions: list[PositionOut] = []
     error: str | None = None
 
@@ -127,6 +136,11 @@ def get_account() -> AccountResponse:
         net_liquidation=account.net_liquidation,
         total_cash_value=account.total_cash_value,
         buying_power=account.buying_power,
+        maint_margin_req=account.maint_margin_req,
+        init_margin_req=account.init_margin_req,
+        available_funds=account.available_funds,
+        excess_liquidity=account.excess_liquidity,
+        cushion=account.cushion,
         positions=[PositionOut(symbol=s, quantity=q) for s, q in account.positions.items()],
     )
 

@@ -191,10 +191,10 @@ the Canadian mutual-fund regulatory minimum for repo collateral; the **financing
 the easy, roughly-fixed part of transaction costs; slippage the harder, liquidity-dependent
 part).
 
-The **4.5% financing base rate is only the fallback** used when the historical FRED
-short-rate series hasn't been synced (`scripts/sync_risk_free_rates.py`, see
+The **4.5% financing base rate is only the fallback** used when the historical Norgate
+`%3MTCM` short-rate series hasn't been synced (`scripts/sync_risk_free_rates.py`, see
 [DATA.md](DATA.md#risk-free-rate-cache)). Once synced, `apply_cost_model` charges each
-backtest day's *actual* historical rate (TB3MS/DFF, same series `ex_post.py`'s Sharpe/Sortino
+backtest day's *actual* historical rate (same series `ex_post.py`'s Sharpe/Sortino
 use) plus `financing_spread` instead of one flat rate for the whole backtest — so leverage
 drawn in a near-zero-rate period isn't charged the same financing cost as leverage drawn during
 a high-rate period. `CostModel.use_historical_financing_rate` (default `true`) is the escape

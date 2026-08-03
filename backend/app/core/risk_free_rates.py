@@ -1,6 +1,6 @@
 """Loads the historical daily US risk-free-rate series built by
-`scripts/sync_risk_free_rates.py` (FRED TB3MS/DFF/SOFR, spliced back to 1950 -- see that
-script's docstring and docs/ROADMAP.md).
+`scripts/sync_risk_free_rates.py` (Norgate `%3MTCM`, the 3-Month Treasury Constant Maturity
+rate -- see that script's docstring and docs/ROADMAP.md).
 
 Returns `None` when the sync hasn't been run yet, so every caller has an explicit, cheap
 fallback to the flat `EngineSettings.risk_free_rate` scalar rather than erroring — this is an
@@ -34,8 +34,9 @@ def effective_risk_free_rate(settings_flat_rate: float) -> float | pd.Series:
 
 
 def sync_status() -> dict:
-    """Sync state for display in Settings -- whether the historical FRED series is active for
-    Sharpe/Sortino and financing-cost calculations, and its date coverage/latest value."""
+    """Sync state for display in Settings -- whether the historical Norgate `%3MTCM` series is
+    active for Sharpe/Sortino and financing-cost calculations, and its date coverage/latest
+    value."""
     daily = load_daily_risk_free_rate()
     if daily is None:
         return {"synced": False, "start_date": None, "end_date": None, "latest_rate_pct": None}

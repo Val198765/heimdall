@@ -125,32 +125,32 @@ def test_explicit_lookback_days_widens_but_never_shrinks_code_declared_warmup():
 
 
 def test_compile_on_rebalance_defaults_warmup_to_zero_when_undeclared():
-    _, warmup, frequency, param_grid = compile_on_rebalance("def on_rebalance(snapshot):\n    return {}\n")
+    _, warmup, frequency, param_grid, _ = compile_on_rebalance("def on_rebalance(snapshot):\n    return {}\n")
     assert warmup == 0
     assert frequency is None
     assert param_grid is None
 
 
 def test_compile_on_rebalance_ignores_non_int_or_negative_warmup():
-    _, warmup, _, _ = compile_on_rebalance(
+    _, warmup, _, _, _ = compile_on_rebalance(
         "WARMUP_DAYS = 'soon'\ndef on_rebalance(snapshot):\n    return {}\n"
     )
     assert warmup == 0
-    _, warmup_negative, _, _ = compile_on_rebalance(
+    _, warmup_negative, _, _, _ = compile_on_rebalance(
         "WARMUP_DAYS = -5\ndef on_rebalance(snapshot):\n    return {}\n"
     )
     assert warmup_negative == 0
 
 
 def test_compile_on_rebalance_reads_valid_rebalance_frequency():
-    _, _, frequency, _ = compile_on_rebalance(
+    _, _, frequency, _, _ = compile_on_rebalance(
         "REBALANCE_FREQUENCY = 'monthly'\ndef on_rebalance(snapshot):\n    return {}\n"
     )
     assert frequency == "monthly"
 
 
 def test_compile_on_rebalance_ignores_invalid_rebalance_frequency():
-    _, _, frequency, _ = compile_on_rebalance(
+    _, _, frequency, _, _ = compile_on_rebalance(
         "REBALANCE_FREQUENCY = 'fortnightly'\ndef on_rebalance(snapshot):\n    return {}\n"
     )
     assert frequency is None
@@ -162,14 +162,14 @@ def test_compile_on_rebalance_parses_param_grid():
         "PARAM_GRID = {'FAST': [8, 12, 16]}\n"
         "def on_rebalance(snapshot):\n    return {}\n"
     )
-    _, _, _, param_grid = compile_on_rebalance(code)
+    _, _, _, param_grid, _ = compile_on_rebalance(code)
     assert param_grid == {"FAST": [8, 12, 16]}
 
 
 def test_compile_on_rebalance_ignores_missing_or_invalid_param_grid():
-    _, _, _, param_grid = compile_on_rebalance("def on_rebalance(snapshot):\n    return {}\n")
+    _, _, _, param_grid, _ = compile_on_rebalance("def on_rebalance(snapshot):\n    return {}\n")
     assert param_grid is None
-    _, _, _, param_grid = compile_on_rebalance(
+    _, _, _, param_grid, _ = compile_on_rebalance(
         "PARAM_GRID = 'not a dict'\ndef on_rebalance(snapshot):\n    return {}\n"
     )
     assert param_grid is None
@@ -181,5 +181,24 @@ def test_compile_on_rebalance_param_overrides_are_visible_to_on_rebalance():
         "PARAM_GRID = {'FAST': [8, 12, 16], 'SLOW': [21, 26, 30]}\n"
         "def on_rebalance(snapshot):\n    return {'FAST': PARAMS['FAST'], 'SLOW': PARAMS['SLOW']}\n"
     )
-    on_rebalance, _, _, _ = compile_on_rebalance(code, param_overrides={"FAST": 8, "SLOW": 21})
+    on_rebalance, _, _, _, _ = compile_on_rebalance(code, param_overrides={"FAST": 8, "SLOW": 21})
     assert on_rebalance(None) == {"FAST": 8, "SLOW": 21}
+
+
+def test_compile_on_rebalance_reads_valid_recommended_margin_mode():
+    _, _, _, _, margin_mode = compile_on_rebalance(
+        "RECOMMENDED_MARGIN_MODE = 'reg_t'\ndef on_rebalance(snapshot):\n    return {}\n"
+    )
+    assert margin_mode == "reg_t"
+
+
+def test_compile_on_rebalance_ignores_invalid_recommended_margin_mode():
+    _, _, _, _, margin_mode = compile_on_rebalance(
+        "RECOMMENDED_MARGIN_MODE = 'portfolio_margin'\ndef on_rebalance(snapshot):\n    return {}\n"
+    )
+    assert margin_mode is None
+
+
+def test_compile_on_rebalance_defaults_recommended_margin_mode_to_none_when_undeclared():
+    _, _, _, _, margin_mode = compile_on_rebalance("def on_rebalance(snapshot):\n    return {}\n")
+    assert margin_mode is None

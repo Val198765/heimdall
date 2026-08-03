@@ -56,6 +56,8 @@ def test_reg_t_no_revolver_run_reports_forced_liquidations(client: TestClient):
     assert set(first.keys()) == {
         "date", "long_mv", "short_mv", "short_collateral", "margin_debit_balance",
         "revolver_balance", "free_cash", "interest_accrued", "nav",
+        "escrowed_short_proceeds", "initial_margin_required",
+        "maintenance_margin_required", "buying_power",
     }
     assert all(p["revolver_balance"] == 0 for p in ledger)  # revolver disabled -- never drawn
 
@@ -102,6 +104,26 @@ def test_reg_t_no_revolver_excel_includes_margin_ledger_sheets(client: TestClien
     assert run_params["Allow revolver (Reg T)"] == "No"
     assert float(run_params["AUM"]) == 10_000_000.0
     assert float(run_params["Min cash floor"]) == 0.0
+
+
+def test_reg_t_no_revolver_excel_blotter_includes_liquidation_rows(client: TestClient):
+    """Forced-liquidation events show up in Trade_Blotter too (as portfolio-level aggregate
+    rows, not per-symbol trades -- see `tear_sheet.py::_liquidation_blotter_rows`'s docstring
+    for why), so a reader has one chronological timeline instead of cross-referencing two
+    sheets."""
+    resp = client.post("/api/backtest/run/report/excel", json=_request_body())
+    assert resp.status_code == 200
+    sheets = pd.read_excel(io.BytesIO(resp.content), sheet_name=None)
+    blotter = sheets["Trade_Blotter"]
+    liquidation_rows = blotter[blotter["symbol"].str.contains("PORTFOLIO", na=False)]
+    assert len(liquidation_rows) > 0
+    assert (liquidation_rows["reason"].str.contains("Forced Liquidation")).all()
+    assert (liquidation_rows["trade_value"] > 0).all()
+    assert liquidation_rows["quantity"].isna().all()  # no per-symbol share count exists to report
+
+    # Chronological: liquidation rows must be sorted alongside everything else, not appended
+    # after all real trades.
+    assert blotter["date"].is_monotonic_increasing
 
 
 def test_reg_t_with_revolver_run_avoids_liquidation(client: TestClient):

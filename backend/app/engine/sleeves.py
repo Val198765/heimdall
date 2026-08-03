@@ -11,6 +11,7 @@ from datetime import date
 
 import pandas as pd
 
+from app.analytics.taxes import TaxModel
 from app.data.feed import DataFeed
 from app.engine.backtest import BacktestEngine, BacktestResult, universe_data_key
 from app.engine.runner import CodeStrategy, StrategyRunError, compile_on_rebalance
@@ -43,7 +44,7 @@ class SleeveSpec:
 
 
 def _run_one_sleeve_in_process(
-    args: tuple[str, str, list[str] | None, str | None, int, bool, str, date, date, str],
+    args: tuple[str, str, list[str] | None, str | None, int, bool, str, date, date, str, bool, TaxModel | None],
 ) -> tuple[str, BacktestResult, pd.Series, object, object, tuple, tuple]:
     """Top-level (picklable-by-reference) worker for the parallel path below. Runs in a fresh
     process, so it imports its own `default_feed` rather than receiving the caller's `feed`
@@ -52,11 +53,13 @@ def _run_one_sleeve_in_process(
     `compute_sleeve_returns`'s `parallel` docstring), never an arbitrary injected feed."""
     (
         name, code, symbols, universe_index, lookback_days, enforce_membership_eligibility,
-        benchmark_symbol, start, end, rebalance_frequency,
+        benchmark_symbol, start, end, rebalance_frequency, whole_shares, tax_model,
     ) = args
     from app.data.default_feed import default_feed  # fresh DuckDB connection for this process
 
-    on_rebalance, code_warmup_days, code_rebalance_frequency, _param_grid = compile_on_rebalance(code)
+    on_rebalance, code_warmup_days, code_rebalance_frequency, _param_grid, _code_margin_mode = (
+        compile_on_rebalance(code)
+    )
     strategy = CodeStrategy(on_rebalance)
     engine = BacktestEngine(default_feed)
     effective_lookback = max(lookback_days, code_warmup_days)
@@ -72,6 +75,8 @@ def _run_one_sleeve_in_process(
         lookback_days=effective_lookback,
         data_cache=local_cache,
         enforce_membership_eligibility=enforce_membership_eligibility,
+        whole_shares=whole_shares,
+        tax_model=tax_model,
     )
     data_key = universe_data_key(symbols, universe_index, start, end, effective_lookback)
     bench_key = ("benchmark", benchmark_symbol, start, end)
@@ -89,11 +94,14 @@ def _compute_sleeve_returns_parallel(
     rebalance_frequency: str,
     progress_cb: Callable[[int, int], None] | None,
     data_cache: dict,
+    whole_shares: bool = False,
+    tax_model: TaxModel | None = None,
 ) -> tuple[dict[str, BacktestResult], pd.Series]:
     args_list = [
         (
             s.name, s.code, s.symbols, s.universe_index, s.lookback_days,
             s.enforce_membership_eligibility, benchmark_symbol, start, end, rebalance_frequency,
+            whole_shares, tax_model,
         )
         for s in sleeves
     ]
@@ -143,12 +151,22 @@ def compute_sleeve_returns(
     progress_cb: Callable[[int, int], None] | None = None,
     data_cache: dict | None = None,
     parallel: bool = False,
+    whole_shares: bool = False,
+    tax_model: TaxModel | None = None,
 ) -> tuple[dict[str, BacktestResult], pd.Series]:
     """Returns ({sleeve_name: BacktestResult}, benchmark_daily_returns), all aligned to the
     same date index. Each sleeve is run gross of costs — the caller applies the cost model
     once at the blended portfolio level (a fund has one MER and one financing line, not one
     per sleeve). Raises StrategyRunError (with the offending sleeve's name prefixed) on a bad
     strategy or missing data.
+
+    `whole_shares`/`tax_model` (both default off, same as `BacktestEngine.run` itself): applied
+    identically to every sleeve so the fund-level caller can aggregate each sleeve's own
+    `result.realized_gains`/`result.tax_summary` afterward -- see
+    `api/portfolio.py`/`api/risk.py`'s tax-summary aggregation. Each sleeve's whole-share walk
+    still uses `CostModel().aum` (the engine's own default), not that sleeve's actual capital
+    allocation -- consistent with how sleeves already compute gross-of-cost returns before the
+    caller applies real capital/leverage at the blend level.
 
     `progress_cb(completed, total)`, when supplied, is called once per sleeve as it finishes --
     coarser granularity than the per-day progress the engine itself reports during a single
@@ -184,7 +202,8 @@ def compute_sleeve_returns(
 
     if parallel and len(sleeves) > 1 and feed is _default_feed:
         return _compute_sleeve_returns_parallel(
-            sleeves, benchmark_symbol, start, end, rebalance_frequency, progress_cb, data_cache
+            sleeves, benchmark_symbol, start, end, rebalance_frequency, progress_cb, data_cache,
+            whole_shares=whole_shares, tax_model=tax_model,
         )
 
     engine = BacktestEngine(feed)
@@ -196,8 +215,8 @@ def compute_sleeve_returns(
     total = len(sleeves)
     for i, sleeve in enumerate(sleeves):
         try:
-            on_rebalance, code_warmup_days, code_rebalance_frequency, _param_grid = compile_on_rebalance(
-                sleeve.code
+            on_rebalance, code_warmup_days, code_rebalance_frequency, _param_grid, _code_margin_mode = (
+                compile_on_rebalance(sleeve.code)
             )
             strategy = CodeStrategy(on_rebalance)
             result = engine.run(
@@ -215,6 +234,8 @@ def compute_sleeve_returns(
                 lookback_days=max(sleeve.lookback_days, code_warmup_days),
                 data_cache=data_cache,
                 enforce_membership_eligibility=sleeve.enforce_membership_eligibility,
+                whole_shares=whole_shares,
+                tax_model=tax_model,
             )
         except StrategyRunError as exc:
             raise StrategyRunError(f"[{sleeve.name}] {exc}") from exc
@@ -348,6 +369,8 @@ def blend_sleeve_margin_ledgers(
     ledger_columns = [
         "long_mv", "short_mv", "short_collateral", "margin_debit_balance",
         "revolver_balance", "free_cash", "interest_accrued",
+        "escrowed_short_proceeds", "initial_margin_required",
+        "maintenance_margin_required", "buying_power", "nav",
     ]
     ledger_total = pd.DataFrame(0.0, index=index, columns=ledger_columns)
     events: list[dict] = []

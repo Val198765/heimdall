@@ -36,6 +36,22 @@ def _infer_split_ratios(bars: pd.DataFrame, tolerance: float = 0.01) -> pd.Serie
     return ratio.where((ratio - 1).abs() > tolerance, 1.0)
 
 
+def check_ndu_connection() -> bool:
+    """Cheap live reachability probe for the Norgate Data Updater (NDU) app -- distinct from
+    whether the `norgatedata` package is merely importable. Uses `norgatedata.status()`, which
+    hits NDU's local status endpoint with a 1s connect/1s read timeout and a single retry
+    (`norgatedata.norgatehelper.checkstatus`), so it never hangs the way a real data pull would
+    (those default to up to 10 retries with backoff). Returns `False` (never raises) if NDU
+    isn't running, the package isn't installed, or anything else goes wrong -- this is a status
+    indicator, not a call whose failure should break the endpoint reporting it."""
+    try:
+        import norgatedata
+
+        return bool(norgatedata.status())
+    except Exception:
+        return False
+
+
 class NorgateFeed:
     def get_eod_bars(self, symbol: str, start: date, end: date) -> pd.DataFrame:
         import norgatedata

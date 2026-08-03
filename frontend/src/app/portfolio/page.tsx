@@ -144,6 +144,7 @@ export default function PortfolioPage() {
   const [benchmark, setBenchmark] = useState("SPY");
   const [compareBenchmarks, setCompareBenchmarks] = useState("");
   const [parallelSleeves, setParallelSleeves] = useState(false);
+  const [wholeShares, setWholeShares] = useState(false);
   const [start, setStart] = useState("2024-08-01");
   const [end, setEnd] = useState("2024-09-15");
   const [running, setRunning] = useState(false);
@@ -289,6 +290,7 @@ export default function PortfolioPage() {
     end,
     compare_benchmark_symbols: compareBenchmarks.split(",").map((s) => s.trim()).filter(Boolean),
     parallel_sleeves: parallelSleeves,
+    whole_shares: wholeShares,
   });
 
   const run = async () => {
@@ -544,6 +546,15 @@ export default function PortfolioPage() {
             on a real 5-sleeve blend, but only worth it with several sleeves and/or slow strategy code, since every
             process re-fetches its own price data instead of sharing one cached fetch. Off by default.
           </p>
+
+          <label className="mt-2 flex items-center gap-2 text-[12px] font-medium">
+            <input
+              type="checkbox"
+              checked={wholeShares}
+              onChange={(e) => setWholeShares(e.target.checked)}
+            />
+            Whole shares (enables US tax-lot tracking in reports, per Settings)
+          </label>
 
           <button onClick={run} disabled={running} className="btn-primary mt-3">
             {running ? "Running…" : "Run blend"}

@@ -177,6 +177,23 @@ class IBKRClient:
             return (state.minCommission + state.maxCommission) / 2
         return None
 
+    def whatif_margin_impact(self, symbol: str, action: str, quantity: float) -> tuple[float, float]:
+        """Projects what this exact MOC order would do to the account's margin picture, via a
+        what-if request (no order placed): returns `(maint_margin_change, equity_with_loan_change)`.
+
+        These are IBKR's own deltas for a fill of `quantity` at the current market -- the
+        caller (`live/execution.py`'s pre-trade margin gate) sums them across a rebalance's
+        order list to project post-trade `ExcessLiquidity` without re-deriving IBKR's margin
+        math independently. `UNSET_DOUBLE` (IBKR's "no value") is treated as 0 -- a genuinely
+        zero-impact order is the safest read for a gate that only refuses on a *negative*
+        projection."""
+        contract = self.qualify(symbol)
+        order = Order(action=action, totalQuantity=abs(quantity), orderType="MOC", tif="DAY")
+        state = self.ib.whatIfOrder(contract, order)
+        maint_change = state.maintMarginChange if state.maintMarginChange != UNSET_DOUBLE else 0.0
+        equity_change = state.equityWithLoanChange if state.equityWithLoanChange != UNSET_DOUBLE else 0.0
+        return float(maint_change), float(equity_change)
+
     def cancel_all_orders(self) -> None:
         """Cancels every open order on the account (not just ones this client placed) --
         `reqGlobalCancel` is IBKR's own account-wide cancel, so this doesn't need each order's

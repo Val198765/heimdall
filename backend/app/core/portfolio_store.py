@@ -6,13 +6,19 @@ and re-typing every weight from scratch. Mirrors app/core/strategy_store.py's pa
 from __future__ import annotations
 
 import json
+import threading
 import uuid
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, model_validator
 
+from app.core.atomic_store import write_text_atomic
+
 PORTFOLIOS_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "portfolios.json"
+
+# Serializes read-modify-write cycles so two concurrent saves can't lose each other's update.
+_lock = threading.Lock()
 
 
 class SavedPortfolioSleeve(BaseModel):
@@ -67,8 +73,7 @@ def _load_all() -> list[SavedPortfolio]:
 
 
 def _save_all(portfolios: list[SavedPortfolio]) -> None:
-    PORTFOLIOS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    PORTFOLIOS_PATH.write_text(json.dumps([p.model_dump() for p in portfolios], indent=2))
+    write_text_atomic(PORTFOLIOS_PATH, json.dumps([p.model_dump() for p in portfolios], indent=2))
 
 
 def list_portfolios() -> list[SavedPortfolio]:
@@ -76,28 +81,31 @@ def list_portfolios() -> list[SavedPortfolio]:
 
 
 def create_portfolio(portfolio: SavedPortfolio) -> SavedPortfolio:
-    portfolios = _load_all()
-    portfolio.id = uuid.uuid4().hex
-    portfolios.append(portfolio)
-    _save_all(portfolios)
+    with _lock:
+        portfolios = _load_all()
+        portfolio.id = uuid.uuid4().hex
+        portfolios.append(portfolio)
+        _save_all(portfolios)
     return portfolio
 
 
 def update_portfolio(portfolio_id: str, portfolio: SavedPortfolio) -> SavedPortfolio | None:
-    portfolios = _load_all()
-    for i, existing in enumerate(portfolios):
-        if existing.id == portfolio_id:
-            portfolio.id = portfolio_id
-            portfolios[i] = portfolio
-            _save_all(portfolios)
-            return portfolio
+    with _lock:
+        portfolios = _load_all()
+        for i, existing in enumerate(portfolios):
+            if existing.id == portfolio_id:
+                portfolio.id = portfolio_id
+                portfolios[i] = portfolio
+                _save_all(portfolios)
+                return portfolio
     return None
 
 
 def delete_portfolio(portfolio_id: str) -> bool:
-    portfolios = _load_all()
-    remaining = [p for p in portfolios if p.id != portfolio_id]
-    if len(remaining) == len(portfolios):
-        return False
-    _save_all(remaining)
+    with _lock:
+        portfolios = _load_all()
+        remaining = [p for p in portfolios if p.id != portfolio_id]
+        if len(remaining) == len(portfolios):
+            return False
+        _save_all(remaining)
     return True

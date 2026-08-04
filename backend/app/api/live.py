@@ -8,6 +8,7 @@ now* (see `live/rebalance.py`) -- there is no local positions cache to go stale.
 
 from __future__ import annotations
 
+import uuid
 from datetime import date
 
 from fastapi import APIRouter
@@ -17,6 +18,7 @@ from app.core.blotter_store import BlotterEntry, BlotterTrade, load_blotter, rec
 from app.core.nav_history_store import load_nav_history, record_snapshot
 from app.core.portfolio_store import list_portfolios
 from app.core.risk_free_rates import effective_risk_free_rate
+from app.core.safe_errors import safe_error_message
 from app.core.settings_store import load_settings
 from app.data.default_feed import default_feed
 from app.engine.runner import StrategyRunError
@@ -121,12 +123,13 @@ def get_account() -> AccountResponse:
     try:
         account = IBKRExecutionAdapter().get_account()
     except Exception as exc:  # noqa: BLE001 - surface connection/broker errors to the caller
-        return AccountResponse(ok=False, error=str(exc))
+        return AccountResponse(ok=False, error=safe_error_message(exc, "live"))
 
     # Every successful account read doubles as today's NAV snapshot for ex-post performance
-    # tracking (see core/nav_history_store.py) -- an upsert keyed by calendar day, so polling
-    # this endpoint repeatedly through a session never piles up duplicate rows, and this adds no
-    # extra broker calls of its own (it rides along on an account read the UI already makes).
+    # tracking (see core/nav_history_store.py) -- an append-only row per poll keyed by UTC
+    # timestamp, so intraday history (e.g. a same-day rebalance's NAV move) is preserved instead
+    # of being overwritten by the latest poll; ex-post dedupes to one value per day. This adds
+    # no extra broker calls of its own (it rides along on an account read the UI already makes).
     record_snapshot(account.net_liquidation, account.total_cash_value)
 
     return AccountResponse(
@@ -159,7 +162,7 @@ def cancel_all_orders() -> CancelAllResponse:
     try:
         IBKRExecutionAdapter().cancel_all_orders()
     except Exception as exc:  # noqa: BLE001 - surface connection/broker errors to the caller
-        return CancelAllResponse(ok=False, error=str(exc))
+        return CancelAllResponse(ok=False, error=safe_error_message(exc, "live"))
     return CancelAllResponse(ok=True)
 
 
@@ -170,7 +173,7 @@ def get_open_orders() -> OrdersResponse:
     try:
         orders = IBKRExecutionAdapter().list_open_orders()
     except Exception as exc:  # noqa: BLE001 - surface connection/broker errors to the caller
-        return OrdersResponse(ok=False, error=str(exc))
+        return OrdersResponse(ok=False, error=safe_error_message(exc, "live"))
 
     as_of = date.today()
     prices = latest_close_prices(default_feed, {o.symbol for o in orders}, as_of)
@@ -209,14 +212,14 @@ def _prepare_rebalance(
             portfolio, default_feed, as_of, rebalance_frequency=settings.rebalance_frequency,
         )
     except StrategyRunError as exc:
-        return RebalanceResponse(ok=False, error=str(exc))
+        return RebalanceResponse(ok=False, error=safe_error_message(exc, "live"))
     except Exception as exc:  # noqa: BLE001 - surface engine/data errors to the caller
-        return RebalanceResponse(ok=False, error=str(exc))
+        return RebalanceResponse(ok=False, error=safe_error_message(exc, "live"))
 
     try:
         account = IBKRExecutionAdapter().get_account()
     except Exception as exc:  # noqa: BLE001 - surface connection/broker errors to the caller
-        return RebalanceResponse(ok=False, error=str(exc))
+        return RebalanceResponse(ok=False, error=safe_error_message(exc, "live"))
 
     touched = set(target_weights) | set(account.positions)
     prices = latest_close_prices(default_feed, touched, as_of)
@@ -257,9 +260,9 @@ def get_ex_ante_risk(portfolio_id: str) -> RiskResponse:
             portfolio, default_feed, as_of, rebalance_frequency=settings.rebalance_frequency,
         )
     except StrategyRunError as exc:
-        return RiskResponse(ok=False, error=str(exc))
+        return RiskResponse(ok=False, error=safe_error_message(exc, "live"))
     except Exception as exc:  # noqa: BLE001 - surface engine/data errors to the caller
-        return RiskResponse(ok=False, error=str(exc))
+        return RiskResponse(ok=False, error=safe_error_message(exc, "live"))
 
     metrics = compute_ex_ante_risk(target_weights, portfolio.benchmark_symbol, default_feed, as_of)
     return RiskResponse(ok=True, target_weights=target_weights, metrics=metrics)
@@ -293,7 +296,7 @@ def preview_rebalance(
             target_weights, prices, min_cash_pct, gross_leverage
         )
     except Exception as exc:  # noqa: BLE001 - surface connection/broker errors to the caller
-        return RebalanceResponse(ok=False, error=str(exc))
+        return RebalanceResponse(ok=False, error=safe_error_message(exc, "live"))
 
     return _with_cost_estimate(
         dict(
@@ -309,8 +312,14 @@ def preview_rebalance(
 
 @router.post("/portfolios/{portfolio_id}/rebalance", response_model=RebalanceResponse)
 def submit_rebalance(
-    portfolio_id: str, min_cash_pct: float = 0.0, max_gross_leverage: float | None = None
+    portfolio_id: str,
+    min_cash_pct: float = 0.0,
+    max_gross_leverage: float | None = None,
+    idempotency_key: str | None = None,
 ) -> RebalanceResponse:
+    """Submits a rebalance. `idempotency_key` (optional): send the same value when retrying the
+    same submission so the blotter records it only once (a retried HTTP request must not
+    double-log)."""
     prepared = _prepare_rebalance(portfolio_id, min_cash_pct, max_gross_leverage)
     if isinstance(prepared, RebalanceResponse):
         return prepared
@@ -324,19 +333,23 @@ def submit_rebalance(
         account, _preview_trades, stats = adapter.preview(
             target_weights, prices, min_cash_pct, gross_leverage
         )
-        trades = adapter.submit_target_weights(
+        trades, order_confirmations = adapter.submit_target_weights(
             target_weights, prices, min_cash_pct, gross_leverage
         )
     except PaperGuardError as exc:
-        return RebalanceResponse(ok=False, error=str(exc))
+        return RebalanceResponse(ok=False, error=safe_error_message(exc, "live"))
     except Exception as exc:  # noqa: BLE001 - surface connection/broker errors to the caller
-        return RebalanceResponse(ok=False, error=str(exc))
+        return RebalanceResponse(ok=False, error=safe_error_message(exc, "live"))
 
     # Durable audit-trail entry, recorded only once orders are actually placed (not on preview) --
     # see core/blotter_store.py. Best-effort by design: a blotter write failing should never mask
-    # a successful order submission from the caller (the orders are real either way).
+    # a successful order submission from the caller (the orders are real either way). The blotter
+    # now carries the broker's per-order confirmations (order id / status / fills) so "what was
+    # actually submitted" is reconstructible, plus a submission key so a retried request with the
+    # same `idempotency_key` doesn't double-log.
     portfolio = next((p for p in list_portfolios() if p.id == portfolio_id), None)
     try:
+        submission_key = idempotency_key or uuid.uuid4().hex
         record_entry(
             portfolio_id=portfolio_id,
             portfolio_name=portfolio.name if portfolio else portfolio_id,
@@ -345,10 +358,15 @@ def submit_rebalance(
                 BlotterTrade(
                     symbol=t.symbol, side=t.side, quantity=t.quantity,
                     price=t.price, market_value=t.market_value,
+                    order_id=conf.get("order_id"),
+                    order_status=conf.get("status"),
+                    filled=conf.get("filled"),
+                    avg_fill_price=conf.get("avg_fill_price"),
                 )
-                for t in trades
+                for t, conf in zip(trades, order_confirmations)
             ],
             net_liquidation=account.net_liquidation,
+            submission_key=submission_key,
         )
     except Exception:  # noqa: BLE001 - never fail a successful submission over a logging error
         pass

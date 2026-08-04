@@ -45,6 +45,14 @@ class ExecutionAdapter(Protocol):
         ...
 
 
+class MarginGateError(Exception):
+    """Raised when a rebalance's projected post-trade margin would leave the account with
+    negative ExcessLiquidity (the level at which IBKR auto-liquidates). The submission is
+    refused before any order is placed -- a backtest may tolerate an end-of-day margin
+    diagnostic, but a live order flow should not push a real account toward a forced
+    liquidation (see `IBKRExecutionAdapter.submit_target_weights`)."""
+
+
 class PaperGuardError(Exception):
     """Raised instead of ever placing a live order -- this build only submits to a port IBKR
     reserves for paper accounts (see `ibkr_client.PAPER_PORTS`), independent of whatever the
@@ -126,7 +134,7 @@ class IBKRExecutionAdapter:
         prices: dict[str, float],
         min_cash_pct: float = 0.0,
         max_gross_leverage: float = 1.0,
-    ) -> list[TradeInstruction]:
+    ) -> tuple[list[TradeInstruction], list[dict]]:
         """Places one MOC order per nonzero delta between current IBKR holdings and
         `target_weights`. Refuses outright unless connecting to a known paper-trading port."""
         with self._client() as client:
@@ -140,6 +148,45 @@ class IBKRExecutionAdapter:
                 target_weights, account.positions, prices, account.net_liquidation,
                 min_cash_pct, max_gross_leverage,
             )
+
+            # Pre-trade margin gate: project post-trade ExcessLiquidity from IBKR's own what-if
+            # margin deltas and refuse before any order is placed if it would go negative.
+            # ExcessLiquidity = EquityWithLoanValue - MaintenanceMarginRequirement, so a fill's
+            # delta is d(EquityWithLoan) - d(MaintMargin) -- a buy spends cash (negative equity
+            # change) AND adds requirement (positive margin change); a sell reverses both. This
+            # uses IBKR's what-if engine on the exact MOC orders, not a re-derived approximation,
+            # so the gate can't drift from the number that actually governs the account.
+            projected_excess = account.excess_liquidity
             for trade in trades:
-                client.place_moc_order(trade.symbol, trade.side, trade.quantity)
-            return trades
+                maint_change, equity_change = client.whatif_margin_impact(
+                    trade.symbol, trade.side, trade.quantity
+                )
+                projected_excess += equity_change - maint_change
+            if projected_excess < 0.0:
+                raise MarginGateError(
+                    f"Refusing to submit: this rebalance would leave the account with projected "
+                    f"post-trade excess liquidity of ${projected_excess:,.0f} (below the $0 level "
+                    f"at which IBKR auto-liquidates). Reduce position sizes or add cash first."
+                )
+
+            order_confirmations: list[dict] = []
+            for trade in trades:
+                t = client.place_moc_order(trade.symbol, trade.side, trade.quantity)
+                order_confirmations.append(
+                    {
+                        "order_id": t.order.orderId if t.order else None,
+                        "symbol": trade.symbol,
+                        "side": trade.side,
+                        "quantity": trade.quantity,
+                        "status": t.orderStatus.status if t.orderStatus else None,
+                        "filled": (
+                            float(t.orderStatus.filled)
+                            if t.orderStatus and t.orderStatus.filled is not None else None
+                        ),
+                        "avg_fill_price": (
+                            float(t.orderStatus.avgFillPrice)
+                            if t.orderStatus and t.orderStatus.avgFillPrice is not None else None
+                        ),
+                    }
+                )
+            return trades, order_confirmations

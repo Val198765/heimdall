@@ -92,7 +92,15 @@ class FakeIBKRExecutionAdapter:
     def submit_target_weights(self, target_weights, prices, min_cash_pct=0.0, max_gross_leverage=1.0):
         _account, trades, _stats = self.preview(target_weights, prices, min_cash_pct, max_gross_leverage)
         type(self).submitted = trades
-        return trades
+        # Match the real adapter's new return shape: (trades, per-order confirmations).
+        confirmations = [
+            {
+                "order_id": i + 1, "symbol": t.symbol, "side": t.side, "quantity": t.quantity,
+                "status": "Submitted", "filled": 0.0, "avg_fill_price": None,
+            }
+            for i, t in enumerate(trades)
+        ]
+        return trades, confirmations
 
 
 @pytest.fixture

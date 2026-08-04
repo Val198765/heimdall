@@ -13,6 +13,7 @@ from pydantic import BaseModel
 from app.analytics.costs import CostModel, effective_short_borrow_bps
 from app.analytics.ex_post import compute_metrics, net_exposure_scaled_benchmark_return
 from app.analytics.taxes import TaxModel, compute_tax_summary
+from app.engine.tax_lots import apply_fund_level_wash_sales
 from app.api.schemas import (
     BenchmarkComparison,
     CostTotals,
@@ -27,6 +28,7 @@ from app.api.schemas import (
 )
 from app.core.jobs import create_job, get_job, run_in_background
 from app.core.risk_free_rates import effective_risk_free_rate
+from app.core.safe_errors import safe_error_message
 from app.core.settings_store import default_cost_model, default_tax_model, load_settings
 from app.data.default_feed import default_feed
 from app.engine.backtest import apply_cost_model
@@ -163,6 +165,12 @@ def _run_portfolio_backtest_internal(
     if tax_model is None and request.whole_shares:
         tax_model = default_tax_model(settings)
 
+    # Each sleeve's whole-share tax walk is anchored to its own capital slice
+    # (`abs(weight) * fund_aum`, same convention `blend_sleeve_margin_ledgers` uses) instead of
+    # every sleeve defaulting to CostModel().aum -- otherwise a 50/50 $10M blend reports ~2x the
+    # real tax dollars (see docs/AUDIT_PLAN.md Phase C).
+    fund_aum = (request.cost_model or default_cost_model(settings)).aum
+
     try:
         sleeve_results, benchmark_returns = compute_sleeve_returns(
             [
@@ -182,11 +190,12 @@ def _run_portfolio_backtest_internal(
             parallel=request.parallel_sleeves,
             whole_shares=request.whole_shares,
             tax_model=tax_model,
+            sleeve_aums={s.name: abs(s.weight) * fund_aum for s in request.sleeves},
         )
     except StrategyRunError as exc:
-        return BlendResponse(ok=False, error=str(exc)), None, None, None, {"ledger": None, "events": []}
+        return BlendResponse(ok=False, error=safe_error_message(exc, "portfolio backtest")), None, None, None, {"ledger": None, "events": []}
     except Exception as exc:  # noqa: BLE001 - surface engine/data errors to the caller
-        return BlendResponse(ok=False, error=str(exc)), None, None, None, {"ledger": None, "events": []}
+        return BlendResponse(ok=False, error=safe_error_message(exc, "portfolio backtest")), None, None, None, {"ledger": None, "events": []}
 
     weights = pd.Series({s.name: s.weight for s in request.sleeves})
 
@@ -263,6 +272,15 @@ def _run_portfolio_backtest_internal(
             from types import SimpleNamespace
 
             rg_objs = [SimpleNamespace(**rg) for rg in combined_realized_gains]
+            # Cross-sleeve wash sales: wash rules are taxpayer-level, so a loss realized in one
+            # sleeve with a same-symbol repurchase in another sleeve within 30 days is a wash
+            # too -- re-run detection over the combined fund-level purchase stream (per-sleeve
+            # trackers can't see across sleeves).
+            combined_purchases = [
+                p for result in sleeve_results.values() for p in result.tax_purchases
+            ]
+            if combined_purchases:
+                apply_fund_level_wash_sales(rg_objs, combined_purchases)
             final_nav = float(nav.iloc[-1]) if len(nav) else cost_model.aum
             tax_summary = compute_tax_summary(
                 rg_objs, combined_dividend_income, tax_model, cost_model.aum, final_nav

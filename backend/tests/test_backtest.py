@@ -1,5 +1,7 @@
 from datetime import date
 
+import math
+
 import pandas as pd
 import pytest
 
@@ -535,3 +537,56 @@ def test_max_execution_seconds_default_does_not_trip_on_a_fast_strategy():
         end=date(2024, 3, 1),
     )
     assert not result.weights_history.empty
+
+
+class InfWeightStrategy:
+    def on_rebalance(self, snapshot):
+        return {"AAA": 0.5, "BBB": float("inf")}
+
+
+class ZeroCloseFeed:
+    """Synthetic feed where ZERO's price collapses to 0.0 mid-window -- a zero prior close
+    makes the plain (close.diff() + dividend) / close.shift(1) formula produce +Inf, which
+    (unlike NaN) survives .fillna(0.0) and poisons every metric via cumprod."""
+
+    def get_eod_bars(self, symbol: str, start: date, end: date) -> pd.DataFrame:
+        dates = pd.date_range(start, end, freq="B")
+        if symbol == "ZERO":
+            closes = [100.0, 100.0, 0.0, 100.0, 100.0][: len(dates)]
+            closes = closes + [100.0] * (len(dates) - len(closes))
+        else:
+            closes = [100.0] * len(dates)
+        return pd.DataFrame({"close": closes}, index=dates)
+
+    def get_index_constituents(self, index_symbol: str, as_of: date) -> list[str]:
+        return []
+
+    def get_universe_symbols(self, index_symbol: str) -> list[str]:
+        return []
+
+
+def test_non_finite_strategy_weights_are_rejected_with_a_clear_error():
+    engine = BacktestEngine(FakeFeed())
+    with pytest.raises(ValueError, match="non-finite weight for BBB"):
+        engine.run(
+            InfWeightStrategy(),
+            universe=["AAA", "BBB"],
+            benchmark_symbol="SPY",
+            start=date(2024, 1, 1),
+            end=date(2024, 1, 15),
+        )
+
+
+def test_zero_prior_close_yields_zero_return_not_inf():
+    # Regression guard for the Inf-poisoning path: a 0.0 prior close must not leak +Inf into
+    # portfolio_returns (and from there into cumprod and every ex-post metric).
+    engine = BacktestEngine(ZeroCloseFeed())
+    result = engine.run(
+        EqualWeight(),
+        universe=["ZERO"],
+        benchmark_symbol="SPY",
+        start=date(2024, 1, 1),
+        end=date(2024, 1, 10),
+    )
+
+    assert all(math.isfinite(x) for x in result.portfolio_returns.to_numpy())

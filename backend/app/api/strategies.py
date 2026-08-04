@@ -4,6 +4,7 @@ from fastapi import APIRouter
 from pydantic import BaseModel
 
 from app.api.schemas import SleeveRunMixin
+from app.core.safe_errors import safe_error_message
 from app.data.default_feed import default_feed
 from app.engine.runner import StrategyRunError, run_strategy_code
 
@@ -43,7 +44,7 @@ def run_strategy(request: RunStrategyRequest) -> RunStrategyResponse:
             enforce_membership_eligibility=request.enforce_membership_eligibility,
         )
     except StrategyRunError as exc:
-        return RunStrategyResponse(ok=False, error=str(exc))
+        return RunStrategyResponse(ok=False, error=safe_error_message(exc, "run_strategy"))
     return RunStrategyResponse(
         ok=True,
         results=results,

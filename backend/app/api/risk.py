@@ -31,6 +31,7 @@ from app.analytics.optimizer import (
 )
 from app.analytics.stress_testing import run_stress_tests
 from app.analytics.taxes import TaxModel, compute_tax_summary
+from app.engine.tax_lots import apply_fund_level_wash_sales
 from app.analytics.treynor_black import MARKET_FACTOR_NAME, core_allocation, factor_adjusted_alpha
 from app.analytics.walk_forward import walk_forward_optimize
 from app.api.schemas import (
@@ -47,6 +48,7 @@ from app.api.schemas import (
 )
 from app.core.jobs import create_job, get_job, run_in_background
 from app.core.risk_free_rates import effective_risk_free_rate
+from app.core.safe_errors import safe_error_message
 from app.core.settings_store import default_cost_model, default_tax_model, load_settings
 from app.data.default_feed import default_feed
 from app.data.feed import get_eod_bars_bulk
@@ -336,6 +338,12 @@ def _optimize_portfolio_internal(
     if tax_model is None and request.whole_shares:
         tax_model = default_tax_model(settings)
 
+    # The optimizer solves each sleeve's weight *after* the sleeve runs, so per-sleeve whole-
+    # share tax dollars can't be anchored up front (sleeves default to CostModel().aum) -- the
+    # tax aggregation below rescales them to each sleeve's solved capital slice via
+    # `result.share_aum_used` instead.
+    fund_aum = (request.cost_model or default_cost_model(settings)).aum
+
     try:
         sleeve_results, benchmark_returns = compute_sleeve_returns(
             [
@@ -357,9 +365,9 @@ def _optimize_portfolio_internal(
             tax_model=tax_model,
         )
     except StrategyRunError as exc:
-        return OptimizeResponse(ok=False, error=str(exc)), None, None, None, {"ledger": None, "events": []}
+        return OptimizeResponse(ok=False, error=safe_error_message(exc, "risk optimize/walk-forward")), None, None, None, {"ledger": None, "events": []}
     except Exception as exc:  # noqa: BLE001 - surface engine/data errors to the caller
-        return OptimizeResponse(ok=False, error=str(exc)), None, None, None, {"ledger": None, "events": []}
+        return OptimizeResponse(ok=False, error=safe_error_message(exc, "risk optimize/walk-forward")), None, None, None, {"ledger": None, "events": []}
 
     returns_frame = sleeve_returns_frame(sleeve_results)
     mu = returns_frame.mean()
@@ -447,7 +455,7 @@ def _optimize_portfolio_internal(
             beta_sleeve_names=beta_sleeve_names,
         )
     except StrategyRunError as exc:
-        return OptimizeResponse(ok=False, error=str(exc)), None, None, None, {"ledger": None, "events": []}
+        return OptimizeResponse(ok=False, error=safe_error_message(exc, "risk optimize/walk-forward")), None, None, None, {"ledger": None, "events": []}
 
     if mode == "treynor_black":
         # Must match what `solve_sleeve_weights` used internally to set the beta sleeve's own
@@ -603,15 +611,37 @@ def _optimize_portfolio_internal(
     combined_realized_gains: list[dict] = []
     if tax_model is not None and tax_model.enabled:
         combined_dividend_income = 0.0
-        for result in sleeve_results.values():
+        for name, result in sleeve_results.items():
             if result.realized_gains:
-                combined_realized_gains.extend(result.realized_gains)
+                # Each sleeve ran its whole-share walk at its own default AUM (the optimizer
+                # only solves weights after the runs) -- rescale its realized-gain dollars to
+                # the capital slice the solve actually gave it, so the fund-level summary is
+                # anchored to real capital, not a $10M-per-sleeve fiction.
+                share_aum = result.share_aum_used or fund_aum
+                scale = abs(weights.get(name, 0.0)) * fund_aum / share_aum
+                for rg in result.realized_gains:
+                    scaled = dict(rg)
+                    for key in ("gain", "proceeds", "cost_basis", "disallowed_amount"):
+                        if scaled.get(key) is not None:
+                            scaled[key] = scaled[key] * scale
+                    combined_realized_gains.append(scaled)
             if result.tax_summary:
-                combined_dividend_income += result.tax_summary.get("dividend_income", 0.0)
+                share_aum = result.share_aum_used or fund_aum
+                scale = abs(weights.get(name, 0.0)) * fund_aum / share_aum
+                combined_dividend_income += result.tax_summary.get("dividend_income", 0.0) * scale
         if combined_realized_gains:
             from types import SimpleNamespace
 
             rg_objs = [SimpleNamespace(**rg) for rg in combined_realized_gains]
+            # Cross-sleeve wash sales: wash rules are taxpayer-level, so a loss realized in one
+            # sleeve with a same-symbol repurchase in another sleeve within 30 days is a wash
+            # too -- re-run detection over the combined fund-level purchase stream (per-sleeve
+            # trackers can't see across sleeves).
+            combined_purchases = [
+                p for result in sleeve_results.values() for p in result.tax_purchases
+            ]
+            if combined_purchases:
+                apply_fund_level_wash_sales(rg_objs, combined_purchases)
             final_nav = float(nav.iloc[-1]) if len(nav) else cost_model.aum
             tax_summary = compute_tax_summary(
                 rg_objs, combined_dividend_income, tax_model, cost_model.aum, final_nav
@@ -880,9 +910,9 @@ def walk_forward(request: WalkForwardRequest) -> WalkForwardResponse:
             parallel=request.parallel_sleeves,
         )
     except StrategyRunError as exc:
-        return WalkForwardResponse(ok=False, error=str(exc))
+        return WalkForwardResponse(ok=False, error=safe_error_message(exc, "risk optimize/walk-forward"))
     except Exception as exc:  # noqa: BLE001 - surface engine/data errors to the caller
-        return WalkForwardResponse(ok=False, error=str(exc))
+        return WalkForwardResponse(ok=False, error=safe_error_message(exc, "risk optimize/walk-forward"))
 
     returns_frame = sleeve_returns_frame(sleeve_results)
     bounds = {s.name: (s.min_weight, s.max_weight) for s in request.sleeves}
@@ -909,7 +939,7 @@ def walk_forward(request: WalkForwardRequest) -> WalkForwardResponse:
             risk_free=risk_free if isinstance(risk_free, float) else 0.0,
         )
     except StrategyRunError as exc:
-        return WalkForwardResponse(ok=False, error=str(exc))
+        return WalkForwardResponse(ok=False, error=safe_error_message(exc, "risk optimize/walk-forward"))
 
     if result.out_of_sample_returns.empty:
         return WalkForwardResponse(

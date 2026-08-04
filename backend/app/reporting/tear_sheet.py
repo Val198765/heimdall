@@ -31,7 +31,6 @@ from reportlab.lib.units import inch
 from reportlab.platypus import (
     Image,
     KeepTogether,
-    PageBreak,
     Paragraph,
     SimpleDocTemplate,
     Spacer,
@@ -115,13 +114,32 @@ DISCLOSURES_TEXT: list[str] = [
     "Tax disclosure: all tax figures are estimates only, using simplified assumptions -- flat "
     "federal statutory rates (no state/local tax, AMT, or Net Investment Income Tax unless "
     "separately configured), FIFO-only tax-lot matching (no LIFO or specific-lot identification), "
-    "no prior-year loss carryforward, and no qualified-vs-non-qualified dividend distinction. "
-    "These estimates are not prepared by a CPA or tax attorney and are not a substitute for "
-    "advice from a qualified tax professional before making any real decision.",
+    "no prior-year loss carryforward, gains/losses netted per calendar year with no carry across "
+    "years, all dividends taxed at a flat rate (the ordinary-income rate by default -- qualified-"
+    "dividend treatment, which would lower the tax, is not distinguished), and wash-sale losses "
+    "prorated to replacement shares but then treated as permanently lost (no basis carry onto the "
+    "replacement lot, no deferral). These estimates are not prepared by a CPA or tax attorney and "
+    "are not a substitute for advice from a qualified tax professional before making any real "
+    "decision.",
     f"{BRAND_NAME} — CONFIDENTIAL. For internal research use only. Not for redistribution.",
 ]
 
 MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+# Row-level number formats for the ExPost_Analytics sheet: the Gross/Net columns mix ratios
+# (0.00), return fractions (0.00%), and a day count (0) -- a single column-wide format can't
+# express all three, which is why max_drawdown previously rendered "-0.19" instead of "-19.00%".
+EXPOST_NUMBER_FORMATS: dict[str, str] = {
+    "information_ratio": "0.00", "tracking_error": "0.00", "hit_rate": "0.00",
+    "max_drawdown": "0.00%", "max_drawdown_duration_days": "0", "ulcer_index": "0.00",
+    "sharpe": "0.00", "benchmark_sharpe": "0.00", "sortino": "0.00", "calmar": "0.00",
+    "omega": "0.00", "skewness": "0.00", "kurtosis": "0.00",
+    "historical_var_95": "0.00%", "historical_cvar_95": "0.00%",
+    "jensens_alpha": "0.00%", "beta": "0.00", "up_capture": "0.00", "down_capture": "0.00",
+    "appraisal_ratio": "0.00", "correlation": "0.00", "r_squared": "0.00%",
+    "treynor_ratio": "0.00", "m2_absolute": "0.00%", "m2_alpha": "0.00%",
+    "active_return_annualized": "0.00%",
+}
 
 
 @dataclass
@@ -217,12 +235,14 @@ def _liquidation_blotter_rows(margin_events: list[dict]) -> list[dict]:
 
 def _equity_curve_png(data: TearSheetData, net_equity: pd.Series) -> bytes:
     bench_equity = (1 + data.benchmark_returns.fillna(0)).cumprod()
-    fig, ax = plt.subplots(figsize=(7.2, 2.3))
-    ax.plot(net_equity.index, net_equity.values, color=NAVY_HEX, linewidth=1.5, label=data.name)
-    ax.plot(bench_equity.index, bench_equity.values, color=BENCHMARK_LINE_HEX, linewidth=1.1, linestyle="--", label=data.benchmark_label)
+    # figsize matches the rendered 3.65x1.45in size (aspect 2.517) so reportlab's Image
+    # width/height scaling doesn't distort the chart.
+    fig, ax = plt.subplots(figsize=(3.95, 1.41))  # aspect 2.80 ~ rendered 3.65x1.30in
+    ax.plot(net_equity.index, net_equity.values, color=NAVY_HEX, linewidth=1.2, label=data.name)
+    ax.plot(bench_equity.index, bench_equity.values, color=BENCHMARK_LINE_HEX, linewidth=0.9, linestyle="--", label=data.benchmark_label)
     ax.grid(True, linestyle="--", alpha=0.3, color="#CBD5E0")
-    ax.tick_params(labelsize=7)
-    ax.legend(loc="upper left", fontsize=7, frameon=False)
+    ax.tick_params(labelsize=6)
+    ax.legend(loc="upper left", fontsize=5.5, frameon=False)
     fig.tight_layout()
     buf = BytesIO()
     fig.savefig(buf, format="png", dpi=150)
@@ -233,42 +253,12 @@ def _equity_curve_png(data: TearSheetData, net_equity: pd.Series) -> bytes:
 def _drawdown_png(net_equity: pd.Series) -> bytes:
     running_max = net_equity.cummax()
     drawdown = net_equity / running_max - 1.0
-    fig, ax = plt.subplots(figsize=(7.2, 1.7))
+    fig, ax = plt.subplots(figsize=(3.95, 1.41))  # aspect 2.80 ~ rendered 3.65x1.30in
     ax.fill_between(drawdown.index, drawdown.values * 100, 0, color=NAVY_HEX, alpha=0.35, linewidth=0)
-    ax.plot(drawdown.index, drawdown.values * 100, color=NAVY_HEX, linewidth=0.8)
+    ax.plot(drawdown.index, drawdown.values * 100, color=NAVY_HEX, linewidth=0.7)
     ax.grid(True, linestyle="--", alpha=0.3, color="#CBD5E0")
-    ax.tick_params(labelsize=7)
-    ax.set_ylabel("Drawdown %", fontsize=7)
-    fig.tight_layout()
-    buf = BytesIO()
-    fig.savefig(buf, format="png", dpi=150)
-    plt.close(fig)
-    return buf.getvalue()
-
-
-def _monthly_bar_png(monthly: dict) -> bytes | None:
-    """Bar chart over the same monthly-return data the heatmap table already renders as bare
-    numbers -- a visual complement, not a replacement."""
-    points = []
-    for year in sorted(monthly.keys()):
-        for month_i in range(1, 13):
-            value = monthly[year].get(str(month_i))
-            if value is not None:
-                points.append((f"{str(year)[2:]}-{month_i:02d}", value))
-    if not points:
-        return None
-    labels = [p[0] for p in points]
-    values = [p[1] * 100 for p in points]
-    fig, ax = plt.subplots(figsize=(7.2, 1.7))
-    bar_colors = [NAVY_HEX if v >= 0 else "#B91C1C" for v in values]
-    ax.bar(range(len(values)), values, color=bar_colors, width=0.8)
-    step = max(1, len(labels) // 12)
-    ax.set_xticks(range(0, len(labels), step))
-    ax.set_xticklabels(labels[::step], fontsize=6, rotation=45, ha="right")
-    ax.axhline(0, color="#94A3B8", linewidth=0.6)
-    ax.grid(True, axis="y", linestyle="--", alpha=0.3, color="#CBD5E0")
-    ax.tick_params(labelsize=7)
-    ax.set_ylabel("Monthly Return %", fontsize=7)
+    ax.tick_params(labelsize=6)
+    ax.set_ylabel("Drawdown %", fontsize=6)
     fig.tight_layout()
     buf = BytesIO()
     fig.savefig(buf, format="png", dpi=150)
@@ -287,39 +277,100 @@ def _draw_footer(canvas, doc) -> None:
     canvas.restoreState()
 
 
+def _reg_t_verdict(cost_totals: dict | None) -> str:
+    """Honest Reg T compliance label for the tear sheet, used identically by both renderers.
+
+    'Yes' only when the run had **no initial-margin violations** AND **no unfunded maintenance
+    breach** (a breach absorbed by a modeled revolver is account-level compliant per
+    `analytics/costs.py`; an unfunded breach is exactly what forces a liquidation). This fixes
+    the old verdict, which checked only maintenance call days -- a 3x-long book that tripped
+    Reg T initial margin every day (3.0 x 0.50 > 1.0) but never breached maintenance was being
+    labeled 'Compliant: Yes'."""
+    if cost_totals is None or cost_totals.get("reg_t_maintenance_call_days") is None:
+        return "N/A (institutional mode)"
+    if (
+        cost_totals.get("reg_t_initial_violation_days", 0) == 0
+        and cost_totals.get("forced_liquidation_days", 0) == 0
+    ):
+        return "Yes"
+    return "No"
+
+
+def _table(
+    rows: list[list],
+    colWidths: list,
+    font: float = 6.0,
+    pad: float = 0.0,
+    aligns: str = "right",
+) -> Table:
+    """Compact reportlab table -- navy-on-gray header, zebra rows, hairline grid -- tuned for
+    the dense one-page layout: `font` pt size, `pad` pt cell padding (reportlab enforces a
+    12pt minimum row height, so every pt of padding costs real vertical space), and
+    right-aligned data cells (or centered when `aligns="center"`)."""
+    cmds: list = [
+        ("BACKGROUND", (0, 0), (-1, 0), HEADER_GRAY),
+        ("FONTSIZE", (0, 0), (-1, -1), font),
+        ("GRID", (0, 0), (-1, -1), 0.4, LIGHT_GRID),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, ZEBRA_GRAY]),
+        ("TOPPADDING", (0, 0), (-1, -1), pad),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), pad),
+    ]
+    if aligns == "center":
+        cmds.append(("ALIGN", (0, 0), (-1, -1), "CENTER"))
+    else:
+        cmds.append(("ALIGN", (1, 0), (-1, -1), "RIGHT"))
+    table = Table(rows, colWidths=colWidths)
+    table.setStyle(TableStyle(cmds))
+    return table
+
+
 def render_pdf(data: TearSheetData) -> bytes:
+    """Dense one-page PDF fact sheet (JMTL-fact-sheet style, no sponsor branding).
+
+    Layout is a stack of full-width bands so everything fits one letter page:
+
+      A. Kicker + title + subtitle line
+      B. Three-column stat band: Headline | Ex-Post (Net/Gross) | Fund Parameters
+      C. Equity curve + drawdown charts side by side
+      D. Monthly returns heatmap | Top 10 holdings
+      E. Trailing performance horizons
+      F. Cost strip (annualized expense ratios, one row)
+      G. Margin & Financing (Reg T) | Tax Summary -- only when the run produced them
+      H. Disclaimer line pointing at the companion Excel workbook
+
+    The full compliance `DISCLOSURES_TEXT` lives in the Excel workbook (first tab); the PDF
+    carries the confidentiality footer (`_draw_footer`) plus the pointer line below.
+    """
     buf = BytesIO()
     doc = SimpleDocTemplate(
-        buf, pagesize=letter, topMargin=0.4 * inch, bottomMargin=0.4 * inch,
+        buf, pagesize=letter, topMargin=0.35 * inch, bottomMargin=0.35 * inch,
         leftMargin=0.5 * inch, rightMargin=0.5 * inch,
     )
     styles = getSampleStyleSheet()
     kicker_style = ParagraphStyle(
-        "TSKicker", parent=styles["Normal"], textColor=NAVY, fontSize=9,
-        fontName="Helvetica-Bold", spaceAfter=2,
+        "TSKicker", parent=styles["Normal"], textColor=NAVY, fontSize=6,
+        fontName="Helvetica-Bold", spaceAfter=1,
     )
-    title_style = ParagraphStyle("TSTitle", parent=styles["Title"], textColor=NAVY, fontSize=20, leading=24)
-    section_style = ParagraphStyle(
-        "TSSection", parent=styles["Heading2"], textColor=colors.white, backColor=NAVY,
-        fontSize=9.5, leading=15, spaceBefore=8, spaceAfter=5, borderPadding=4,
+    title_style = ParagraphStyle("TSTitle", parent=styles["Title"], textColor=NAVY, fontSize=13, leading=16)
+    subtitle_style = ParagraphStyle(
+        "TSSubtitle", parent=styles["Normal"], fontSize=6.5, leading=8,
+        textColor=colors.HexColor("#475569"),
     )
-    small = styles["Normal"]
+    subhead_style = ParagraphStyle(
+        "TSSubhead", parent=styles["Normal"], textColor=NAVY, fontSize=6,
+        fontName="Helvetica-Bold", leading=8, spaceBefore=1, spaceAfter=1,
+    )
     disclaimer_style = ParagraphStyle(
-        "TSDisclaimer", parent=styles["Normal"], textColor=colors.HexColor("#64748B"), fontSize=6.5,
-    )
-    disclosure_style = ParagraphStyle(
-        "TSDisclosure", parent=styles["Normal"], textColor=colors.HexColor("#334155"), fontSize=7.5,
-        leading=10, spaceAfter=6,
-    )
-    disclosure_heading_style = ParagraphStyle(
-        "TSDisclosureHeading", parent=styles["Heading1"], textColor=NAVY, fontSize=13, spaceAfter=8,
+        "TSDisclaimer", parent=styles["Normal"], textColor=colors.HexColor("#64748B"),
+        fontSize=5.5, leading=7,
     )
 
-    # Computed once, reused by the executive-summary chart, the detail-section equity/drawdown
-    # charts, and the trailing-horizons table.
+    def _subhead(text: str) -> Paragraph:
+        return Paragraph(text, subhead_style)
+
+    # Computed once, reused by the charts and the trailing-horizons table.
     net_equity = (1 + data.net_returns.fillna(0)).cumprod()
 
-    # --- Page 1: Executive Summary --------------------------------------------------------
     n_days = len(data.net_returns)
     if n_days:
         years = max(n_days / 252, 1 / 252)
@@ -327,60 +378,34 @@ def render_pdf(data: TearSheetData) -> bytes:
     else:
         net_ann = "-"
     reg_t_active = data.cost_totals is not None and data.cost_totals.get("reg_t_maintenance_call_days") is not None
-    reg_t_compliant = (
-        "Yes" if reg_t_active and data.cost_totals.get("reg_t_maintenance_call_days", 0) == 0
-        else ("No" if reg_t_active else "N/A (institutional mode)")
-    )
-    headline_rows = [
-        ["Net Sharpe", _num(data.net_metrics.get("sharpe"))],
-        ["Net Return (ann.)", net_ann],
-        ["Max Drawdown (net)", _pct(data.net_metrics.get("max_drawdown"))],
-        ["Margin Mode", str((data.run_params or {}).get("margin_mode", "-")).replace("_", " ").title()],
-        ["Reg T / FINRA 4210 Compliant (this run)", reg_t_compliant],
-        [
-            "After-Tax Return (est.)",
-            _pct(data.tax_summary.get("after_tax_return")) if data.tax_summary else "N/A (no tax model)",
-        ],
-    ]
-    headline_table = Table(headline_rows, colWidths=[2.6 * inch, 2.0 * inch])
-    headline_table.setStyle(
-        TableStyle([
-            ("BACKGROUND", (0, 0), (0, -1), HEADER_GRAY),
-            ("FONTSIZE", (0, 0), (-1, -1), 9.5),
-            ("FONTNAME", (0, 0), (0, -1), "Helvetica-Bold"),
-            ("ALIGN", (1, 0), (1, -1), "RIGHT"),
-            ("GRID", (0, 0), (-1, -1), 0.5, LIGHT_GRID),
-            ("ROWBACKGROUNDS", (1, 0), (1, -1), [colors.white, ZEBRA_GRAY]),
-            ("TOPPADDING", (0, 0), (-1, -1), 5),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
-            ("RIGHTPADDING", (1, 0), (1, -1), 8),
-        ])
-    )
-    exec_chart_png = _equity_curve_png(data, net_equity)
+    reg_t_compliant = _reg_t_verdict(data.cost_totals)
+
+    # --- Band A: header ----------------------------------------------------------------
     elements: list = [
         Paragraph(BRAND_NAME.upper(), kicker_style),
         Paragraph(f"{data.name} — Tear Sheet", title_style),
         Paragraph(
             f"Benchmark: {data.benchmark_label} &nbsp;|&nbsp; Window: {data.start} to {data.end} "
             f"&nbsp;|&nbsp; Generated {date.today()}",
-            small,
+            subtitle_style,
         ),
-        Spacer(1, 10),
-        Paragraph("Executive Summary", section_style),
-        headline_table,
-        Spacer(1, 8),
-        Paragraph("Growth of $1 vs Benchmark", section_style),
-        Image(BytesIO(exec_chart_png), width=7.0 * inch, height=2.2 * inch),
-        Spacer(1, 10),
-        Paragraph(
-            "This is a research/backtesting report, not investment, trading, or tax advice -- "
-            "see full Disclosures on the final page.",
-            disclaimer_style,
-        ),
-        PageBreak(),
+        Spacer(1, 3),
     ]
 
-    # Ex-post stats (net) side by side with gross for a quick cost-drag comparison.
+    # --- Band B: three-column stat band ------------------------------------------------
+    headline_rows = [
+        ["Net Sharpe", _num(data.net_metrics.get("sharpe"))],
+        ["Net Return (ann.)", net_ann],
+        ["Max Drawdown (net)", _pct(data.net_metrics.get("max_drawdown"))],
+        ["Margin Mode", str((data.run_params or {}).get("margin_mode", "-")).replace("_", " ").title()],
+        ["Reg T / FINRA 4210 Compliant", reg_t_compliant],
+        [
+            "After-Tax Return (est.)",
+            _pct(data.tax_summary.get("after_tax_return")) if data.tax_summary else "N/A (no tax model)",
+        ],
+    ]
+    headline_table = _table([["Metric", "Value"]] + headline_rows, [1.75 * inch, 0.70 * inch])
+
     metric_rows = [
         ("Sharpe", data.net_metrics.get("sharpe"), data.gross_metrics.get("sharpe")),
         ("Sortino", data.net_metrics.get("sortino"), data.gross_metrics.get("sortino")),
@@ -393,28 +418,12 @@ def render_pdf(data: TearSheetData) -> bytes:
         ("Jensen's Alpha (ann.)", _pct(data.net_metrics.get("jensens_alpha")), _pct(data.gross_metrics.get("jensens_alpha"))),
         ("M² Alpha", _pct(data.net_metrics.get("m2_alpha")), _pct(data.gross_metrics.get("m2_alpha"))),
     ]
-    table_data = [["Metric", "Net", "Gross"]] + [
+    stats_rows = [["Metric", "Net", "Gross"]] + [
         [label, val if isinstance(val, str) else _num(val), gval if isinstance(gval, str) else _num(gval)]
         for label, val, gval in metric_rows
     ]
-    stats_table = Table(table_data, colWidths=[1.7 * inch, 0.75 * inch, 0.75 * inch])
-    stats_table.setStyle(
-        TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), NAVY),
-            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-            ("FONTSIZE", (0, 0), (-1, -1), 7.5),
-            ("ALIGN", (1, 0), (-1, -1), "RIGHT"),
-            ("GRID", (0, 0), (-1, -1), 0.5, LIGHT_GRID),
-            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, ZEBRA_GRAY]),
-            ("TOPPADDING", (0, 0), (-1, -1), 4),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-            ("RIGHTPADDING", (1, 0), (-1, -1), 8),
-        ])
-    )
+    stats_table = _table(stats_rows, [1.15 * inch, 0.725 * inch, 0.725 * inch])
 
-    # Fund parameters -- what settings actually produced this run (AUM, cost/financing model,
-    # margin mode, leverage caps). Side by side with Ex-Post Analytics, JMTL-fact-sheet style,
-    # rather than leaving a reader to guess what a PDF represents.
     rp = data.run_params or {}
     param_rows = [
         ["AUM", f"${rp.get('aum', 0):,.0f}" if rp else "-"],
@@ -427,74 +436,49 @@ def render_pdf(data: TearSheetData) -> bytes:
         ["Max gross leverage", _num(rp.get("max_gross_leverage"), 2) if rp.get("max_gross_leverage") is not None else "-"],
         ["Min cash floor", _pct(rp.get("min_cash_pct")) if rp else "-"],
     ]
-    params_table = Table([["Fund Parameter", "Value"]] + param_rows, colWidths=[1.9 * inch, 1.3 * inch])
-    params_table.setStyle(
-        TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), HEADER_GRAY),
-            ("FONTSIZE", (0, 0), (-1, -1), 7.5),
-            ("ALIGN", (1, 0), (1, -1), "RIGHT"),
-            ("GRID", (0, 0), (-1, -1), 0.5, LIGHT_GRID),
-            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, ZEBRA_GRAY]),
-            ("TOPPADDING", (0, 0), (-1, -1), 4),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-            ("RIGHTPADDING", (1, 0), (1, -1), 8),
-        ])
-    )
+    params_table = _table([["Fund Parameter", "Value"]] + param_rows, [1.55 * inch, 0.90 * inch])
 
-    fund_row_table = Table(
-        [[params_table, stats_table]], colWidths=[3.35 * inch, 3.35 * inch]
+    # Every inner colWidths sum must equal its outer cell width exactly, or reportlab silently
+    # overflows the row (the bug that previously capped the holdings table at 1.95in).
+    stat_band = Table(
+        [[
+            [_subhead("Headline"), headline_table],
+            [_subhead("Ex-Post (Net / Gross)"), stats_table],
+            [_subhead("Fund Parameters"), params_table],
+        ]],
+        colWidths=[2.45 * inch, 2.60 * inch, 2.45 * inch],
     )
-    fund_row_table.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP")]))
-    elements += [
-        Paragraph("Fund Parameters", section_style),
-        fund_row_table,
-        Spacer(1, 8),
-    ]
+    stat_band.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP")]))
+    elements += [KeepTogether([stat_band]), Spacer(1, 3)]
 
-    # Drawdown chart -- the Growth-of-$1 chart already appeared once on the Executive Summary
-    # page above, no need to repeat it here.
+    # --- Band C: charts side by side ---------------------------------------------------
+    exec_chart_png = _equity_curve_png(data, net_equity)
     drawdown_png_bytes = _drawdown_png(net_equity)
-    elements += [
-        Paragraph("Drawdown", section_style),
-        Image(BytesIO(drawdown_png_bytes), width=7.0 * inch, height=1.65 * inch),
-        Spacer(1, 8),
-    ]
-
-    # Trailing horizons.
-    horizons = trailing_horizon_returns(net_equity)
-    horizon_order = ["1m", "3m", "6m", "ytd", "1y", "3y", "5y", "10y", "si"]
-    horizon_labels = ["1M", "3M", "6M", "YTD", "1Y", "3Y (ann.)", "5Y (ann.)", "10Y (ann.)", "SI (ann.)"]
-    horizon_table = Table(
-        [horizon_labels, [_pct(horizons.get(k)) for k in horizon_order]],
-        colWidths=[0.77 * inch] * 9,
+    chart_band = Table(
+        [[
+            Image(BytesIO(exec_chart_png), width=3.65 * inch, height=1.30 * inch),
+            "",
+            Image(BytesIO(drawdown_png_bytes), width=3.65 * inch, height=1.30 * inch),
+        ]],
+        colWidths=[3.65 * inch, 0.20 * inch, 3.65 * inch],
     )
-    horizon_table.setStyle(
-        TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), HEADER_GRAY),
-            ("FONTSIZE", (0, 0), (-1, -1), 7.5),
-            ("ALIGN", (0, 0), (-1, -1), "CENTER"),
-            ("GRID", (0, 0), (-1, -1), 0.5, LIGHT_GRID),
-            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, ZEBRA_GRAY]),
-            ("TOPPADDING", (0, 0), (-1, -1), 4),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-        ])
-    )
-    elements += [Paragraph("Trailing Performance Horizons", section_style), horizon_table, Spacer(1, 8)]
+    chart_band.setStyle(TableStyle([("TOPPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 0)]))
+    elements += [KeepTogether([chart_band]), Spacer(1, 3)]
 
-    # Monthly returns heatmap and top holdings, side by side (65/35 split) rather than stacked
-    # full-width one after another -- keeps a one-page fact sheet from running long/disjointed.
+    # --- Band D: monthly heatmap | top holdings ----------------------------------------
     heatmap_table = None
     monthly = monthly_returns_table(data.net_returns)
     if monthly:
-        years = sorted(monthly.keys())
+        # Last 12 years on the one-pager; the full history is in the Excel Monthly_Returns tab.
+        years = sorted(monthly.keys())[-12:]
         heatmap_rows = [["Year", *MONTH_NAMES]]
         style_commands = [
             ("BACKGROUND", (0, 0), (-1, 0), HEADER_GRAY),
-            ("FONTSIZE", (0, 0), (-1, -1), 6.5),
+            ("FONTSIZE", (0, 0), (-1, -1), 5.5),
             ("ALIGN", (0, 0), (-1, -1), "CENTER"),
-            ("GRID", (0, 0), (-1, -1), 0.5, LIGHT_GRID),
-            ("TOPPADDING", (0, 0), (-1, -1), 3),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+            ("GRID", (0, 0), (-1, -1), 0.4, LIGHT_GRID),
+            ("TOPPADDING", (0, 0), (-1, -1), 0),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
         ]
         for row_i, year in enumerate(years, start=1):
             row = [year]
@@ -505,82 +489,65 @@ def render_pdf(data: TearSheetData) -> bytes:
                     bg = GREEN_BG if value > 0 else RED_BG
                     style_commands.append(("BACKGROUND", (month_i, row_i), (month_i, row_i), bg))
             heatmap_rows.append(row)
-        heatmap_table = Table(heatmap_rows, colWidths=[0.35 * inch] + [0.365 * inch] * 12)
+        heatmap_table = Table(heatmap_rows, colWidths=[0.40 * inch] + [0.33 * inch] * 12)
         heatmap_table.setStyle(TableStyle(style_commands))
 
     holdings_table = None
     holdings = top_holdings(data.weights_history, n=10)
     if holdings:
         holdings_rows = [["Symbol", "Weight"]] + [[h["symbol"], _pct(h["weight"])] for h in holdings]
-        # Must sum to <= the 1.95in cell `two_up` (below) allots this table's column, or the
-        # table silently overflows its cell and drifts out of alignment with everything beside
-        # it -- confirmed via inspection, this was previously 2.1in (1.2 + 0.9) inside a 1.95in
-        # cell.
-        holdings_table = Table(holdings_rows, colWidths=[1.15 * inch, 0.80 * inch])
-        holdings_table.setStyle(
-            TableStyle([
-                ("BACKGROUND", (0, 0), (-1, 0), HEADER_GRAY),
-                ("FONTSIZE", (0, 0), (-1, -1), 7.5),
-                ("ALIGN", (1, 0), (1, -1), "RIGHT"),
-                ("GRID", (0, 0), (-1, -1), 0.5, LIGHT_GRID),
-                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, ZEBRA_GRAY]),
-                ("TOPPADDING", (0, 0), (-1, -1), 4),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-                ("RIGHTPADDING", (1, 0), (1, -1), 6),
-            ])
-        )
+        holdings_table = _table(holdings_rows, [1.65 * inch, 1.05 * inch])
 
     if heatmap_table is not None or holdings_table is not None:
-        left = [Paragraph("Monthly Returns", section_style)]
+        left = [_subhead("Monthly Returns")]
         if heatmap_table is not None:
             left.append(heatmap_table)
-        right = [Paragraph("Top 10 Holdings", section_style)]
+        right = [_subhead("Top 10 Holdings")]
         if holdings_table is not None:
             right.append(holdings_table)
-        two_up = Table([[left, right]], colWidths=[4.75 * inch, 1.95 * inch])
-        two_up.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP")]))
-        elements += [two_up, Spacer(1, 8)]
+        band_d = Table([[left, right]], colWidths=[4.65 * inch, 2.70 * inch])
+        band_d.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP")]))
+        elements += [KeepTogether([band_d]), Spacer(1, 3)]
 
-    monthly_bar_png_bytes = _monthly_bar_png(monthly) if monthly else None
-    if monthly_bar_png_bytes is not None:
-        elements += [
-            Paragraph("Monthly Returns (Chart)", section_style),
-            Image(BytesIO(monthly_bar_png_bytes), width=7.0 * inch, height=1.65 * inch),
-            Spacer(1, 8),
-        ]
+    # --- Band E: trailing horizons -----------------------------------------------------
+    horizons = trailing_horizon_returns(net_equity)
+    horizon_order = ["1m", "3m", "6m", "ytd", "1y", "3y", "5y", "10y", "si"]
+    horizon_labels = ["1M", "3M", "6M", "YTD", "1Y", "3Y (ann.)", "5Y (ann.)", "10Y (ann.)", "SI (ann.)"]
+    horizon_table = _table(
+        [horizon_labels, [_pct(horizons.get(k)) for k in horizon_order]],
+        [0.83 * inch] * 9,
+        aligns="center",
+    )
+    elements += [KeepTogether([_subhead("Trailing Performance Horizons"), horizon_table]), Spacer(1, 3)]
 
+    # --- Band F: cost strip --------------------------------------------------------------
     if data.cost_totals:
         ct = data.cost_totals
-        cost_rows = [
-            ["Trading (comm. + slippage)", _pct(ct.get("trading_expense_ratio_annualized"))],
-            ["Financing", _pct(ct.get("financing_expense_ratio_annualized"))],
-            ["Short borrow", _pct(ct.get("short_borrow_expense_ratio_annualized"))],
-            ["MER", _pct(ct.get("mer_realized_annualized"))],
-            ["Total expense ratio (ann.)", _pct(ct.get("total_expense_ratio_annualized"))],
-        ]
-        cost_table = Table([["Cost Component", "Annualized"]] + cost_rows, colWidths=[2.6 * inch, 1.4 * inch])
-        cost_table.setStyle(
-            TableStyle([
-                ("BACKGROUND", (0, 0), (-1, 0), HEADER_GRAY),
-                ("FONTSIZE", (0, 0), (-1, -1), 8),
-                ("ALIGN", (1, 0), (1, -1), "RIGHT"),
-                ("GRID", (0, 0), (-1, -1), 0.5, LIGHT_GRID),
-                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, ZEBRA_GRAY]),
-                ("TOPPADDING", (0, 0), (-1, -1), 4),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-                ("RIGHTPADDING", (1, 0), (1, -1), 8),
-            ])
+        cost_band = _table(
+            [
+                ["", "Trading", "Financing", "Short borrow", "MER", "Total expense ratio"],
+                [
+                    "Annualized",
+                    _pct(ct.get("trading_expense_ratio_annualized")),
+                    _pct(ct.get("financing_expense_ratio_annualized")),
+                    _pct(ct.get("short_borrow_expense_ratio_annualized")),
+                    _pct(ct.get("mer_realized_annualized")),
+                    _pct(ct.get("total_expense_ratio_annualized")),
+                ],
+            ],
+            [2.30 * inch] + [1.04 * inch] * 5,
         )
-        elements += [KeepTogether([Paragraph("Cost Waterfall", section_style), cost_table]), Spacer(1, 8)]
+        elements += [KeepTogether([_subhead("Cost & Financing (annualized)"), cost_band]), Spacer(1, 3)]
 
-    if data.cost_totals and data.cost_totals.get("reg_t_maintenance_call_days") is not None and (
-        data.margin_ledger is not None and not data.margin_ledger.empty
-    ):
+    # --- Band G: margin | tax (only when the run produced them) -----------------------------
+    margin_box = None
+    if reg_t_active and data.margin_ledger is not None and not data.margin_ledger.empty:
         ct = data.cost_totals
         last_ledger_row = data.margin_ledger.iloc[-1]
         margin_rows = [
             ["Initial margin violation days", str(int(ct.get("reg_t_initial_violation_days", 0)))],
             ["Margin call days", str(int(ct.get("margin_call_days", 0)))],
+            ["Revolver-absorbed call days", str(max(int(ct.get("margin_call_days", 0)) - int(ct.get("forced_liquidation_days", 0)), 0))],
             ["Forced liquidation days", str(int(ct.get("forced_liquidation_days", 0)))],
             ["Total liquidated (forced)", f"${ct.get('total_liquidated_value', 0.0):,.0f}"],
             ["Revolver draws / paydowns", f"{int(ct.get('revolver_draw_events', 0))} / {int(ct.get('revolver_paydown_events', 0))}"],
@@ -592,56 +559,14 @@ def render_pdf(data: TearSheetData) -> bytes:
             ["Ending maintenance margin required", f"${last_ledger_row.get('maintenance_margin_required', 0.0):,.0f}"],
             ["Ending buying power", f"${last_ledger_row.get('buying_power', 0.0):,.0f}"],
         ]
-        margin_table = Table([["Reg T Margin & Financing", ""]] + margin_rows, colWidths=[2.6 * inch, 1.4 * inch])
-        margin_table.setStyle(
-            TableStyle([
-                ("BACKGROUND", (0, 0), (-1, 0), HEADER_GRAY),
-                ("FONTSIZE", (0, 0), (-1, -1), 8),
-                ("ALIGN", (1, 0), (1, -1), "RIGHT"),
-                ("GRID", (0, 0), (-1, -1), 0.5, LIGHT_GRID),
-                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, ZEBRA_GRAY]),
-                ("TOPPADDING", (0, 0), (-1, -1), 4),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-                ("RIGHTPADDING", (1, 0), (1, -1), 8),
-            ])
+        margin_table = _table(
+            [["Reg T Margin & Financing", ""]] + margin_rows,
+            [2.30 * inch, 1.55 * inch],
+            font=5.5,
         )
-        elements += [
-            KeepTogether([Paragraph("Margin & Financing (Reg T)", section_style), margin_table]),
-            Spacer(1, 8),
-        ]
+        margin_box = [_subhead("Margin & Financing (Reg T)"), margin_table]
 
-        liquidation_events = [e for e in data.margin_events if e.get("type") == "forced_liquidation"][:15]
-        if liquidation_events:
-            event_rows = [
-                [str(e["date"].date()) if hasattr(e["date"], "date") else str(e["date"]),
-                 f"{e.get('reduced_fraction', 0.0) * 100:.1f}%",
-                 f"${e.get('liquidated_dollars', 0.0):,.0f}"]
-                for e in liquidation_events
-            ]
-            event_table = Table(
-                [["Date", "Reduced by", "Liquidated"]] + event_rows,
-                colWidths=[1.3 * inch, 1.0 * inch, 1.3 * inch],
-            )
-            event_table.setStyle(
-                TableStyle([
-                    ("BACKGROUND", (0, 0), (-1, 0), HEADER_GRAY),
-                    ("FONTSIZE", (0, 0), (-1, -1), 7),
-                    ("ALIGN", (1, 0), (-1, -1), "RIGHT"),
-                    ("GRID", (0, 0), (-1, -1), 0.5, LIGHT_GRID),
-                    ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, ZEBRA_GRAY]),
-                    ("TOPPADDING", (0, 0), (-1, -1), 4),
-                    ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-                    ("RIGHTPADDING", (1, 0), (-1, -1), 8),
-                ])
-            )
-            note = "(most recent 15 shown)" if len(
-                [e for e in data.margin_events if e.get("type") == "forced_liquidation"]
-            ) > 15 else ""
-            elements += [
-                KeepTogether([Paragraph(f"Forced Liquidation Events {note}", section_style), event_table]),
-                Spacer(1, 8),
-            ]
-
+    tax_box = None
     if data.tax_summary:
         ts = data.tax_summary
         n_short_lots = sum(1 for rg in data.realized_gains if rg.get("term") == "short")
@@ -658,24 +583,30 @@ def render_pdf(data: TearSheetData) -> bytes:
             ["Estimated tax owed", f"${ts.get('tax_owed', 0.0):,.0f}"],
             ["After-tax return", _pct(ts.get("after_tax_return"))],
         ]
-        tax_table = Table([["Tax Summary (US federal, estimated)", ""]] + tax_rows, colWidths=[2.6 * inch, 1.4 * inch])
-        tax_table.setStyle(
-            TableStyle([
-                ("BACKGROUND", (0, 0), (-1, 0), HEADER_GRAY),
-                ("FONTSIZE", (0, 0), (-1, -1), 8),
-                ("ALIGN", (1, 0), (1, -1), "RIGHT"),
-                ("GRID", (0, 0), (-1, -1), 0.5, LIGHT_GRID),
-                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, ZEBRA_GRAY]),
-                ("TOPPADDING", (0, 0), (-1, -1), 4),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-                ("RIGHTPADDING", (1, 0), (1, -1), 8),
-            ])
+        tax_table = _table(
+            [["Tax Summary (US federal, estimated)", ""]] + tax_rows,
+            [1.95 * inch, 1.50 * inch],
+            font=5.5,
         )
-        elements += [KeepTogether([Paragraph("Tax Summary", section_style), tax_table]), Spacer(1, 8)]
+        tax_box = [_subhead("Tax Summary"), tax_table]
 
-    # --- Final page: Disclosures ----------------------------------------------------------
-    elements += [PageBreak(), Paragraph("Disclosures", disclosure_heading_style)]
-    elements += [Paragraph(p, disclosure_style) for p in DISCLOSURES_TEXT]
+    if margin_box is not None or tax_box is not None:
+        band_g = Table(
+            [[margin_box if margin_box is not None else "", "", tax_box if tax_box is not None else ""]],
+            colWidths=[3.85 * inch, 0.20 * inch, 3.45 * inch],
+        )
+        band_g.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP")]))
+        elements += [KeepTogether([band_g]), Spacer(1, 3)]
+
+    # --- Band H: disclaimer pointer ---------------------------------------------------------
+    elements += [
+        Spacer(1, 2),
+        Paragraph(
+            "This is a research/backtesting report, not investment, trading, or tax advice. "
+            "Full disclosures and all detail data: see the companion Excel workbook.",
+            disclaimer_style,
+        ),
+    ]
 
     doc.build(elements, onFirstPage=_draw_footer, onLaterPages=_draw_footer)
     return buf.getvalue()
@@ -734,6 +665,9 @@ def render_excel(data: TearSheetData) -> bytes:
 
     contributions = daily_contribution(data.weights_history, data.bars_by_symbol)
     monthly_attribution = contributions.resample("ME").sum() if not contributions.empty else contributions
+    # Year x month matrix matching the PDF heatmap -- a different number from `monthly_attribution`
+    # (per-symbol contribution sums vs. plain net-return months), so both belong in the workbook.
+    monthly_returns_matrix = monthly_returns_table(data.net_returns)
 
     holdings_df = pd.DataFrame(top_holdings(data.weights_history, n=10))
     sector_df = (
@@ -772,11 +706,7 @@ def render_excel(data: TearSheetData) -> bytes:
         net_ann = float(net_equity.iloc[-1]) ** (1 / years) - 1.0
     else:
         net_ann = None
-    reg_t_active = data.cost_totals is not None and data.cost_totals.get("reg_t_maintenance_call_days") is not None
-    reg_t_compliant = (
-        "Yes" if reg_t_active and data.cost_totals.get("reg_t_maintenance_call_days", 0) == 0
-        else ("No" if reg_t_active else "N/A (institutional mode)")
-    )
+    reg_t_compliant = _reg_t_verdict(data.cost_totals)
     executive_summary_df = pd.DataFrame(
         {
             "Metric": [
@@ -798,6 +728,38 @@ def render_excel(data: TearSheetData) -> bytes:
         disclosures_df.to_excel(writer, sheet_name="Disclosures", index=False)
         executive_summary_df.to_excel(writer, sheet_name="Executive_Summary", index=False)
         run_params.to_excel(writer, sheet_name="Run_Parameters", index=False)
+        if data.cost_totals:
+            # Everything the PDF cost strip and margin band show, as one Parameter/Value sheet
+            # (annualized ratios, dollar totals, and the Reg T diagnostics).
+            ct = data.cost_totals
+            cost_summary_df = pd.DataFrame({
+                "Cost": [
+                    "Trading expense ratio (ann.)", "Financing expense ratio (ann.)",
+                    "Short borrow expense ratio (ann.)", "MER realized (ann.)",
+                    "Total expense ratio (ann.)",
+                    "Total trading cost ($)", "Total financing ($)", "Total short borrow ($)",
+                    "Total MER ($)",
+                    "Reg T initial violation days", "Margin call days", "Forced liquidation days",
+                    "Total liquidated value ($)", "Revolver draw events", "Revolver paydown events",
+                    "Total interest accrued ($)", "Ending margin debit balance ($)",
+                    "Ending revolver balance ($)",
+                ],
+                "Value": [
+                    ct.get("trading_expense_ratio_annualized"),
+                    ct.get("financing_expense_ratio_annualized"),
+                    ct.get("short_borrow_expense_ratio_annualized"),
+                    ct.get("mer_realized_annualized"),
+                    ct.get("total_expense_ratio_annualized"),
+                    (ct.get("total_commission", 0.0) or 0.0) + (ct.get("total_slippage", 0.0) or 0.0),
+                    ct.get("total_financing"), ct.get("total_short_borrow"), ct.get("total_mer"),
+                    ct.get("reg_t_initial_violation_days"), ct.get("margin_call_days"),
+                    ct.get("forced_liquidation_days"), ct.get("total_liquidated_value"),
+                    ct.get("revolver_draw_events"), ct.get("revolver_paydown_events"),
+                    ct.get("total_interest_accrued"), ct.get("ending_margin_debit_balance"),
+                    ct.get("ending_revolver_balance"),
+                ],
+            })
+            cost_summary_df.to_excel(writer, sheet_name="Cost_Summary", index=False)
         ex_post.to_excel(writer, sheet_name="ExPost_Analytics", index=False)
         daily_series.to_excel(writer, sheet_name="Daily_Series")
         if not data.weights_history.empty:
@@ -805,6 +767,11 @@ def render_excel(data: TearSheetData) -> bytes:
         if not contributions.empty:
             contributions.to_excel(writer, sheet_name="Daily_Return_Contributions")
             monthly_attribution.to_excel(writer, sheet_name="Monthly_Attribution")
+        if monthly_returns_matrix:
+            monthly_returns_df = pd.DataFrame(monthly_returns_matrix).T
+            monthly_returns_df.columns = [MONTH_NAMES[int(c) - 1] for c in monthly_returns_df.columns]
+            monthly_returns_df.index.name = "Year"
+            monthly_returns_df.to_excel(writer, sheet_name="Monthly_Returns")
         if not holdings_df.empty:
             holdings_df.to_excel(writer, sheet_name="Top_Holdings", index=False)
         if not sector_df.empty:
@@ -832,7 +799,7 @@ def render_excel(data: TearSheetData) -> bytes:
         header_font = Font(color="FFFFFF", bold=True)
         date_indexed_sheets = {
             "Daily_Series", "Historical_Asset_Weights", "Daily_Return_Contributions",
-            "Monthly_Attribution", "Sector_Attribution", "Margin_Ledger",
+            "Monthly_Attribution", "Monthly_Returns", "Sector_Attribution", "Margin_Ledger",
         }
         for name, sheet in writer.sheets.items():
             for col_cells in sheet.columns:
@@ -859,7 +826,17 @@ def render_excel(data: TearSheetData) -> bytes:
             "MER (annual)": "0.00%", "Financing base rate": "0.00%", "Financing spread": "0.00%",
             "Max gross leverage": "0.00", "Min cash floor": "0.00%", "AUM": "$#,##0",
         }, value_column="Value", key_column="Parameter")
-        _apply_column_number_format(writer.sheets["ExPost_Analytics"], ex_post, {"Gross": "0.00", "Net": "0.00"})
+        _apply_row_number_format(writer.sheets["ExPost_Analytics"], ex_post, ("Gross", "Net"))
+        if data.cost_totals:
+            _apply_number_format(writer.sheets["Cost_Summary"], cost_summary_df, {
+                "Trading expense ratio (ann.)": "0.00%", "Financing expense ratio (ann.)": "0.00%",
+                "Short borrow expense ratio (ann.)": "0.00%", "MER realized (ann.)": "0.00%",
+                "Total expense ratio (ann.)": "0.00%",
+                "Total trading cost ($)": "$#,##0", "Total financing ($)": "$#,##0",
+                "Total short borrow ($)": "$#,##0", "Total MER ($)": "$#,##0",
+                "Total liquidated value ($)": "$#,##0", "Total interest accrued ($)": "$#,##0",
+                "Ending margin debit balance ($)": "$#,##0", "Ending revolver balance ($)": "$#,##0",
+            }, value_column="Value", key_column="Cost")
         _apply_number_format(writer.sheets["Executive_Summary"], executive_summary_df, {
             "Net Sharpe": "0.00", "Net Return (ann.)": "0.00%", "Max Drawdown (net)": "0.00%",
         }, value_column="Value", key_column="Metric")
@@ -915,6 +892,44 @@ def render_excel(data: TearSheetData) -> bytes:
                 writer.sheets["Margin_Ledger"], data.margin_ledger,
                 {c: "$#,##0" for c in data.margin_ledger.columns}, has_index=True,
             )
+        if monthly_returns_matrix:
+            _apply_column_number_format(
+                writer.sheets["Monthly_Returns"], monthly_returns_df,
+                {c: "0.00%" for c in monthly_returns_df.columns}, has_index=True,
+            )
+            mr_sheet = writer.sheets["Monthly_Returns"]
+            n_data_rows = len(monthly_returns_df)
+            if n_data_rows > 0:
+                mr_rule = ColorScaleRule(
+                    start_type="min", start_color="FDE8E8",
+                    mid_type="num", mid_value=0, mid_color="FFFFFF",
+                    end_type="max", end_color="DEF7EC",
+                )
+                mr_sheet.conditional_formatting.add(f"B2:M{n_data_rows + 1}", mr_rule)
+        if not sector_df.empty:
+            # Sector_Attribution columns are all return-fraction splits (allocation/selection/
+            # contribution) -- a weight-looking decimal like 0.0123 should read 1.23%.
+            _apply_column_number_format(
+                writer.sheets["Sector_Attribution"], sector_df,
+                {c: "0.00%" for c in sector_df.columns}, has_index=True,
+            )
+        if data.margin_events:
+            events_sheet = writer.sheets["Margin_Events"]
+            if "reduced_fraction" in events_df.columns:
+                _apply_column_number_format(events_sheet, events_df, {"reduced_fraction": "0.0%"})
+            for col in ("liquidated_dollars", "amount"):
+                if col in events_df.columns:
+                    _apply_column_number_format(events_sheet, events_df, {col: "$#,##0"})
+
+        # Autofilters on every row-data sheet so long detail tables are filterable.
+        for name in (
+            "Daily_Series", "Historical_Asset_Weights", "Daily_Return_Contributions",
+            "Monthly_Attribution", "Monthly_Returns", "Top_Holdings", "Sector_Attribution",
+            "Liquidity", "Factor_Correlations", "Margin_Ledger", "Margin_Events",
+            "Realized_Gains", "Trade_Blotter",
+        ):
+            if name in writer.sheets:
+                writer.sheets[name].auto_filter.ref = writer.sheets[name].dimensions
 
         # Native embedded line chart for the equity curve, mirroring the PDF's chart instead of
         # leaving Excel with numbers only.
@@ -932,7 +947,7 @@ def render_excel(data: TearSheetData) -> bytes:
             data_ref = Reference(daily_sheet, min_col=col_idx, min_row=1, max_row=n_rows)
             chart.add_data(data_ref, titles_from_data=True)
         chart.set_categories(cats)
-        daily_sheet.add_chart(chart, "I2")
+        daily_sheet.add_chart(chart, "K2")
 
         # Color-scale conditional formatting on Monthly_Attribution, mirroring the PDF heatmap's
         # green/red logic (unstyled in Excel before this).
@@ -950,6 +965,28 @@ def render_excel(data: TearSheetData) -> bytes:
                 attr_sheet.conditional_formatting.add(f"B2:{last_col_letter}{n_data_rows + 1}", rule)
 
     return buf.getvalue()
+
+
+def _apply_row_number_format(
+    sheet,
+    df: pd.DataFrame,
+    value_columns: tuple[str, ...],
+    key_column: str = "Metric",
+    formats: dict[str, str] | None = None,
+) -> None:
+    """Per-row number format across `value_columns`, keyed by the row's `key_column` label --
+    used for ExPost_Analytics, where the same Gross/Net columns mix ratios, return fractions,
+    and a day count (a column-wide format can't express that mix).
+
+    Note: this touches one cell per (row, value column) pair -- cheap here (ExPost has ~25
+    rows), unlike the wide weights sheets that use `_apply_column_number_format`."""
+    if formats is None:
+        formats = EXPOST_NUMBER_FORMATS
+    for row_i, key in enumerate(df[key_column], start=2):
+        fmt = formats.get(key, "0.00")
+        for col_name in value_columns:
+            col_idx = list(df.columns).index(col_name) + 1
+            sheet.cell(row=row_i, column=col_idx).number_format = fmt
 
 
 def _apply_number_format(sheet, df: pd.DataFrame, formats: dict[str, str], value_column: str, key_column: str) -> None:

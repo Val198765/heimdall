@@ -44,7 +44,7 @@ class SleeveSpec:
 
 
 def _run_one_sleeve_in_process(
-    args: tuple[str, str, list[str] | None, str | None, int, bool, str, date, date, str, bool, TaxModel | None],
+    args: tuple[str, str, list[str] | None, str | None, int, bool, str, date, date, str, bool, TaxModel | None, float | None],
 ) -> tuple[str, BacktestResult, pd.Series, object, object, tuple, tuple]:
     """Top-level (picklable-by-reference) worker for the parallel path below. Runs in a fresh
     process, so it imports its own `default_feed` rather than receiving the caller's `feed`
@@ -53,7 +53,7 @@ def _run_one_sleeve_in_process(
     `compute_sleeve_returns`'s `parallel` docstring), never an arbitrary injected feed."""
     (
         name, code, symbols, universe_index, lookback_days, enforce_membership_eligibility,
-        benchmark_symbol, start, end, rebalance_frequency, whole_shares, tax_model,
+        benchmark_symbol, start, end, rebalance_frequency, whole_shares, tax_model, share_aum,
     ) = args
     from app.data.default_feed import default_feed  # fresh DuckDB connection for this process
 
@@ -77,6 +77,7 @@ def _run_one_sleeve_in_process(
         enforce_membership_eligibility=enforce_membership_eligibility,
         whole_shares=whole_shares,
         tax_model=tax_model,
+        share_aum=share_aum,
     )
     data_key = universe_data_key(symbols, universe_index, start, end, effective_lookback)
     bench_key = ("benchmark", benchmark_symbol, start, end)
@@ -96,12 +97,14 @@ def _compute_sleeve_returns_parallel(
     data_cache: dict,
     whole_shares: bool = False,
     tax_model: TaxModel | None = None,
+    sleeve_aums: dict[str, float] | None = None,
 ) -> tuple[dict[str, BacktestResult], pd.Series]:
     args_list = [
         (
             s.name, s.code, s.symbols, s.universe_index, s.lookback_days,
             s.enforce_membership_eligibility, benchmark_symbol, start, end, rebalance_frequency,
             whole_shares, tax_model,
+            sleeve_aums.get(s.name) if sleeve_aums else None,
         )
         for s in sleeves
     ]
@@ -153,6 +156,7 @@ def compute_sleeve_returns(
     parallel: bool = False,
     whole_shares: bool = False,
     tax_model: TaxModel | None = None,
+    sleeve_aums: dict[str, float] | None = None,
 ) -> tuple[dict[str, BacktestResult], pd.Series]:
     """Returns ({sleeve_name: BacktestResult}, benchmark_daily_returns), all aligned to the
     same date index. Each sleeve is run gross of costs — the caller applies the cost model
@@ -163,10 +167,14 @@ def compute_sleeve_returns(
     `whole_shares`/`tax_model` (both default off, same as `BacktestEngine.run` itself): applied
     identically to every sleeve so the fund-level caller can aggregate each sleeve's own
     `result.realized_gains`/`result.tax_summary` afterward -- see
-    `api/portfolio.py`/`api/risk.py`'s tax-summary aggregation. Each sleeve's whole-share walk
-    still uses `CostModel().aum` (the engine's own default), not that sleeve's actual capital
-    allocation -- consistent with how sleeves already compute gross-of-cost returns before the
-    caller applies real capital/leverage at the blend level.
+    `api/portfolio.py`/`api/risk.py`'s tax-summary aggregation.
+
+    `sleeve_aums` (optional): `{sleeve_name: capital}` -- each sleeve's whole-share walk then
+    runs at its own allocated capital instead of every sleeve defaulting to `CostModel().aum`
+    ($10M). Without it (or for a sleeve missing from the dict), the engine's default applies.
+    The fund-level caller computes these as `abs(sleeve_weight) * fund_aum` -- the same capital
+    slice `blend_sleeve_margin_ledgers` already uses -- so whole-share tax dollar figures are
+    anchored to the capital each sleeve actually trades.
 
     `progress_cb(completed, total)`, when supplied, is called once per sleeve as it finishes --
     coarser granularity than the per-day progress the engine itself reports during a single
@@ -203,7 +211,7 @@ def compute_sleeve_returns(
     if parallel and len(sleeves) > 1 and feed is _default_feed:
         return _compute_sleeve_returns_parallel(
             sleeves, benchmark_symbol, start, end, rebalance_frequency, progress_cb, data_cache,
-            whole_shares=whole_shares, tax_model=tax_model,
+            whole_shares=whole_shares, tax_model=tax_model, sleeve_aums=sleeve_aums,
         )
 
     engine = BacktestEngine(feed)
@@ -236,6 +244,7 @@ def compute_sleeve_returns(
                 enforce_membership_eligibility=sleeve.enforce_membership_eligibility,
                 whole_shares=whole_shares,
                 tax_model=tax_model,
+                share_aum=(sleeve_aums.get(sleeve.name) if sleeve_aums else None),
             )
         except StrategyRunError as exc:
             raise StrategyRunError(f"[{sleeve.name}] {exc}") from exc

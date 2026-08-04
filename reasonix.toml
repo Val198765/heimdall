@@ -1,0 +1,67 @@
+# Project-level Reasonix configuration.
+# Overrides the global config for THIS workspace only.
+# Enforced automatically by the tool gate at runtime — independent of model reasoning.
+# Precedence: deny > ask > allow > fallback. "deny" is hard-blocked in EVERY approval mode (incl. YOLO).
+
+[permissions]
+mode = "ask"   # writer fallback: anything not matched below still asks
+
+# ── Git / GitHub actions that REQUIRE user approval (forced "ask" prompt) ──
+# Matches the spirit of .claude/settings.json but covers all git/gh write & remote ops.
+ask = [
+  "Bash(git add*)",
+  "Bash(git commit*)",
+  "Bash(git push*)",
+  "Bash(git pull*)",
+  "Bash(git fetch*)",
+  "Bash(git clone*)",
+  "Bash(git init*)",
+  "Bash(git rebase*)",
+  "Bash(git merge*)",
+  "Bash(git cherry-pick*)",
+  "Bash(git revert*)",
+  "Bash(git checkout*)",
+  "Bash(git switch*)",
+  "Bash(git branch*)",
+  "Bash(git stash*)",
+  "Bash(git tag*)",
+  "Bash(git reset*)",
+  "Bash(git restore*)",
+  "Bash(git remote*)",
+  "Bash(git submodule*)",
+  "Bash(git am*)",
+  "Bash(git apply*)",
+  "Bash(gh *)",   # EVERY gh function requires approval
+]
+
+# ── Destructive operations: AUTOMATICALLY BLOCKED in every mode. ──
+# The agent cannot run these; the user must execute them manually.
+deny = [
+  "Bash(git reset --hard*)",
+  "Bash(git clean*)",
+  "Bash(git checkout -- *)",        # discards working-tree changes
+  "Bash(git restore .*)",           # discards all working-tree changes
+  "Bash(git restore :/*)",
+  "Bash(git restore --worktree*)",
+  "Bash(git branch -d*)",           # delete branch (also covers --delete)
+  "Bash(git branch -D*)",           # force-delete branch
+  "Bash(git tag -d*)",              # delete tag
+  "Bash(git push --delete*)",       # delete remote branch/tag
+  "Bash(git push -f*)",
+  "Bash(git push --force*)",
+  "Bash(git push* --delete*)",      # delete with remote in between
+  "Bash(git push* -f*)",            # force push with remote in between
+  "Bash(git push* --force*)",
+  "Bash(git stash drop*)",
+  "Bash(git stash clear*)",
+  "Bash(git rm*)",                  # remove files from repo
+  "Bash(git remote remove*)",
+  "Bash(git remote rm*)",
+  "Bash(git rebase --abort*)",      # discards rebase state
+  "Bash(git merge --abort*)",       # discards merge state
+  "Bash(git filter-branch*)",       # rewrites history
+  "Bash(gh repo delete*)",
+  "Bash(gh release delete*)",
+  "Bash(gh branch delete*)",
+  "Bash(rm -rf*)",                  # general destructive file removal
+]

@@ -55,14 +55,35 @@ def compute_ex_post_performance(
             ),
         )
 
+    # Append-only store: many snapshots can share a day (intraday polls are all kept). Pick the
+    # day's authoritative value -- the day's `final` snapshot when one is marked, else the last
+    # snapshot of the day -- then collapse to one NAV per day, and count *days*, not rows.
+    by_day: dict[str, NavSnapshot] = {}
+    for h in history:
+        existing = by_day.get(h.date)
+        if existing is None or h.final or not existing.final:
+            by_day[h.date] = h
+    days = [by_day[d] for d in sorted(by_day)]
+    if len(days) < MIN_OBSERVATIONS + 1:
+        return ExPostPerformanceResult(
+            ok=False,
+            n_days=len(days),
+            tracking_since=days[0].date if days else None,
+            error=(
+                f"Only {len(days)} day(s) of NAV history recorded so far -- need at least "
+                f"{MIN_OBSERVATIONS + 1} (tracking started {days[0].date if days else 'today'}; "
+                "there is no way to backfill history from before tracking began)."
+            ),
+        )
+
     nav = pd.Series(
-        {h.date: h.net_liquidation for h in history}, dtype=float
+        {h.date: h.net_liquidation for h in days}, dtype=float
     ).sort_index()
     nav.index = pd.to_datetime(nav.index)
     portfolio_returns = nav.pct_change(fill_method=None).dropna()
 
-    start = date.fromisoformat(history[0].date)
-    end = date.fromisoformat(history[-1].date)
+    start = date.fromisoformat(days[0].date)
+    end = date.fromisoformat(days[-1].date)
     bench_bars = feed.get_eod_bars(benchmark_symbol, start, end)
     if bench_bars is None or bench_bars.empty:
         return ExPostPerformanceResult(
@@ -76,9 +97,9 @@ def compute_ex_post_performance(
     common_index = portfolio_returns.index.intersection(benchmark_returns.index)
     portfolio_returns = portfolio_returns.reindex(common_index)
     benchmark_returns = benchmark_returns.reindex(common_index)
-    if len(common_index) < MIN_OBSERVATIONS:
+    if len(days) < MIN_OBSERVATIONS:
         return ExPostPerformanceResult(
-            ok=False, n_days=len(history), tracking_since=history[0].date,
+            ok=False, n_days=len(days), tracking_since=days[0].date,
             error="Not enough overlapping trading days between NAV history and benchmark data yet.",
         )
 
@@ -94,5 +115,5 @@ def compute_ex_post_performance(
     metrics = Metrics(**compute_metrics(portfolio_returns, benchmark_returns, risk_free))
 
     return ExPostPerformanceResult(
-        ok=True, tracking_since=history[0].date, n_days=len(history), series=series, metrics=metrics,
+        ok=True, tracking_since=days[0].date, n_days=len(days), series=series, metrics=metrics,
     )

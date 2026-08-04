@@ -15,13 +15,20 @@ engine, not the default.
 from __future__ import annotations
 
 import json
+import threading
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
 from pydantic import BaseModel
 
+from app.core.atomic_store import write_text_atomic
+
 BLOTTER_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "blotter.json"
+
+# Serializes read-modify-write cycles so two concurrent submissions can't lose an entry
+# (a compliance log must not silently drop a recorded submission).
+_lock = threading.Lock()
 
 
 class BlotterTrade(BaseModel):
@@ -30,6 +37,14 @@ class BlotterTrade(BaseModel):
     quantity: float
     price: float
     market_value: float
+    # Order-level audit trail straight from the broker (IBKR): the actual order id, its last
+    # status, the filled quantity, and the average fill price. Populated on live submissions;
+    # None when the broker returned nothing usable (e.g. the order was rejected before
+    # assignment) -- the sizing fields above always carry the *intended* trade.
+    order_id: int | None = None
+    order_status: str | None = None
+    filled: float | None = None
+    avg_fill_price: float | None = None
 
 
 class BlotterEntry(BaseModel):
@@ -40,6 +55,12 @@ class BlotterEntry(BaseModel):
     target_weights: dict[str, float]
     trades: list[BlotterTrade]
     net_liquidation: float  # NAV at the moment of decision -- "nav_at_decision"
+    # Monotonic sequence across the whole blotter (1, 2, 3, ...), assigned under the write lock
+    # at append time -- entries have a stable total order even if two submissions race.
+    seq: int | None = None
+    # Idempotency key: the caller sends the same key when retrying the same submission, and the
+    # store skips recording a duplicate entry (a retried HTTP request must not double-log).
+    submission_key: str | None = None
 
 
 def load_blotter() -> list[BlotterEntry]:
@@ -55,20 +76,30 @@ def record_entry(
     target_weights: dict[str, float],
     trades: list[BlotterTrade],
     net_liquidation: float,
-) -> BlotterEntry:
+    submission_key: str | None = None,
+) -> BlotterEntry | None:
     """Appends one entry -- never updates or removes an existing one, unlike
-    `nav_history_store.record_snapshot`'s upsert-by-day (a blotter is a log, not a snapshot)."""
-    entry = BlotterEntry(
-        id=uuid.uuid4().hex,
-        timestamp=datetime.now(UTC).isoformat(),
-        portfolio_id=portfolio_id,
-        portfolio_name=portfolio_name,
-        target_weights=target_weights,
-        trades=trades,
-        net_liquidation=net_liquidation,
-    )
-    entries = load_blotter()
-    entries.append(entry)
-    BLOTTER_PATH.parent.mkdir(parents=True, exist_ok=True)
-    BLOTTER_PATH.write_text(json.dumps([e.model_dump() for e in entries], indent=2))
+    `nav_history_store.record_snapshot`'s upsert-by-day (a blotter is a log, not a snapshot).
+
+    `submission_key`, when provided, dedupes: if an entry with the same key already exists this
+    returns `None` and writes nothing -- a retried submission (same key) must not double-log.
+    Returns the recorded entry, or `None` when deduped.
+    """
+    with _lock:
+        entries = load_blotter()
+        if submission_key and any(e.submission_key == submission_key for e in entries):
+            return None  # already recorded -- idempotent retry
+        entry = BlotterEntry(
+            id=uuid.uuid4().hex,
+            timestamp=datetime.now(UTC).isoformat(),
+            portfolio_id=portfolio_id,
+            portfolio_name=portfolio_name,
+            target_weights=target_weights,
+            trades=trades,
+            net_liquidation=net_liquidation,
+            seq=len(entries) + 1,
+            submission_key=submission_key,
+        )
+        entries.append(entry)
+        write_text_atomic(BLOTTER_PATH, json.dumps([e.model_dump() for e in entries], indent=2))
     return entry

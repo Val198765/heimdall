@@ -17,6 +17,7 @@ behind its defaults.
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -100,6 +101,16 @@ class BacktestResult:
     # -- see engine/tax_lots.py and analytics/taxes.py).
     tax_summary: dict | None = None
     realized_gains: list = field(default_factory=list)
+    # Per-sleeve wash-sale purchase/short-open stream (`{symbol, date, quantity, id, side}`)
+    # -- exposed so a multi-sleeve caller can re-run wash-sale detection at the fund level
+    # (wash rules are taxpayer-level: a loss in one sleeve + same-symbol repurchase in another
+    # sleeve within 30 days is still a wash; per-sleeve tracking can't see that).
+    tax_purchases: list = field(default_factory=list)
+    # The capital (AUM) this run's whole-share walk was anchored to (`share_aum` param of
+    # `BacktestEngine.run`). Lets a multi-sleeve caller rescale each sleeve's realized-gain
+    # dollars to that sleeve's actual capital slice after the fact (the optimizer solves its
+    # sleeve weights only after the sleeve runs, so it can't pass the right capital up front).
+    share_aum_used: float | None = None
 
 
 def _members_on(membership_frame: pd.DataFrame, as_of: pd.Timestamp) -> list[str]:
@@ -171,6 +182,7 @@ class BacktestEngine:
         progress_cb: Callable[[int, int], None] | None = None,
         max_execution_seconds: float | None = DEFAULT_MAX_EXECUTION_SECONDS,
         tax_model: TaxModel | None = None,
+        share_aum: float | None = None,
     ) -> BacktestResult:
         """Runs `strategy` over [start, end], asking it for new weights on each rebalance day
         per `rebalance_frequency` ("daily" | "weekly" | "monthly" -- see
@@ -301,7 +313,10 @@ class BacktestEngine:
         # `close` is CAPITAL-adjusted (splits folded in, dividends NOT reinvested into it — see
         # app/data/norgate_feed.py) so a plain pct_change would silently drop dividend income.
         # Total return per day = (price change + any cash dividend paid that day) / prior close.
-        period_returns = (close_df.diff() + dividend_df) / close_df.shift(1)
+        # A zero/absent prior close yields +/-Inf, which (unlike NaN) survives `.fillna(0.0)`
+        # downstream and poisons every metric via cumprod -- treat those days as 0-return days,
+        # the same convention the `fillna(0.0)` on `aligned_returns` uses for missing bars.
+        period_returns = ((close_df.diff() + dividend_df) / close_df.shift(1)).replace([math.inf, -math.inf], 0.0)
 
         # One vectorized searchsorted per symbol instead of one `.loc[:day]` label lookup per
         # symbol per day -- see `precompute_slice_positions` for why this matters at scale.
@@ -358,6 +373,14 @@ class BacktestEngine:
 
                 snapshot = MarketSnapshot(as_of=signal_day.date(), bars=snapshot_bars)
                 weights = strategy.on_rebalance(snapshot)
+                for _sym, _w in weights.items():
+                    if not isinstance(_w, (int, float)) or not math.isfinite(_w):
+                        raise ValueError(
+                            f"Strategy returned a non-finite weight for {_sym} on "
+                            f"{signal_day.date()}: {_w!r}. Weights must be finite numbers "
+                            f"(use 0.0 for 'no position') -- an inf/nan weight would silently "
+                            f"poison the backtest's returns and every metric derived from them."
+                        )
 
                 if enforce_membership_eligibility and universe_index is not None:
                     current_members_set = set(current_members)
@@ -454,7 +477,11 @@ class BacktestEngine:
                 trading_days_for_run[i]: trading_days_for_run[i + 1]
                 for i in range(len(trading_days_for_run) - 2)
             }
-            share_aum = cost_model.aum if cost_model is not None else CostModel().aum
+            share_aum = (
+                share_aum
+                if share_aum is not None
+                else (cost_model.aum if cost_model is not None else CostModel().aum)
+            )
             tax_tracker = (
                 TaxLotTracker() if tax_model is not None and tax_model.enabled else None
             )
@@ -488,6 +515,7 @@ class BacktestEngine:
         )
         benchmark_returns = (
             ((benchmark_bars["close"].diff() + benchmark_dividend) / benchmark_bars["close"].shift(1))
+            .replace([math.inf, -math.inf], 0.0)  # same 0-return convention as `period_returns`
             .reindex(gross_series.index)
             .sort_index()
         )
@@ -516,11 +544,19 @@ class BacktestEngine:
                 d["open_date"] = str(pd.Timestamp(d["open_date"]).date())
                 d["close_date"] = str(pd.Timestamp(d["close_date"]).date())
                 realized_gains_out.append(d)
+            tax_purchases_out = [
+                {"symbol": s, "date": str(pd.Timestamp(d).date()), "quantity": q, "id": pid, "side": "long"}
+                for s, d, q, pid in tax_tracker._purchases
+            ] + [
+                {"symbol": s, "date": str(pd.Timestamp(d).date()), "quantity": q, "id": pid, "side": "short"}
+                for s, d, q, pid in tax_tracker._short_opens
+            ]
             return dict(
                 tax_summary=compute_tax_summary(
                     tax_tracker.realized, tax_tracker.dividend_income, tax_model, share_aum, ending_nav
                 ),
                 realized_gains=realized_gains_out,
+                tax_purchases=tax_purchases_out,
             )
 
         def _fills_out(cm: CostModel | None) -> list[Fill]:

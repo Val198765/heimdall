@@ -37,3 +37,6 @@ installers/
 Thumbs.db
 .vscode/
 .idea/
+
+# Reasonix / session-local editor state (desktop topic metadata) -- not project content
+.reasonix/

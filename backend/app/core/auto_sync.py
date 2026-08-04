@@ -97,7 +97,9 @@ async def _run_sync() -> None:
 async def run_auto_sync_loop() -> None:
     """Runs forever as a FastAPI background task (see `app/main.py`'s lifespan)."""
     while True:
-        today = date.today()
+        # UTC calendar day, consistent with the blotter/NAV-history timestamps -- a server west
+        # of UTC would otherwise decide "is it a new day / is a sync due" on local time.
+        today = datetime.now(timezone.utc).date()
         status.last_checked_at = datetime.now(timezone.utc)
         if _sync_needed(today):
             status.last_attempt_date = today

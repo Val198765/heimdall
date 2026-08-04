@@ -63,7 +63,7 @@ def test_get_account_surfaces_ibkr_real_margin_figures(client: TestClient, fake_
     assert resp["cushion"] == 0.76
 
 
-def test_get_account_records_a_nav_snapshot(client: TestClient, fake_ibkr_adapter):
+def test_get_account_records_append_only_nav_snapshots(client: TestClient, fake_ibkr_adapter):
     fake_ibkr_adapter.account_snapshot = AccountSnapshot(
         net_liquidation=50_000.0, total_cash_value=10_000.0, buying_power=40_000.0, positions={},
     )
@@ -72,14 +72,15 @@ def test_get_account_records_a_nav_snapshot(client: TestClient, fake_ibkr_adapte
     assert len(history) == 1
     assert history[0].net_liquidation == 50_000.0
 
-    # A second poll the same day upserts, it doesn't pile up a duplicate row.
+    # A second poll the same day appends (append-only -- intraday history is preserved), it
+    # doesn't overwrite the earlier snapshot.
     fake_ibkr_adapter.account_snapshot = AccountSnapshot(
         net_liquidation=50_100.0, total_cash_value=10_000.0, buying_power=40_000.0, positions={},
     )
     client.get("/api/live/account")
     history = nav_history_store.load_nav_history()
-    assert len(history) == 1
-    assert history[0].net_liquidation == 50_100.0
+    assert len(history) == 2
+    assert [h.net_liquidation for h in history] == [50_000.0, 50_100.0]
 
 
 def test_ex_post_performance_reports_insufficient_history_initially(client: TestClient, fake_ibkr_adapter):

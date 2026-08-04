@@ -25,6 +25,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from app.core.safe_errors import sanitize_error_message
+
 _JOB_TTL_SECONDS = 30 * 60
 _JOB_MAX_RUNTIME_SECONDS = 15 * 60
 
@@ -38,6 +40,10 @@ class Job:
     result: Any = None
     error: str | None = None
     created_at: float = 0.0
+    # Set when `get_job` marks an over-running job as errored. The worker thread checks this
+    # before writing its final state, so a client can never observe "error" then "done" for
+    # the same job (see `get_job`'s timeout branch).
+    timed_out: bool = False
 
 
 _jobs: dict[str, Job] = {}
@@ -68,6 +74,7 @@ def get_job(job_id: str) -> Job | None:
             and time.time() - job.created_at > _JOB_MAX_RUNTIME_SECONDS
         ):
             job.status = "error"
+            job.timed_out = True
             job.error = (
                 f"Job exceeded the {_JOB_MAX_RUNTIME_SECONDS // 60:.0f}-minute execution limit "
                 f"and was marked failed -- this does not stop whatever is still running in the "
@@ -90,10 +97,14 @@ def run_in_background(job: Job, fn: Callable[[Callable[[int, int], None]], Any])
             result = fn(progress_cb)
         except Exception as exc:  # noqa: BLE001 - surfaced to the polling client, not raised here
             with _lock:
-                job.error = str(exc)
+                if job.timed_out:
+                    return  # timeout verdict already recorded -- don't overwrite it
+                job.error = sanitize_error_message(str(exc))
                 job.status = "error"
             return
         with _lock:
+            if job.timed_out:
+                return  # job was marked timed-out while the work was finishing -- keep that verdict
             job.result = result
             job.status = "done"
 

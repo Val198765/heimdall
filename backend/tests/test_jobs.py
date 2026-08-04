@@ -45,3 +45,30 @@ def test_run_in_background_still_completes_normally_for_fast_work():
 
     assert fetched.status == "done"
     assert fetched.result == "finished"
+
+
+def test_timeout_verdict_is_not_overwritten_by_a_late_finishing_worker(monkeypatch):
+    # A job marked timed-out by get_job must keep that verdict even if the underlying worker
+    # thread later finishes (or errors) -- a client should never observe "error" then "done".
+    monkeypatch.setattr(jobs, "_JOB_MAX_RUNTIME_SECONDS", 0.05)
+    job = jobs.create_job()
+
+    def slow_work(progress_cb):
+        time.sleep(0.25)
+        return "finished_anyway"
+
+    jobs.run_in_background(job, slow_work)
+    time.sleep(0.1)
+
+    timed_out = jobs.get_job(job.id)
+    assert timed_out is not None
+    assert timed_out.status == "error"
+    assert timed_out.timed_out is True
+
+    time.sleep(0.25)  # let the worker finish after the timeout verdict
+
+    fetched = jobs.get_job(job.id)
+    assert fetched is not None
+    assert fetched.status == "error"  # not overwritten to "done"
+    assert fetched.timed_out is True
+    assert fetched.result is None

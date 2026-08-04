@@ -29,6 +29,7 @@ from app.api.schemas import (
 )
 from app.core.jobs import create_job, get_job, run_in_background
 from app.core.risk_free_rates import effective_risk_free_rate
+from app.core.safe_errors import safe_error_message
 from app.core.settings_store import default_cost_model, default_tax_model, load_settings
 from app.data.default_feed import default_feed
 from app.engine.backtest import BacktestEngine, BacktestResult, universe_data_key
@@ -175,9 +176,9 @@ def _run_backtest_internal(
             tax_model=tax_model,
         )
     except StrategyRunError as exc:
-        return RunBacktestResponse(ok=False, error=str(exc)), None, None
+        return RunBacktestResponse(ok=False, error=safe_error_message(exc, "run_backtest")), None, None
     except Exception as exc:  # noqa: BLE001 - surface engine/data errors to the caller
-        return RunBacktestResponse(ok=False, error=str(exc)), None, None
+        return RunBacktestResponse(ok=False, error=safe_error_message(exc, "run_backtest")), None, None
 
     gross_cum = (1 + result.portfolio_returns.fillna(0)).cumprod() - 1
     net_cum = (1 + result.net_returns.fillna(0)).cumprod() - 1
@@ -414,9 +415,9 @@ def _run_param_walk_forward(
             progress_cb=progress_cb,
         )
     except (StrategyRunError, ValueError) as exc:
-        return ParamWalkForwardResponse(ok=False, error=str(exc))
+        return ParamWalkForwardResponse(ok=False, error=safe_error_message(exc, "param walk-forward"))
     except Exception as exc:  # noqa: BLE001 - surface engine/data errors to the caller
-        return ParamWalkForwardResponse(ok=False, error=str(exc))
+        return ParamWalkForwardResponse(ok=False, error=safe_error_message(exc, "param walk-forward"))
 
     if result.out_of_sample_returns.empty:
         return ParamWalkForwardResponse(

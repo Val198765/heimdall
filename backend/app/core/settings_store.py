@@ -4,14 +4,19 @@ reads from. Persisted to a local JSON file for now — swap for a real DB once m
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 
 from pydantic import BaseModel
 
 from app.analytics.costs import CostModel
 from app.analytics.taxes import TaxModel
+from app.core.atomic_store import write_text_atomic
 
 SETTINGS_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "settings.json"
+
+# Serializes read-modify-write cycles so two concurrent saves can't lose each other's update.
+_lock = threading.Lock()
 
 
 class EngineSettings(BaseModel):
@@ -46,7 +51,7 @@ class EngineSettings(BaseModel):
     tax_enabled: bool = False
     tax_short_term_rate: float = 0.37
     tax_long_term_rate: float = 0.20
-    tax_dividend_rate: float = 0.20
+    tax_dividend_rate: float = 0.37
     tax_wash_sale_enabled: bool = True
     tax_additional_rate: float = 0.0
 
@@ -58,8 +63,8 @@ def load_settings() -> EngineSettings:
 
 
 def save_settings(settings: EngineSettings) -> None:
-    SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    SETTINGS_PATH.write_text(settings.model_dump_json(indent=2))
+    with _lock:
+        write_text_atomic(SETTINGS_PATH, settings.model_dump_json(indent=2))
 
 
 def default_cost_model(settings: EngineSettings) -> CostModel:

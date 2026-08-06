@@ -520,7 +520,7 @@ export function BacktestResultPanel({
             color: recommendedMode === "reg_t" && !ranInRegT ? "var(--status-warning, #c98500)" : "var(--text-secondary)",
           }}
         >
-          Strategy declares <b>RECOMMENDED_MARGIN_MODE = "{recommendedMode}"</b>
+          Strategy declares <b>RECOMMENDED_MARGIN_MODE = &quot;{recommendedMode}&quot;</b>
           {recommendedMode === "reg_t" && !ranInRegT
             ? " — this run used institutional/102% mode instead. Switch margin_mode to reg_t in Settings to see the real Reg T ledger."
             : " (matches this run)."}

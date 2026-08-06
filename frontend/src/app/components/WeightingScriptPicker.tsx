@@ -28,7 +28,6 @@ export function WeightingScriptPicker({
 
   useEffect(() => {
     reload();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshKey]);
 
   const remove = async (id: string) => {

@@ -56,16 +56,16 @@ export function NavShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const [now, setNow] = useState<Date | null>(null);
   const [conn, setConn] = useState<ConnectionState>(EMPTY_STATE);
-  const [autoRefresh, setAutoRefresh] = useState(true);
+  // Lazy initializer instead of a localStorage-read effect -- the read happens once at mount
+  // during render, so the synchronous setState-in-effect lint (react-hooks v6) is avoided.
+  const [autoRefresh, setAutoRefresh] = useState<boolean>(() => {
+    const stored = window.localStorage.getItem(AUTO_REFRESH_STORAGE_KEY);
+    return stored === null ? true : stored === "true";
+  });
 
   useEffect(() => {
     const t = setInterval(() => setNow(new Date()), 1000);
     return () => clearInterval(t);
-  }, []);
-
-  useEffect(() => {
-    const stored = window.localStorage.getItem(AUTO_REFRESH_STORAGE_KEY);
-    if (stored !== null) setAutoRefresh(stored === "true");
   }, []);
 
   const refreshConnections = useCallback(async () => {
@@ -86,10 +86,19 @@ export function NavShell({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
-    refreshConnections();
-    if (!autoRefresh) return;
-    const t = setInterval(refreshConnections, NAV_STATUS_REFRESH_MS);
-    return () => clearInterval(t);
+    // Defer the first fetch off the effect body (set-state-in-effect lint) -- always fetch
+    // once on mount/dependency change, then poll only when autoRefresh is on.
+    const first = setTimeout(() => {
+      void refreshConnections();
+    }, 0);
+    if (!autoRefresh) return () => clearTimeout(first);
+    const t = setInterval(() => {
+      void refreshConnections();
+    }, NAV_STATUS_REFRESH_MS);
+    return () => {
+      clearTimeout(first);
+      clearInterval(t);
+    };
   }, [autoRefresh, refreshConnections]);
 
   const toggleAutoRefresh = () => {

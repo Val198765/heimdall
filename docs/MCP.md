@@ -87,16 +87,22 @@ With no token set, only stdio is available. The token lives in `backend/.env` on
 | Tool | What it does |
 |---|---|
 | `list_strategies` / `get_strategy` | Saved strategy library (name, code, universe source) |
-| `list_portfolios` | Saved portfolio library (sleeves, weights, benchmark) |
+| `list_portfolios` / `get_portfolio` | Saved portfolio library (sleeves, weights, benchmark), or one by id |
 | `get_settings` | Current global engine settings (cost model defaults, margin mode) |
 | `get_data_coverage` | What price/membership/classification data is cached + date range |
 | `list_universes` | Known index universes, cached or not |
 | `search_symbols` | Prefix search over the cached symbol universe |
 | `run_backtest` / `get_backtest_result` | Strategy backtest (job) + poll; full metrics, series, costs |
-| `run_portfolio_backtest` / `get_portfolio_backtest_result` | Multi-sleeve blend (job) + poll |
+| `run_portfolio_backtest` / `get_portfolio_backtest_result` | Multi-sleeve blend from **inline sleeve dicts** (job) + poll |
+| `run_saved_portfolio_backtest` | Multi-sleeve blend from a **saved library portfolio** (job) — same poll tool |
 | `optimize_portfolio` / `get_optimize_result` | Sleeve-weight optimization (job) + poll |
 | `run_strategy` | Fast synchronous per-rebalance-day weights (small universes) |
 | `get_tear_sheet` | One-page PDF or Excel workbook, base64-encoded |
+
+To backtest a portfolio you've saved in the UI: `list_portfolios` to find its id, then
+`run_saved_portfolio_backtest(portfolio_id, start, end)` and poll with
+`get_portfolio_backtest_result` — the sleeves come from the saved portfolio (its own benchmark
+is used unless you override `benchmark_symbol`).
 
 **Resources:** `heimdall://strategies`, `heimdall://settings`, `heimdall://data-coverage`
 (subscribe instead of poll for the same data the tools read).

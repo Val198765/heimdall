@@ -41,9 +41,11 @@ def _dump(model) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def list_strategies() -> list[dict]:
-    """Every saved strategy in the library (name, code, universe source)."""
-    return [_dump(s) for s in strategy_store.list_strategies()]
+def list_strategies() -> dict:
+    """Every saved strategy in the library (name, code, universe source), as
+    `{"strategies": [...]}` -- a single JSON array, since FastMCP splits bare-list returns
+    into one content block per element."""
+    return {"strategies": [_dump(s) for s in strategy_store.list_strategies()]}
 
 
 def get_strategy(strategy_id: str) -> dict:
@@ -54,9 +56,66 @@ def get_strategy(strategy_id: str) -> dict:
     return {"error": f"Strategy {strategy_id!r} not found."}
 
 
-def list_portfolios() -> list[dict]:
-    """Every saved portfolio (sleeves, weights, benchmark)."""
-    return [_dump(p) for p in portfolio_store.list_portfolios()]
+def list_portfolios() -> dict:
+    """Every saved portfolio (sleeves, weights, benchmark), as `{"portfolios": [...]}` -- a
+    single JSON array (see `list_strategies` for why)."""
+    return {"portfolios": [_dump(p) for p in portfolio_store.list_portfolios()]}
+
+
+def get_portfolio(portfolio_id: str) -> dict:
+    """One saved portfolio by id; `{"error": ...}` if not found."""
+    for p in portfolio_store.list_portfolios():
+        if p.id == portfolio_id:
+            return _dump(p)
+    return {"error": f"Portfolio {portfolio_id!r} not found."}
+
+
+def run_saved_portfolio_backtest(
+    portfolio_id: str,
+    start: str,
+    end: str,
+    cost_model: dict | None = None,
+    compare_benchmark_symbols: list[str] | None = None,
+    parallel_sleeves: bool = False,
+    max_gross_leverage: float | None = None,
+    min_cash_pct: float = 0.0,
+    whole_shares: bool = False,
+    benchmark_symbol: str | None = None,
+) -> dict:
+    """Run a *saved* portfolio from the library in the background -- same job pattern as
+    `run_portfolio_backtest`, but the sleeves come from the saved portfolio (find its id with
+    `list_portfolios`). Returns `{job_id}` immediately; poll with
+    `get_portfolio_backtest_result(job_id)`. `benchmark_symbol` defaults to the portfolio's
+    own saved benchmark."""
+    saved = next((p for p in portfolio_store.list_portfolios() if p.id == portfolio_id), None)
+    if saved is None:
+        return {"error": f"Portfolio {portfolio_id!r} not found."}
+    request = BlendRequest(
+        sleeves=[
+            {
+                "name": s.name,
+                "code": s.code,
+                "symbols": s.symbols,
+                "universe_index": s.universe_index,
+                "weight": s.weight,
+                "enforce_membership_eligibility": s.enforce_membership_eligibility,
+            }
+            for s in saved.sleeves
+        ],
+        benchmark_symbol=benchmark_symbol or saved.benchmark_symbol,
+        start=date.fromisoformat(start),
+        end=date.fromisoformat(end),
+        cost_model=cost_model,
+        compare_benchmark_symbols=compare_benchmark_symbols
+        or saved.compare_benchmark_symbols,
+        parallel_sleeves=parallel_sleeves,
+        max_gross_leverage=max_gross_leverage,
+        min_cash_pct=min_cash_pct,
+        whole_shares=whole_shares,
+    )
+    return _start_job(
+        lambda progress_cb: _dump(portfolio_api._run_portfolio_backtest(request, progress_cb))
+    )
 
 
 def get_settings() -> dict:
@@ -363,6 +422,7 @@ READ_TOOLS: dict[str, Any] = {
     "list_strategies": list_strategies,
     "get_strategy": get_strategy,
     "list_portfolios": list_portfolios,
+    "get_portfolio": get_portfolio,
     "get_settings": get_settings,
     "get_data_coverage": get_data_coverage,
     "list_universes": list_universes,
@@ -370,6 +430,7 @@ READ_TOOLS: dict[str, Any] = {
     "run_backtest": run_backtest,
     "get_backtest_result": get_backtest_result,
     "run_portfolio_backtest": run_portfolio_backtest,
+    "run_saved_portfolio_backtest": run_saved_portfolio_backtest,
     "get_portfolio_backtest_result": get_portfolio_backtest_result,
     "optimize_portfolio": optimize_portfolio,
     "get_optimize_result": get_optimize_result,

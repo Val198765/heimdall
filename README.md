@@ -58,7 +58,7 @@ optimization. Two pieces are optional and only matter if you need them:
 | Risk & Optimization | `/risk` | Bounds-constrained mean-variance/risk-budgeted/Treynor-Black optimizer across sleeves, with risk-profile presets, an efficient frontier chart, stress testing, and net-of-cost performance |
 | Live Trading | `/live` | Connect to an IBKR paper account, see current holdings vs. target weights, and place holdings-aware rebalancing orders through the same strategy/portfolio code path used in backtests |
 | Settings | `/settings` | Universe, benchmark, rebalance timing, leverage cap, mode, and the cost/financing model defaults (AUM, commission, slippage, MER, financing rate/spread, collateral haircut) |
-| MCP (agent API) | `python -m app.mcp` | Model Context Protocol server for local AI assistants: list strategies, check data coverage, run backtests/optimizations, pull tear sheets — read-only, stdio by default. See [docs/MCP.md](docs/MCP.md) |
+| MCP (agent API) | `python -m app.mcp` | Model Context Protocol server for local AI assistants: list strategies/portfolios, check data coverage, backtest strategies or saved portfolios, optimize, pull tear sheets — read-only, stdio by default. See [docs/MCP.md](docs/MCP.md) |
 
 ## Cost & financing model
 

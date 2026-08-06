@@ -25,5 +25,15 @@ class Settings(BaseSettings):
     ibkr_client_id_base: int = 1000
     ibkr_client_id_pool_size: int = 8
 
+    # MCP server (docs/AUDIT_PLAN.md §6): read-only tools are always available over stdio
+    # (`python -m app.mcp`, spawned by a local agent). `mcp_enabled` additionally mounts the
+    # streamable-HTTP transport on the FastAPI app -- which refuses to start without
+    # `mcp_token` set (bearer token; empty token = stdio-only). Write/live tool flags default
+    # off and are for the later phases.
+    mcp_enabled: bool = False
+    mcp_token: str = ""
+    mcp_enable_write_tools: bool = False
+    mcp_enable_live_tools: bool = False
+
 
 settings = Settings()

@@ -327,10 +327,10 @@ Measured wins (before → after): `shrinkage_covariance` phi_hat ~44x (177.9ms �
 
 ### Phase F — Security hardening before any network exposure (incl. MCP)
 1. ~~Auth~~ *(resolved by deployment context: edge IAM + localhost binding — no in-app auth needed; reword the misleading "authenticated operator" claim in `docs/ARCHITECTURE.md:161`).*
-2. Rate limiting / job thread cap on `/backtest`, `/portfolio`, `/risk` (only if the edge IAM does not already throttle).
+2. Rate limiting / job thread cap on `/backtest`, `/portfolio`, `/risk` — **thread cap done 2026-08-06** (`core/jobs.py` `MAX_CONCURRENT_JOBS` bounded semaphore, default 2, env-overridable; excess jobs queue in order instead of GIL-thrashing together). *Rate limiting itself still open (only matters if the edge IAM doesn't already throttle).*
 3. Path-traversal guards on symbol/index strings; feed symbol validation (§4.1).
 4. Auto-sync filesystem lock for multi-process safety (§4.1).
-5. MCP implementation per §6 (phases 1-3) — only after the above.
+5. MCP implementation per §6 (phases 1-3) — **Phase 1 (read-only) done 2026-08-06** (see `docs/MCP.md`): `app/mcp/` with 15 read-only tools + 3 resources + `summarize-strategy` prompt, stdio default transport (`python -m app.mcp`), token-gated streamable-HTTP mount, one-active-MCP-compute-job semaphore, `tests/test_mcp_tools.py` (8 tests, hermetic via FakeFeed). Phases 2 (write tools) and 3 (live gating) remain.
 
 ---
 

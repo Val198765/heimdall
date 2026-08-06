@@ -18,6 +18,7 @@ bigger architectural change -- see docs/ARCHITECTURE.md's trust model section.""
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 import uuid
@@ -29,6 +30,17 @@ from app.core.safe_errors import sanitize_error_message
 
 _JOB_TTL_SECONDS = 30 * 60
 _JOB_MAX_RUNTIME_SECONDS = 15 * 60
+
+# Cap on how many background jobs actually *execute* at once. The heavy compute these run
+# (backtests, optimizers, walk-forward) is CPU-bound Python that contends for the GIL, so
+# running N of them concurrently doesn't parallelize -- it just makes every one slower and
+# hammers the machine. A bounded semaphore keeps at most this many worker threads executing;
+# any additional `run_in_background` calls block on the semaphore (cheap: a blocked thread
+# holds no CPU) and start as a slot frees, so callers always get their job_id immediately
+# and the job simply stays "running" until it's its turn. Env-overridable for operators who
+# want more (or fewer) parallel runs.
+MAX_CONCURRENT_JOBS = int(os.environ.get("HEIMDALL_MAX_CONCURRENT_JOBS", "2"))
+_execution_slots = threading.BoundedSemaphore(MAX_CONCURRENT_JOBS)
 
 
 @dataclass
@@ -93,19 +105,23 @@ def run_in_background(job: Job, fn: Callable[[Callable[[int, int], None]], Any])
             job.total = total
 
     def target() -> None:
-        try:
-            result = fn(progress_cb)
-        except Exception as exc:  # noqa: BLE001 - surfaced to the polling client, not raised here
+        # Block until a compute slot frees up (see MAX_CONCURRENT_JOBS) -- the daemon thread
+        # itself is cheap to park, so an overload of submissions just queues in order instead
+        # of running everything at once and thrashing the GIL.
+        with _execution_slots:
+            try:
+                result = fn(progress_cb)
+            except Exception as exc:  # noqa: BLE001 - surfaced to the polling client, not raised here
+                with _lock:
+                    if job.timed_out:
+                        return  # timeout verdict already recorded -- don't overwrite it
+                    job.error = sanitize_error_message(str(exc))
+                    job.status = "error"
+                return
             with _lock:
                 if job.timed_out:
-                    return  # timeout verdict already recorded -- don't overwrite it
-                job.error = sanitize_error_message(str(exc))
-                job.status = "error"
-            return
-        with _lock:
-            if job.timed_out:
-                return  # job was marked timed-out while the work was finishing -- keep that verdict
-            job.result = result
-            job.status = "done"
+                    return  # job was marked timed-out while the work was finishing -- keep that verdict
+                job.result = result
+                job.status = "done"
 
     threading.Thread(target=target, daemon=True).start()

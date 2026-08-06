@@ -57,3 +57,12 @@ app.include_router(data_status_router, prefix="/api")
 app.include_router(symbols_router, prefix="/api")
 app.include_router(weighting_library_router, prefix="/api")
 app.include_router(live_router, prefix="/api")
+
+# MCP streamable-HTTP transport -- opt-in via HEIMDALL_MCP_ENABLE and HEIMDALL_MCP_TOKEN
+# (empty token = stdio-only; the mount refuses to start without one, see
+# app/mcp/server.py::build_http_app). stdio (`python -m app.mcp`) is always available
+# regardless, since a local agent spawns it itself.
+if settings.mcp_enabled:
+    from app.mcp.server import build_http_app
+
+    app.mount("/mcp", build_http_app())

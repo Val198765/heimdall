@@ -13,6 +13,13 @@
       "runtimeExecutable": "backend/.venv/Scripts/python.exe",
       "runtimeArgs": ["-m", "uvicorn", "app.main:app", "--port", "8010", "--app-dir", "backend", "--reload"],
       "port": 8010
+    },
+    {
+      "type": "mcp-server",
+      "name": "heimdall-mcp",
+      "command": "backend/.venv/Scripts/python.exe",
+      "args": ["-m", "app.mcp"],
+      "cwd": "backend"
     }
   ]
 }

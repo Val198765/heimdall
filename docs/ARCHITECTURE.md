@@ -155,15 +155,27 @@ What this means concretely:
   that itself hangs (Windows doesn't support the usual `signal.alarm` approach for a true kill,
   and Python has no clean way to kill a thread) — that specific case (one call, genuine infinite
   loop, never returns control) still runs until the process itself restarts.
+- **A background-job concurrency cap (2026-08-06)**: `core/jobs.py`'s `MAX_CONCURRENT_JOBS`
+  (default 2, env-overridable) is a bounded semaphore so at most that many CPU-bound jobs
+  (backtests, optimizers) execute at once — excess submissions queue in their daemon thread in
+  order instead of all running together and thrashing the GIL. This is a *stability* cap (jobs
+  slow each other down), not a security one.
 - There is **no resource limiting** (memory/CPU) — a pathological strategy can still exhaust
   memory in-process, and a single hung call (see above) still burns CPU in the background.
 
-**This is only appropriate because the trust boundary is "the terminal's own authenticated
-operator," not "any internet user."** If this product is ever extended to run strategies
-submitted by users you don't fully trust — e.g. a multi-tenant SaaS version — this must move
-to subprocess or container isolation with a real OS-level kill signal and CPU/memory limits
-*before* that happens. Don't treat the current timeouts as sufficient for that case — they bound
-the damage from *slow* code, not a hard sandbox against a single hung or malicious call.
+**This is only appropriate because the trust boundary is "the terminal's own operator" — bound
+to localhost, with authentication provided by the edge IAM layer if the app is ever deployed**
+(the audit's Phase F #1; the docs previously called this "authenticated operator" with no auth
+implemented — today the actual boundary is the localhost bind). If this product is ever extended
+to run strategies submitted by users you don't fully trust — e.g. a multi-tenant SaaS version —
+this must move to subprocess or container isolation with a real OS-level kill signal and
+CPU/memory limits *before* that happens. Don't treat the current timeouts as sufficient for that
+case — they bound the damage from *slow* code, not a hard sandbox against a single hung or
+malicious call.
+
+The read-only MCP server ([docs/MCP.md](docs/MCP.md)) shares this trust model: it is another
+interface into the same localhost process, spawning a separate process via stdio for local
+agents (zero network surface) or mounting a token-gated HTTP transport when explicitly enabled.
 
 ## Analytics: ex post vs. ex ante
 

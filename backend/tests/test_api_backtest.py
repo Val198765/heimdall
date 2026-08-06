@@ -101,20 +101,24 @@ def test_run_backtest_returns_exposure_scaled_net_metrics(client: TestClient):
 
 DOLLAR_NEUTRAL_CODE = """
 def on_rebalance(snapshot):
-    return {"AAA": 0.5, "BBB": -0.5}
+    # Long AAA (trending) / short ZZZ (seeded random walk) -- net exposure 0.5 - 0.5 == 0
+    # every day, but the book's *returns* still have real variance (unlike shorting the flat
+    # BBB, which would make the whole book's return series constant and every regression-based
+    # metric undefined regardless of benchmark).
+    return {"AAA": 0.5, "ZZZ": -0.5}
 """
 
 
 def test_run_backtest_exposure_scaled_metrics_near_zero_for_dollar_neutral_strategy(client: TestClient):
-    # Benchmark against AAA (trending, real variance in FakeFeed) rather than SPY (flat in
-    # FakeFeed) so the distinction below is actually observable: a flat benchmark would make
-    # net_metrics' own beta undefined too, masking the point being tested.
+    # Benchmark against ZZZ (seeded random walk, real return variance) rather than AAA/SPY
+    # (constant-return series in FakeFeed: AAA grows at exactly 1.005/day, so its *returns*
+    # are all 0.005 and any regression against it is degenerate no matter the book).
     resp = client.post(
         "/api/backtest/run",
         json={
             "code": DOLLAR_NEUTRAL_CODE,
-            "symbols": ["AAA", "BBB"],
-            "benchmark_symbol": "AAA",
+            "symbols": ["AAA", "ZZZ"],
+            "benchmark_symbol": "ZZZ",
             "start": "2024-01-01",
             "end": "2024-02-15",
         },
@@ -126,7 +130,7 @@ def test_run_backtest_exposure_scaled_metrics_near_zero_for_dollar_neutral_strat
     # series (no variance), so beta/alpha against it are undefined (nan), same convention as
     # jensens_alpha_beta against any other constant benchmark -- unlike net_metrics, which
     # (unfairly, for a dollar-neutral book) regresses the same returns against the real,
-    # trending AAA benchmark.
+    # varying ZZZ benchmark.
     assert body["exposure_scaled_net_metrics"]["beta"] is None
     assert body["net_metrics"]["beta"] is not None
 

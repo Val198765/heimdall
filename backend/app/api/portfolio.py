@@ -221,8 +221,10 @@ def _run_portfolio_backtest_internal(
     cost_model = request.cost_model or default_cost_model(settings)
     margin_ledger_df = None
     margin_events: list[dict] = []
-    short_borrow_bps_series = effective_short_borrow_bps(
-        blended_weights_history(sleeve_results, weights), cost_model
+    short_borrow_bps_series = (
+        effective_short_borrow_bps(blended_weights_history(sleeve_results, weights), cost_model)
+        if cost_model.short_borrow_bps_overrides
+        else pd.Series(dtype=float)
     )
     if cost_model.margin_mode == "reg_t":
         # Per-sleeve revolver eligibility (fund-level `allow_revolver=False` always overrides a

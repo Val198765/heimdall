@@ -21,6 +21,8 @@ from pathlib import Path
 
 import pandas as pd
 
+from app.core.file_cache import memoized_file
+
 CACHE_DIR = Path(__file__).resolve().parent.parent.parent / "data" / "cache"
 PRICES_DIR = CACHE_DIR / "prices"
 MEMBERSHIP_DIR = CACHE_DIR / "membership"
@@ -78,13 +80,19 @@ def write_membership_cache(index_symbol: str, membership: pd.DataFrame) -> None:
     membership.to_parquet(MEMBERSHIP_DIR / f"{index_symbol}.parquet")
 
 
+def _read_sector_map_impl() -> dict[str, str]:
+    """Read + parse the sector JSON -- memoized by `read_sector_map` (re-reads only when the
+    file changes, i.e. after a re-sync of classifications)."""
+    if not SECTORS_PATH.exists():
+        return {}
+    return json.loads(SECTORS_PATH.read_text())
+
+
 def read_sector_map() -> dict[str, str]:
     """symbol -> GICS sector name, or `{}` if `--sync-classifications` hasn't been run yet --
     callers (attribution) should treat that the same way `risk_free_rates.py` treats an unsynced
     rate series: a graceful fallback, not an error."""
-    if not SECTORS_PATH.exists():
-        return {}
-    return json.loads(SECTORS_PATH.read_text())
+    return memoized_file(SECTORS_PATH, _read_sector_map_impl)
 
 
 def write_sector_map(sector_map: dict[str, str]) -> None:

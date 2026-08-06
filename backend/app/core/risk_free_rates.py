@@ -13,16 +13,25 @@ from pathlib import Path
 
 import pandas as pd
 
+from app.core.file_cache import memoized_file
+
 RATE_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "cache" / "rates" / "risk_free_rate_daily.parquet"
+
+
+def _load_rate_impl() -> pd.Series | None:
+    """Read + parse the rates parquet -- memoized by `load_daily_risk_free_rate` so a
+    long-running server doesn't re-read it on every request (only re-reads when the file's
+    mtime/size changes, i.e. after a fresh sync)."""
+    if not RATE_PATH.exists():
+        return None
+    frame = pd.read_parquet(RATE_PATH)
+    return frame["rate_pct"] / 100.0
 
 
 def load_daily_risk_free_rate() -> pd.Series | None:
     """Annual decimal rate (0.03 = 3%), one value per calendar day, or `None` if
     `scripts/sync_risk_free_rates.py` hasn't been run yet."""
-    if not RATE_PATH.exists():
-        return None
-    frame = pd.read_parquet(RATE_PATH)
-    return frame["rate_pct"] / 100.0
+    return memoized_file(RATE_PATH, _load_rate_impl)
 
 
 def effective_risk_free_rate(settings_flat_rate: float) -> float | pd.Series:

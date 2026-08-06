@@ -122,14 +122,19 @@ class LeveragePoint(BaseModel):
 def build_leverage_series(
     nav: pd.Series, leverage_ratio: pd.Series, revolver_draw: pd.Series
 ) -> list[LeveragePoint]:
+    # zip over `.to_numpy()` instead of three `.loc[d]` label lookups per day (the codebase's
+    # own documented anti-pattern -- see ENGINE_ISSUES.md) -- the series share `nav.index`, so
+    # positional alignment is exact and the label-engine overhead is paid once per series.
     return [
         LeveragePoint(
             date=str(d.date()),
-            nav=float(nav.loc[d]),
-            leverage_ratio=float(leverage_ratio.loc[d]),
-            revolver_draw=float(revolver_draw.loc[d]),
+            nav=float(n),
+            leverage_ratio=float(lev),
+            revolver_draw=float(r),
         )
-        for d in nav.index
+        for d, n, lev, r in zip(
+            nav.index, nav.to_numpy(), leverage_ratio.to_numpy(), revolver_draw.to_numpy()
+        )
     ]
 
 
@@ -166,23 +171,34 @@ def build_margin_ledger_series(ledger: pd.DataFrame | None) -> list[MarginLedger
     `build_leverage_series`."""
     if ledger is None or ledger.empty:
         return []
+    # Positional zip over `.to_numpy()` columns instead of `iterrows()` (which constructs a
+    # full Series object per row) -- the column order is fixed by `margin_ledger.py`, so this
+    # is exact and avoids O(days) pandas row-object churn.
+    cols = ["long_mv", "short_mv", "short_collateral", "margin_debit_balance", "revolver_balance",
+            "free_cash", "interest_accrued", "escrowed_short_proceeds",
+            "initial_margin_required", "maintenance_margin_required", "buying_power", "nav"]
+    arrays = [ledger[c].to_numpy() for c in cols]
     return [
         MarginLedgerPoint(
             date=str(d.date()),
-            long_mv=float(row["long_mv"]),
-            short_mv=float(row["short_mv"]),
-            short_collateral=float(row["short_collateral"]),
-            margin_debit_balance=float(row["margin_debit_balance"]),
-            revolver_balance=float(row["revolver_balance"]),
-            free_cash=float(row["free_cash"]),
-            interest_accrued=float(row["interest_accrued"]),
-            escrowed_short_proceeds=float(row["escrowed_short_proceeds"]),
-            initial_margin_required=float(row["initial_margin_required"]),
-            maintenance_margin_required=float(row["maintenance_margin_required"]),
-            buying_power=float(row["buying_power"]),
-            nav=float(row["nav"]),
+            long_mv=float(long_mv),
+            short_mv=float(short_mv),
+            short_collateral=float(short_collateral),
+            margin_debit_balance=float(margin_debit_balance),
+            revolver_balance=float(revolver_balance),
+            free_cash=float(free_cash),
+            interest_accrued=float(interest_accrued),
+            escrowed_short_proceeds=float(escrowed_short_proceeds),
+            initial_margin_required=float(initial_margin_required),
+            maintenance_margin_required=float(maintenance_margin_required),
+            buying_power=float(buying_power),
+            nav=float(nav),
         )
-        for d, row in ledger.iterrows()
+        for d, long_mv, short_mv, short_collateral, margin_debit_balance, revolver_balance, \
+            free_cash, interest_accrued, escrowed_short_proceeds, initial_margin_required, \
+            maintenance_margin_required, buying_power, nav in zip(
+                ledger.index, *arrays
+            )
     ]
 
 

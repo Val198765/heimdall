@@ -92,6 +92,12 @@ def sharpe_ratio(
     observations."""
     if isinstance(risk_free, pd.Series):
         daily_rate = risk_free.reindex(returns.index, method="ffill") / periods_per_year
+        if daily_rate.isna().any():
+            # Same leading-window-before-the-rate-series fallback as `_daily_risk_free` -- a
+            # window that predates the synced rates (e.g. this account's cache begins
+            # 2024-07-25) would otherwise get all-NaN excess returns and a silently undefined
+            # Sharpe instead of the closest real rate.
+            daily_rate = daily_rate.fillna(float(risk_free.iloc[0]))
     else:
         daily_rate = risk_free / periods_per_year
     excess = returns - daily_rate
@@ -102,7 +108,21 @@ def sharpe_ratio(
 
 def _daily_risk_free(returns: pd.Series, risk_free: float | pd.Series, periods_per_year: int) -> float | pd.Series:
     if isinstance(risk_free, pd.Series):
-        return risk_free.reindex(returns.index, method="ffill") / periods_per_year
+        daily = risk_free.reindex(returns.index, method="ffill")
+        if daily.isna().any():
+            # The window starts before the synced rate series does (e.g. this account's cache
+            # begins 2024-07-25 -- see DATA.md -- and the backtest is earlier). `ffill` alone
+            # leaves those leading days NaN (and when the whole window precedes the series,
+            # `bfill` can't help either -- there's no later value inside the reindexed range),
+            # and an all-NaN excess series makes every regression-based metric silently
+            # undefined (linregress on NaNs -> NaN beta/alpha) with no signal about why. Fall
+            # back to the earliest available rate for those leading days -- same "graceful
+            # fallback, never silently poison the math" convention the engine's
+            # financing-rate path uses (`base_rate.reindex(...).fillna(cm.financing_base_rate)`
+            # in engine/backtest.py), just proxied by the closest real rate rather than a flat
+            # model default. `ffill` still handles trailing/gap days past the last rate date.
+            daily = daily.fillna(float(risk_free.iloc[0]))
+        return daily / periods_per_year
     return risk_free / periods_per_year
 
 

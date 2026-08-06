@@ -22,6 +22,7 @@ from datetime import date
 import duckdb
 import pandas as pd
 
+from app.core.file_cache import memoized_file
 from app.data.cache_feed import CacheMissError, MEMBERSHIP_DIR, PRICES_DIR
 
 
@@ -94,6 +95,13 @@ class DuckDBFeed:
         to slice locally per day instead of re-hitting the feed (and re-reading the Parquet
         file from disk) on every single trading day of a dynamic-universe backtest."""
         path = MEMBERSHIP_DIR / f"{index_symbol}.parquet"
+        return memoized_file(path, lambda: self._read_membership(path))
+
+    @staticmethod
+    def _read_membership(path) -> pd.DataFrame | None:
+        """Read + parse one membership parquet -- memoized by `get_constituents_frame` keyed on
+        the file's mtime/size, so re-reading it per request (or per backtest day) becomes one
+        cached lookup instead of a disk read+parse."""
         if not path.exists():
             return None
         return pd.read_parquet(path)

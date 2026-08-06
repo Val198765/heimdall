@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Protocol
 
+import numpy as np
 import pandas as pd
 
 
@@ -46,6 +47,27 @@ def precompute_slice_positions(
         s: (df.index.searchsorted(days_index, side="right") if not df.empty else None)
         for s, df in bars_by_symbol.items()
     }
+
+
+def precompute_members_by_day(
+    membership_frame: pd.DataFrame, days: list[pd.Timestamp]
+) -> dict[pd.Timestamp, list[str]]:
+    """Point-in-time constituents for each `day`, computed once from the membership matrix as a
+    numpy bool scan + positional column mapping instead of one `.loc[day]` + `row.items()` pass
+    per day (O(days x symbols) pandas row-object churn -> one matrix read + per-day numpy
+    `flatnonzero`). A day absent from the matrix index maps to `[]`, matching the per-day
+    lookup's fallback. The returned dict is a snapshot of the matrix at call time -- it is
+    invariant over a single backtest, since the matrix is fully loaded up front."""
+    if membership_frame is None or membership_frame.empty:
+        return {}
+    columns = list(membership_frame.columns)
+    matrix = (membership_frame.to_numpy() == 1)
+    day_positions = {d: i for i, d in enumerate(membership_frame.index)}
+    by_day: dict[pd.Timestamp, list[str]] = {}
+    for d in days:
+        i = day_positions.get(d)
+        by_day[d] = [] if i is None else [columns[j] for j in np.flatnonzero(matrix[i])]
+    return by_day
 
 
 def slice_bars_up_to(

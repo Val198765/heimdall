@@ -21,7 +21,12 @@ import numpy as np
 import pandas as pd
 
 from app.data.feed import DataFeed, get_constituents_frame, get_eod_bars_bulk
-from app.engine.strategy import LazyBars, MarketSnapshot, precompute_slice_positions
+from app.engine.strategy import (
+    LazyBars,
+    MarketSnapshot,
+    precompute_members_by_day,
+    precompute_slice_positions,
+)
 
 
 @dataclass
@@ -224,17 +229,22 @@ def run_strategy_code(
     # ~80% of total time on an S&P 500 run). See `precompute_slice_positions`.
     slice_positions = precompute_slice_positions(bars_by_symbol, trading_days)
 
+    # Point-in-time constituents for every trading day, computed once as a numpy bool scan over
+    # the membership matrix instead of one `.loc[day]` + `row.items()` pass (O(days x symbols)
+    # pandas row-object churn) per day -- same precompute discipline as `slice_positions`.
+    members_by_day = (
+        precompute_members_by_day(membership_frame, trading_days)
+        if membership_frame is not None
+        else None
+    )
+
     results: list[dict[str, Any]] = []
     prev_weights: dict[str, float] = {}
     for i, as_of in enumerate(trading_days):
         as_of_date = as_of.date() if hasattr(as_of, "date") else as_of
         if universe_index:
-            if membership_frame is not None:
-                current_members = (
-                    [s for s, v in membership_frame.loc[as_of].items() if v == 1]
-                    if as_of in membership_frame.index
-                    else []
-                )
+            if members_by_day is not None:
+                current_members = members_by_day[as_of]
             else:
                 current_members = feed.get_index_constituents(universe_index, as_of_date)
             current_members = [s for s in current_members if s in bars_by_symbol]

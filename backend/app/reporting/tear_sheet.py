@@ -802,9 +802,25 @@ def render_excel(data: TearSheetData) -> bytes:
             "Monthly_Attribution", "Monthly_Returns", "Sector_Attribution", "Margin_Ledger",
         }
         for name, sheet in writer.sheets.items():
-            for col_cells in sheet.columns:
-                length = max((len(str(c.value)) for c in col_cells if c.value is not None), default=10)
-                sheet.column_dimensions[get_column_letter(col_cells[0].column)].width = min(max(length + 2, 10), 40)
+            # Column-width estimation: scan at most the header + first ~25 data rows instead of
+            # every cell in the sheet. Wide frames (Historical_Asset_Weights, Monthly_Returns...)
+            # run to hundreds of thousands of cells; a full scan touched every one of them purely
+            # to estimate a width that the header/early rows already pin down (values are all the
+            # same format, so early rows are representative).
+            for row in sheet.iter_rows(
+                min_row=1, max_row=min(sheet.max_row, 26), max_col=sheet.max_column
+            ):
+                for c in row:
+                    if c.value is not None:
+                        hint = len(str(c.value))
+                        dim = sheet.column_dimensions[c.column_letter]
+                        cur = dim.width or 0
+                        if hint > cur:
+                            dim.width = min(max(hint + 2, 10), 40)
+            # Column with no data at all still needs a sane default.
+            for col_letter in (get_column_letter(i) for i in range(1, sheet.max_column + 1)):
+                if sheet.column_dimensions[col_letter].width is None:
+                    sheet.column_dimensions[col_letter].width = 10
             for cell in sheet[1]:
                 cell.fill = header_fill
                 cell.font = header_font
@@ -999,11 +1015,18 @@ def _apply_number_format(sheet, df: pd.DataFrame, formats: dict[str, str], value
 
 
 def _apply_column_number_format(sheet, df: pd.DataFrame, formats: dict[str, str], has_index: bool = False) -> None:
-    """Column-oriented sheet: applies a number format to every cell in named columns."""
+    """Column-oriented sheet: applies a number format to every cell in named columns.
+
+    Implemented as column-level `number_format` on the sheet's `column_dimensions` (one style
+    assignment per column, written to the XLSX `<col style=...>` element) rather than a per-cell
+    loop — for wide frames like Historical_Asset_Weights (hundreds of symbols x thousands of
+    days, ~500k cells) the old per-cell loop touched every cell and cost multiple seconds of
+    export time. Excel applies a column's style to every cell in that column that doesn't carry
+    an explicit style of its own, which is exactly the case here (data cells are written by
+    `to_excel` with the default style; only the header row gets explicit fill/font)."""
     offset = 2 if has_index else 1  # +1 for the index column openpyxl writes, +1 for 1-based
     for col_name, fmt in formats.items():
         if col_name not in df.columns:
             continue
         col_idx = list(df.columns).index(col_name) + offset
-        for row_i in range(2, len(df) + 2):
-            sheet.cell(row=row_i, column=col_idx).number_format = fmt
+        sheet.column_dimensions[get_column_letter(col_idx)].number_format = fmt

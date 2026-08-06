@@ -30,7 +30,13 @@ from app.analytics.taxes import TaxModel, compute_tax_summary
 from app.core.risk_free_rates import effective_risk_free_rate
 from app.data.feed import DataFeed, get_constituents_frame, get_eod_bars_bulk
 from app.engine.share_accounting import run_share_based
-from app.engine.strategy import LazyBars, MarketSnapshot, Strategy, precompute_slice_positions
+from app.engine.strategy import (
+    LazyBars,
+    MarketSnapshot,
+    Strategy,
+    precompute_members_by_day,
+    precompute_slice_positions,
+)
 from app.engine.tax_lots import TaxLotTracker
 
 
@@ -111,15 +117,6 @@ class BacktestResult:
     # dollars to that sleeve's actual capital slice after the fact (the optimizer solves its
     # sleeve weights only after the sleeve runs, so it can't pass the right capital up front).
     share_aum_used: float | None = None
-
-
-def _members_on(membership_frame: pd.DataFrame, as_of: pd.Timestamp) -> list[str]:
-    """Point-in-time constituents from a pre-loaded date x symbol membership matrix (see
-    `get_constituents_frame`) — avoids re-hitting the feed once per trading day."""
-    if as_of not in membership_frame.index:
-        return []
-    row = membership_frame.loc[as_of]
-    return [symbol for symbol, is_member in row.items() if is_member == 1]
 
 
 def universe_data_key(
@@ -299,24 +296,28 @@ class BacktestEngine:
 
         # Precompute a wide close-price frame once, so the day-return accrual below is a
         # vectorized pandas op per day instead of a Python-level scalar `.loc` lookup per
-        # symbol per day (O(days x symbols) Python -> O(days) pandas).
-        close_df = pd.DataFrame(
-            {s: df["close"] for s, df in bars_by_symbol.items() if df is not None and not df.empty}
-        ).reindex(trading_days)
-        dividend_df = pd.DataFrame(
-            {
-                s: (df["dividend"] if "dividend" in df.columns else pd.Series(0.0, index=df.index))
-                for s, df in bars_by_symbol.items()
-                if df is not None and not df.empty
-            }
-        ).reindex(trading_days).fillna(0.0)
-        # `close` is CAPITAL-adjusted (splits folded in, dividends NOT reinvested into it — see
-        # app/data/norgate_feed.py) so a plain pct_change would silently drop dividend income.
-        # Total return per day = (price change + any cash dividend paid that day) / prior close.
-        # A zero/absent prior close yields +/-Inf, which (unlike NaN) survives `.fillna(0.0)`
-        # downstream and poisons every metric via cumprod -- treat those days as 0-return days,
-        # the same convention the `fillna(0.0)` on `aligned_returns` uses for missing bars.
-        period_returns = ((close_df.diff() + dividend_df) / close_df.shift(1)).replace([math.inf, -math.inf], 0.0)
+        # symbol per day (O(days x symbols) Python -> O(days) pandas). Skipped in
+        # `whole_shares` mode: `run_share_based` walks `bars_by_symbol` itself day by day and
+        # rebuilds its own return series, so building these (O(symbols x days) each) and the
+        # `period_returns` frame below would be pure throwaway work on the full-universe path.
+        if not whole_shares:
+            close_df = pd.DataFrame(
+                {s: df["close"] for s, df in bars_by_symbol.items() if df is not None and not df.empty}
+            ).reindex(trading_days)
+            dividend_df = pd.DataFrame(
+                {
+                    s: (df["dividend"] if "dividend" in df.columns else pd.Series(0.0, index=df.index))
+                    for s, df in bars_by_symbol.items()
+                    if df is not None and not df.empty
+                }
+            ).reindex(trading_days).fillna(0.0)
+            # `close` is CAPITAL-adjusted (splits folded in, dividends NOT reinvested into it — see
+            # app/data/norgate_feed.py) so a plain pct_change would silently drop dividend income.
+            # Total return per day = (price change + any cash dividend paid that day) / prior close.
+            # A zero/absent prior close yields +/-Inf, which (unlike NaN) survives `.fillna(0.0)`
+            # downstream and poisons every metric via cumprod -- treat those days as 0-return days,
+            # the same convention the `fillna(0.0)` on `aligned_returns` uses for missing bars.
+            period_returns = ((close_df.diff() + dividend_df) / close_df.shift(1)).replace([math.inf, -math.inf], 0.0)
 
         # One vectorized searchsorted per symbol instead of one `.loc[:day]` label lookup per
         # symbol per day -- see `precompute_slice_positions` for why this matters at scale.
@@ -338,6 +339,15 @@ class BacktestEngine:
         # vectorized pandas ops over the full weights matrix, instead of a Python dict-diff
         # and dot-product per trading day (see below).
         total_signal_days = len(trading_days) - 2
+        # Point-in-time constituents for every signal day, computed once as a numpy bool scan
+        # over the membership matrix instead of one `.loc[day]` + `row.items()` pass (O(days x
+        # symbols) pandas row-object churn) per rebalance day -- same precompute discipline as
+        # `slice_positions` above.
+        members_by_day = (
+            precompute_members_by_day(membership_frame, list(trading_days[:-2]))
+            if membership_frame is not None
+            else None
+        )
         for i, signal_day in enumerate(trading_days[:-2]):
             if progress_cb is not None:
                 progress_cb(i, total_signal_days)
@@ -353,8 +363,8 @@ class BacktestEngine:
                 )
             if signal_day in rebalance_days:
                 if universe_index is not None:
-                    if membership_frame is not None:
-                        current_members = _members_on(membership_frame, signal_day)
+                    if members_by_day is not None:
+                        current_members = members_by_day[signal_day]
                     else:
                         current_members = self.feed.get_index_constituents(universe_index, signal_day.date())
                     current_members = [s for s in current_members if s in bars_by_symbol]
@@ -466,9 +476,12 @@ class BacktestEngine:
         long_exposure_by_day = pd.Series(long_exposure_vals.to_numpy(), index=realize_days)
         short_exposure_by_day = pd.Series(short_exposure_vals.to_numpy(), index=realize_days)
 
-        aligned_returns = period_returns.reindex(index=realize_days, columns=weights_full.columns).fillna(0.0)
-        gross_vals = (weights_full.to_numpy() * aligned_returns.to_numpy()).sum(axis=1)
-        gross_returns = pd.Series(gross_vals, index=realize_days)
+        # Only the continuous-weight path consumes `period_returns`; `whole_shares` mode
+        # discards these in favor of `run_share_based`'s own day-by-day NAV walk.
+        if not whole_shares:
+            aligned_returns = period_returns.reindex(index=realize_days, columns=weights_full.columns).fillna(0.0)
+            gross_vals = (weights_full.to_numpy() * aligned_returns.to_numpy()).sum(axis=1)
+            gross_returns = pd.Series(gross_vals, index=realize_days)
 
         tax_tracker: TaxLotTracker | None = None
         blotter: list[dict] = []

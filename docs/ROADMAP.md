@@ -427,4 +427,18 @@ in isolation on a real 5-sleeve blend (~1.46s at the default 300 resamples) — 
 never worth optimizing further at this terminal's sleeve counts. See ENGINE_ISSUES.md's punch
 list for both.
 
+### AUDIT_PLAN Phase E performance pass — done (2026-08-06)
+The audit's full §3 performance punch list shipped (see [AUDIT_PLAN.md](AUDIT_PLAN.md) Phase E
+for the per-item measurements): `shrinkage_covariance`'s phi_hat loop → vectorized closed form
+(~44x on a 1000×300 fit, bit-identical), discarded `whole_shares` vectorized-return builds
+skipped, `blended_weights_history` built only when per-security short-borrow overrides are set,
+the three per-request file reads memoized keyed on mtime/size (`core/file_cache.py`),
+Excel number formats moved from per-cell loops to column-level styles (1160ms → 5ms on a
+600k-cell sheet, width scan capped at 26 rows), point-in-time membership precomputed per-run
+(~6.8x on an S&P-500-like matrix), and the `schemas.py` API builders zipped over `.to_numpy()`
+(~4-5x). Also fixed the audit's one pre-existing failing test — a genuine bug: backtest windows
+predating the synced risk-free-rate series (cache starts 2024-07-25) got all-NaN daily rates,
+silently poisoning every regression-based metric; `_daily_risk_free`/`sharpe_ratio` now fall
+back to the earliest available rate. Backend suite: 409 passing (was 408 + 1 failure).
+
 See [FUTURE_IDEAS.md](FUTURE_IDEAS.md) for what's still deferred and why.

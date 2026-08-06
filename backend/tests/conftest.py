@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from datetime import date
 
+import numpy as np
 import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
@@ -20,14 +21,23 @@ from app.live.rebalance import compute_rebalance_stats, generate_trade_list
 
 
 class FakeFeed:
-    """Deterministic synthetic feed: AAA/CCC trend up, BBB/SPY are flat. "TEST_INDEX" is a
-    fake watchlist with a fixed membership (no point-in-time churn needed for API-layer tests
-    — that's already covered by `test_backtest.py`)."""
+    """Deterministic synthetic feed: AAA/CCC trend up, BBB/SPY are flat, ZZZ is a seeded
+    random walk (real variance -- needed for regression-based metrics to be well-defined
+    against a dollar-neutral book, which is constant by construction when both legs are
+    drawn from the trend/flat symbols above). "TEST_INDEX" is a fake watchlist with a fixed
+    membership (no point-in-time churn needed for API-layer tests -- that's already covered
+    by `test_backtest.py`)."""
 
     def get_eod_bars(self, symbol: str, start: date, end: date) -> pd.DataFrame:
         dates = pd.date_range(start, end, freq="B")
         if symbol in ("AAA", "CCC"):
             close = [100.0 * (1.005**i) for i in range(len(dates))]
+        elif symbol == "ZZZ":
+            # Seeded so every test run sees the identical walk; returns have real variance
+            # (drift 0 + daily vol ~0.008) without any non-determinism.
+            rng = np.random.default_rng(2024)
+            rets = rng.normal(0.0, 0.008, len(dates))
+            close = [100.0 * float(np.prod(1.0 + rets[: i + 1])) for i in range(len(dates))]
         else:
             close = [100.0] * len(dates)
         return pd.DataFrame(

@@ -285,12 +285,11 @@ Path A (recommended): backend-hosted agent endpoint `POST /api/agent/chat` (new 
 >   hardening (path traversal, atomic writes, error leakage, finite-value validation) stays in Phase A.
 > - Phase F below is adjusted accordingly (auth item removed; MCP unchanged).
 
-> **✅ Implementation status (2026-08-04): Phases A-D are implemented and verified.** Backend suite:
-> 408 passed, 0 new lint errors. One pre-existing failure remains (present on HEAD before any of
-> this work): `test_run_backtest_exposure_scaled_metrics_near_zero_for_dollar_neutral_strategy` —
-> `beta` comes back `None` for a dollar-neutral book (`analytics/ex_post.py`'s regression yields
-> NaN on the degenerate series; see the numpy `corrcoef` divide warnings). Worth fixing during
-> Phase E, but it is unrelated to every change shipped here.
+> **✅ Implementation status (2026-08-06): Phases A-E are implemented and verified.** Backend suite:
+> 409 passed, 0 new lint errors. The one pre-existing failure present at the 2026-08-04 close-out
+> (`test_run_backtest_exposure_scaled_metrics_near_zero_for_dollar_neutral_strategy`) was fixed
+> during Phase E — see that phase's entry for the root cause (pre-rate-series windows getting
+> all-NaN risk-free rates) and the measured speedups.
 
 Ordered by impact × effort, with the user-requested formatting workstream kept high:
 
@@ -321,8 +320,10 @@ Ordered by impact × effort, with the user-requested formatting workstream kept 
 2. Pre-trade margin gate via IBKR what-if (`live/execution.py:123-145`).
 3. Append-only NAV history keyed by UTC timestamp with per-day final flag (`nav_history_store.py:35-47`).
 
-### Phase E — Performance pass (all §3, highest leverage first)
+### Phase E — Performance pass (all §3, highest leverage first) ✅ DONE 2026-08-06
 1. `shrinkage_covariance` einsum (F1); skip discarded whole_shares build (F8); conditional `blended_weights_history` (F9); lru_cache the 3 per-request file reads (F17); Excel column-level formats (F19); membership precompute (F3); `schemas.py` zip-array builders (F4/F5).
+
+Measured wins (before → after): `shrinkage_covariance` phi_hat ~44x (177.9ms → 4.0ms on a 1000×300 fit, bit-identical math); membership extraction ~6.8x (28.8ms → 4.2ms per full-window pass on an S&P-500-like 390×505 matrix); `build_leverage_series` ~4.1x and `build_margin_ledger_series` ~5.2x (2500-day series); Excel per-cell number-format pass 1160ms → 5ms on a 600k-cell weights sheet (column-level `<col style>` formats; width scan capped at header + 25 sample rows). Backend suite: 409 passed (was 408 + 1 pre-existing failure). The one pre-existing failure — `test_run_backtest_exposure_scaled_metrics_near_zero_for_dollar_neutral_strategy` — was fixed as part of this pass: it turned out to be a real bug, not a test-data artifact (a backtest window predating the synced risk-free-rate series' 2024-07-25 start got all-NaN daily rates from `reindex(method="ffill")`, silently poisoning every regression-based metric; `_daily_risk_free`/`sharpe_ratio` now fall back to the earliest available rate for leading days).
 
 ### Phase F — Security hardening before any network exposure (incl. MCP)
 1. ~~Auth~~ *(resolved by deployment context: edge IAM + localhost binding — no in-app auth needed; reword the misleading "authenticated operator" claim in `docs/ARCHITECTURE.md:161`).*

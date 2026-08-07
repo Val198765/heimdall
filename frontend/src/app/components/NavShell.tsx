@@ -58,9 +58,16 @@ export function NavShell({ children }: { children: React.ReactNode }) {
   const [conn, setConn] = useState<ConnectionState>(EMPTY_STATE);
   // Lazy initializer instead of a localStorage-read effect -- the read happens once at mount
   // during render, so the synchronous setState-in-effect lint (react-hooks v6) is avoided.
+  // Guarded for static prerendering: client components are also rendered on the server
+  // (`next build` prerenders /_not-found and the shell), where `window` does not exist.
   const [autoRefresh, setAutoRefresh] = useState<boolean>(() => {
+    // Default OFF: the auto-refresh polls three endpoints (/data-status, /data-coverage,
+    // /live/account) every 20s, which is chatty for the IBKR client and the cache reads --
+    // opt in deliberately. A previously-stored explicit choice is honored.
+    // Guarded for static prerendering: `window` does not exist during `next build`.
+    if (typeof window === "undefined") return false;
     const stored = window.localStorage.getItem(AUTO_REFRESH_STORAGE_KEY);
-    return stored === null ? true : stored === "true";
+    return stored === null ? false : stored === "true";
   });
 
   useEffect(() => {
@@ -87,17 +94,23 @@ export function NavShell({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     // Defer the first fetch off the effect body (set-state-in-effect lint) -- always fetch
-    // once on mount/dependency change, then poll only when autoRefresh is on.
+    // once on mount/dependency change, then poll only when autoRefresh is on, and only while
+    // the tab is visible (a hidden tab shouldn't keep hammering the API / IBKR every 20s).
     const first = setTimeout(() => {
       void refreshConnections();
     }, 0);
     if (!autoRefresh) return () => clearTimeout(first);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void refreshConnections();
+    };
+    document.addEventListener("visibilitychange", onVisible);
     const t = setInterval(() => {
-      void refreshConnections();
+      if (document.visibilityState === "visible") void refreshConnections();
     }, NAV_STATUS_REFRESH_MS);
     return () => {
       clearTimeout(first);
       clearInterval(t);
+      document.removeEventListener("visibilitychange", onVisible);
     };
   }, [autoRefresh, refreshConnections]);
 

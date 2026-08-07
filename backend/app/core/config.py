@@ -35,5 +35,24 @@ class Settings(BaseSettings):
     mcp_enable_write_tools: bool = False
     mcp_enable_live_tools: bool = False
 
+    # Auto-sync loop (app/core/auto_sync.py): spawns the Norgate cache-sync scripts as
+    # subprocesses once per day. Default true. In Docker the scripts are shipped in the image
+    # and reach the host's Windows-only NDU via HEIMDALL_NORGATE_API_URL, so the container
+    # refreshes the shared data volume itself; set false to prefer host-side sync only.
+    auto_sync_enabled: bool = True
+
+    # CORS origins allowed to call the API from the browser. Defaults cover the local
+    # frontend under both spellings of the loopback -- browsers may open either
+    # "http://localhost:3000" or "http://127.0.0.1:3000", and the fetch fails (CORS block)
+    # if the page's origin isn't whitelisted. Env-overridable as a JSON list, e.g.
+    # HEIMDALL_CORS_ORIGINS='["https://app.example.com"]'.
+    cors_origins: list[str] = ["http://localhost:3000", "http://127.0.0.1:3000"]
+
+    # Base URL of the Norgate Data Updater's local HTTP API, as the `norgatedata` package
+    # sees it (applied in app/data/norgate_feed.py). Default = the package's own localhost
+    # base. Containers set this to http://host.docker.internal:38889/api/v1/ so the backend
+    # can probe and fall back live to the Windows-only NDU running on the host (docker-compose).
+    norgate_api_url: str = "http://localhost:38889/api/v1/"
+
 
 settings = Settings()

@@ -9,8 +9,13 @@ uses, with the same job/poll pattern and the same single-operator trust model.
 ## Status
 
 - **Phase 1 (read-only) — implemented.** 17 tools, 3 resources, 1 prompt.
-- Phase 2 (write tools) and Phase 3 (live gating) — **not implemented**, gated behind config
-  flags that are ignored until the tools exist (see below).
+- **Phase 2 (write tools) — implemented.** `save_strategy` / `update_strategy` /
+  `delete_strategy` / `update_settings`, gated behind `HEIMDALL_MCP_ENABLE_WRITE_TOOLS`
+  (default **off**), every accepted mutation recorded to an append-only audit log
+  (`backend/data/mcp_audit.jsonl`). `update_settings` exposes a curated subset of engine
+  settings only (see below).
+- Phase 3 (live gating) — **not implemented**, gated behind `HEIMDALL_MCP_ENABLE_LIVE_TOOLS`
+  (the live *reads* ship; the two-step rebalance *submit* path does not).
 
 ## Quick start (stdio — the default transport)
 
@@ -113,6 +118,19 @@ Live reads (`get_live_account`, `get_live_ex_ante_risk`, `get_live_ex_post_perfo
 `get_live_blotter`) are implemented but **off by default** — enable with
 `HEIMDALL_MCP_ENABLE_LIVE_TOOLS=true` in `backend/.env`.
 
+## Write tools (Phase 2 — off by default)
+
+Enabled with `HEIMDALL_MCP_ENABLE_WRITE_TOOLS=true`. Every **accepted** mutation appends one
+line to `backend/data/mcp_audit.jsonl` (`{timestamp, tool, args, operator}`) — an append-only,
+never-mutated record of what an agent changed and when.
+
+| Tool | What it does |
+|---|---|
+| `save_strategy(name, code, symbols \| universe_index)` | Add a strategy to the library — **exactly one** of `symbols` / `universe_index` required; returns the saved strategy with its new `id` |
+| `update_strategy(strategy_id, ...)` | Full replace of an existing strategy (same payload rules as save; PUT semantics) |
+| `delete_strategy(strategy_id)` | Remove a strategy from the library (never touches engine data or the cache) |
+| `update_settings(...)` | **Partial** update of global engine defaults — only the fields you pass change. Exposes a curated subset: `rebalance_frequency`, `max_gross_leverage`, `risk_free_rate`, `aum`, `commission_bps`, `slippage_bps`, `mer_annual`, `financing_spread`, `collateral_haircut`, `short_borrow_bps`, `margin_mode`, `allow_revolver`. Reg-T margin internals and tax defaults stay UI-only (compliance-sensitive) |
+
 ## Config keys (`backend/.env`, all `HEIMDALL_` prefixed)
 
 | Key | Default | Meaning |
@@ -120,7 +138,7 @@ Live reads (`get_live_account`, `get_live_ex_ante_risk`, `get_live_ex_post_perfo
 | `HEIMDALL_MCP_ENABLE` | `false` | Mount the HTTP transport on the FastAPI app |
 | `HEIMDALL_MCP_TOKEN` | *(empty)* | Bearer token for HTTP; empty = stdio-only |
 | `HEIMDALL_MCP_ENABLE_LIVE_TOOLS` | `false` | Register the live-read tools |
-| `HEIMDALL_MCP_ENABLE_WRITE_TOOLS` | `false` | Reserved for Phase 2 (not implemented) |
+| `HEIMDALL_MCP_ENABLE_WRITE_TOOLS` | `false` | Register the Phase 2 write tools (save/update/delete strategies, update_settings) + audit log |
 | `HEIMDALL_MAX_CONCURRENT_JOBS` | `2` | Global cap on concurrent background jobs |
 
 ## Design notes (from AUDIT_PLAN.md §6)
@@ -135,8 +153,46 @@ Live reads (`get_live_account`, `get_live_ex_ante_risk`, `get_live_ex_post_perfo
   `run_backtest` while one is running.
 - **Security** — stdio by default (zero network); HTTP binds what FastAPI binds (localhost)
   and requires a bearer token; no auth bypasses the single-operator trust model.
-- Write/live phases will add `tools_write.py`/`tools_live.py` behind the flags above, with
-  two-step confirmation for anything that places orders (see §6.3 of the audit plan).
+- **Audit trail for writes** — write tools (Phase 2) are opt-in behind
+  `HEIMDALL_MCP_ENABLE_WRITE_TOOLS` and every accepted mutation goes to the append-only
+  `data/mcp_audit.jsonl`; `update_settings` exposes a curated field subset, and Reg-T/tax
+  defaults are deliberately not reachable through MCP.
+- Phase 3 (live gating) will add `tools_live.py` behind the flags above, with two-step
+  confirmation for anything that places orders (see §6.3 of the audit plan).
+
+## Docker
+
+The MCP server is part of the backend image (`python -m app.mcp` works inside the container
+because the `app` package and `mcp==1.9.4` are installed there), so a local agent can keep
+using it when the stack runs under `docker compose` — the only thing that changes is *how the
+client spawns it*:
+
+**stdio via `docker compose exec` (recommended — keeps the zero-network stdio posture):**
+
+```bash
+# backend service must exist (docker compose up -d backend); the uvicorn process itself
+# does not need to be running for stdio -- the agent spawns the server on demand.
+docker compose exec -T backend python -m app.mcp
+```
+
+Register that as the client command instead of `backend/.venv/Scripts/python.exe -m app.mcp`:
+
+```json
+{ "mcpServers": { "heimdall": { "command": "docker",
+                                 "args": ["compose", "exec", "-T", "backend", "python", "-m", "app.mcp"] } } }
+```
+
+(`-T` disables the pseudo-TTY so stdin/stdout stay clean pipes for the stdio protocol.) The
+server reads the same mounted `./backend/data` stores as the host server would.
+
+**HTTP transport (remote/container-to-container access):** the token-gated mount works
+unchanged — set `HEIMDALL_MCP_ENABLE=true` and `HEIMDALL_MCP_TOKEN=<token>` in `backend/.env`
+(compose passes it via `env_file`), then point any client at `http://localhost:8000/mcp`
+with that bearer token. Prefer this only when you actually need remote access — it is a
+network surface.
+
+The host-venv registration (`backend/.venv/Scripts/python.exe -m app.mcp`) keeps working for
+non-Docker development; the two are interchangeable since both run the same code.
 
 ## Testing
 

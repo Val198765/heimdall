@@ -22,6 +22,7 @@ from pathlib import Path
 import pandas as pd
 
 from app.core.file_cache import memoized_file
+from app.data.symbol_validation import validate_index, validate_symbol
 
 CACHE_DIR = Path(__file__).resolve().parent.parent.parent / "data" / "cache"
 PRICES_DIR = CACHE_DIR / "prices"
@@ -39,6 +40,7 @@ class CacheMissError(Exception):
 
 class CachedFeed:
     def get_eod_bars(self, symbol: str, start: date, end: date) -> pd.DataFrame:
+        symbol = validate_symbol(symbol)
         path = PRICES_DIR / f"{symbol}.parquet"
         if not path.exists():
             raise CacheMissError(
@@ -48,6 +50,7 @@ class CachedFeed:
         return df.loc[pd.Timestamp(start) : pd.Timestamp(end)]
 
     def get_index_constituents(self, index_symbol: str, as_of: date) -> list[str]:
+        index_symbol = validate_index(index_symbol)
         path = MEMBERSHIP_DIR / f"{index_symbol}.parquet"
         if not path.exists():
             raise CacheMissError(
@@ -61,6 +64,7 @@ class CachedFeed:
         return [symbol for symbol, is_member in row.items() if is_member == 1]
 
     def get_universe_symbols(self, index_symbol: str) -> list[str]:
+        index_symbol = validate_index(index_symbol)
         path = MEMBERSHIP_DIR / f"{index_symbol}.parquet"
         if not path.exists():
             raise CacheMissError(
@@ -71,11 +75,13 @@ class CachedFeed:
 
 
 def write_price_cache(symbol: str, bars: pd.DataFrame) -> None:
+    symbol = validate_symbol(symbol)
     PRICES_DIR.mkdir(parents=True, exist_ok=True)
     bars.to_parquet(PRICES_DIR / f"{symbol}.parquet")
 
 
 def write_membership_cache(index_symbol: str, membership: pd.DataFrame) -> None:
+    index_symbol = validate_index(index_symbol)
     MEMBERSHIP_DIR.mkdir(parents=True, exist_ok=True)
     membership.to_parquet(MEMBERSHIP_DIR / f"{index_symbol}.parquet")
 

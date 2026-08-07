@@ -265,8 +265,8 @@ Path A (recommended): backend-hosted agent endpoint `POST /api/agent/chat` (new 
 
 ### 6.5 Phasing
 
-1. **P1 read-only MVP**: dep + config keys; `app/mcp/{__init__,tools_read,server}.py`; mount; `tests/test_mcp_tools.py` against existing `FakeFeed` fixtures; `docs/MCP.md`.
-2. **P2 write tools + client**: `tools_write.py` behind flag + audit log; `HEIMDALL_MCP_CLIENT_SERVERS`; `app/mcp/client.py` with namespaced tools (`ext_news__*`); tests.
+1. **P1 read-only MVP**: dep + config keys; `app/mcp/{__init__,tools_read,server}.py`; mount; `tests/test_mcp_tools.py` against existing `FakeFeed` fixtures; `docs/MCP.md`. ✅ DONE 2026-08-06
+2. **P2 write tools + client**: `tools_write.py` behind flag + audit log; `HEIMDALL_MCP_CLIENT_SERVERS`; `app/mcp/client.py` with namespaced tools (`ext_news__*`); tests. ✅ **write tools done 2026-08-06** (`tools_write.py` behind `HEIMDALL_MCP_ENABLE_WRITE_TOOLS` + `core/mcp_audit.py` append-only audit log + curated `update_settings` subset + 7 new tests in `tests/test_mcp_tools.py`; the external-client piece — `HEIMDALL_MCP_CLIENT_SERVERS` / `client.py` — was **not** part of the requested scope and remains open).
 3. **P3 live gating + panel**: `tools_live.py` (reads + preview) behind flag; two-step `submit_rebalance` + `core/pending_actions_store.py` wired into `/live` UI; `api/agent.py` + `/assistant` panel; tests + CI lint/typecheck.
 - **Out of scope**: process isolation (only needed for untrusted users — MCP on a single-operator machine doesn't create them); multi-tenant auth; persistent job queue.
 
@@ -286,7 +286,9 @@ Path A (recommended): backend-hosted agent endpoint `POST /api/agent/chat` (new 
 > - Phase F below is adjusted accordingly (auth item removed; MCP unchanged).
 
 > **✅ Implementation status (2026-08-06): Phases A-E implemented and verified, plus Phase F
-> #2 (job thread cap) and #5 (MCP Phase 1 read-only server).** Backend suite: 421 passed, 0 new
+> #2 (job thread cap), #3 (path-traversal guards), #4 (auto-sync filesystem lock), and #5
+> (MCP Phase 1 read-only server **and Phase 2 write tools**).**
+> Backend suite: 421 passed, 0 new
 > lint errors; frontend `eslint .` and `tsc --noEmit` clean. The one pre-existing failure
 > present at the 2026-08-04 close-out
 > (`test_run_backtest_exposure_scaled_metrics_near_zero_for_dollar_neutral_strategy`) was fixed
@@ -330,9 +332,9 @@ Measured wins (before → after): `shrinkage_covariance` phi_hat ~44x (177.9ms �
 ### Phase F — Security hardening before any network exposure (incl. MCP)
 1. ~~Auth~~ *(resolved by deployment context: edge IAM + localhost binding — no in-app auth needed; reword the misleading "authenticated operator" claim in `docs/ARCHITECTURE.md:161`).*
 2. Rate limiting / job thread cap on `/backtest`, `/portfolio`, `/risk` — **thread cap done 2026-08-06** (`core/jobs.py` `MAX_CONCURRENT_JOBS` bounded semaphore, default 2, env-overridable; excess jobs queue in order instead of GIL-thrashing together). *Rate limiting itself still open (only matters if the edge IAM doesn't already throttle).*
-3. Path-traversal guards on symbol/index strings; feed symbol validation (§4.1).
-4. Auto-sync filesystem lock for multi-process safety (§4.1).
-5. MCP implementation per §6 (phases 1-3) — **Phase 1 (read-only) done 2026-08-06** (see `docs/MCP.md`): `app/mcp/` with 17 read-only tools (incl. `run_saved_portfolio_backtest` for library portfolios) + 3 resources + `summarize-strategy` prompt, stdio default transport (`python -m app.mcp`), token-gated streamable-HTTP mount, one-active-MCP-compute-job semaphore, `tests/test_mcp_tools.py` (11 tests, hermetic via FakeFeed). Phases 2 (write tools) and 3 (live gating) remain.
+3. Path-traversal guards on symbol/index strings; feed symbol validation (§4.1). ✅ **DONE 2026-08-06**: `app/data/symbol_validation.py` (`validate_symbol` — strict ticker charset `[A-Za-z0-9._-]`, no `..`; `validate_index` — permissive for real index names but rejects separators/`..`/control/Windows-reserved chars), wired into every feed entry point that builds a filename (`CachedFeed` reads+writes, `DuckDBFeed` bulk+membership, `CompositeFeed` all entry points so the live Norgate fallback leg is covered too) and into `/api/symbols` search. `tests/test_symbol_validation.py` (unit + per-feed integration, incl. valid-symbol regression) + `test_api_symbols.py` traversal-query test.
+4. Auto-sync filesystem lock for multi-process safety (§4.1). ✅ **DONE 2026-08-06**: `core/auto_sync.py::sync_lock()` — non-blocking cross-process exclusive lock (`msvcrt.locking` / `fcntl.flock`, no-op fallback with warning) around `_run_sync()`; a second worker skips the sync instead of launching a concurrent subprocess against the same Parquet files. Tests in `test_auto_sync.py` (exclusion while held, re-acquire after release, parent-dir creation).
+5. MCP implementation per §6 (phases 1-3) — **Phase 1 (read-only) done 2026-08-06** (see `docs/MCP.md`): `app/mcp/` with 17 read-only tools (incl. `run_saved_portfolio_backtest` for library portfolios) + 3 resources + `summarize-strategy` prompt, stdio default transport (`python -m app.mcp`), token-gated streamable-HTTP mount, one-active-MCP-compute-job semaphore, `tests/test_mcp_tools.py` (11 tests, hermetic via FakeFeed). **Phase 2 (write tools) done 2026-08-06**: `tools_write.py` (`save_strategy`/`update_strategy`/`delete_strategy`/`update_settings`) registered only when `HEIMDALL_MCP_ENABLE_WRITE_TOOLS` is set (default off), `core/mcp_audit.py` append-only audit log (`data/mcp_audit.jsonl`) recording every accepted mutation, `update_settings` exposing a curated subset of `EngineSettings` (Reg-T/tax fields excluded), 7 new tests (18 total in `tests/test_mcp_tools.py`), docs updated. Phase 3 (live gating) remains.
 
 ---
 
@@ -341,7 +343,7 @@ Measured wins (before → after): `shrinkage_covariance` phi_hat ~44x (177.9ms �
 - **Run:** `cd backend && .venv/Scripts/python -m pytest -q` and `.venv/Scripts/python -m ruff check .`; `cd frontend && npx eslint . && npx tsc --noEmit`.
 - Report tests that pin current behavior: `test_api_backtest.py:356-397` (PDF magic + sheet names), `test_api_margin_reports.py:83-114` (content types) — formatting rework is additive; keep them green and extend with the §5.4 verification checklist.
 - Tax changes must extend `test_taxes.py` / `test_tax_lots.py` / `test_margin_ledger.py` (existing wash-window, leap-day, short-flip, Reg T short-financing regressions must stay green).
-- MCP tool tests live in `tests/test_mcp_tools.py` (11 tests, hermetic via the same `FakeFeed` fixtures the API tests use — no real Norgate/DuckDB dependency). The GitHub Actions frontend job runs `eslint` + `tsc --noEmit`; both are clean on `dev` (2026-08-06, after the NavShell/BacktestResultPanel lint fixes).
+- MCP tool tests live in `tests/test_mcp_tools.py` (18 tests, hermetic via the same `FakeFeed` fixtures the API tests use — no real Norgate/DuckDB dependency). The GitHub Actions frontend job runs `eslint` + `tsc --noEmit`; both are clean on `dev` (2026-08-06, after the NavShell/BacktestResultPanel lint fixes).
 
 ---
 

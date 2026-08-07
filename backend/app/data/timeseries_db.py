@@ -24,6 +24,7 @@ import pandas as pd
 
 from app.core.file_cache import memoized_file
 from app.data.cache_feed import CacheMissError, MEMBERSHIP_DIR, PRICES_DIR
+from app.data.symbol_validation import validate_index, validate_symbol
 
 
 class DuckDBFeed:
@@ -49,6 +50,7 @@ class DuckDBFeed:
         pandas.read_parquet call per symbol. Symbols with no cached file are silently omitted
         (caller/CompositeFeed treats a missing key as a cache miss to fall back on)."""
         unique_symbols = list(dict.fromkeys(symbols))
+        unique_symbols = [validate_symbol(s) for s in unique_symbols]
         paths = {s: PRICES_DIR / f"{s}.parquet" for s in unique_symbols}
         existing = {s: p for s, p in paths.items() if p.exists()}
         if not existing:
@@ -94,6 +96,7 @@ class DuckDBFeed:
         """The full date x symbol membership matrix, read once. `BacktestEngine.run` uses this
         to slice locally per day instead of re-hitting the feed (and re-reading the Parquet
         file from disk) on every single trading day of a dynamic-universe backtest."""
+        index_symbol = validate_index(index_symbol)
         path = MEMBERSHIP_DIR / f"{index_symbol}.parquet"
         return memoized_file(path, lambda: self._read_membership(path))
 

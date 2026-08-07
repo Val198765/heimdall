@@ -21,6 +21,25 @@ from datetime import date
 
 import pandas as pd
 
+from app.core.config import settings
+
+
+def _apply_norgate_api_url_override() -> None:
+    """Point the `norgatedata` client at `HEIMDALL_NORGATE_API_URL` (default = the package's
+    own localhost base). The NDU is a plain HTTP API (not a named pipe), and the `norgatedata`
+    package reads its base URL from a module global at call time -- so a Linux container can
+    reach the Windows-only NDU running on the host by setting this to
+    `http://host.docker.internal:38889/api/v1/` (docker-compose does). Applied once at import;
+    no-op if the package isn't installed (the lazy imports below surface that anyway)."""
+    try:
+        import norgatedata.norgatehelper as norgatehelper
+    except ImportError:
+        return
+    norgatehelper.norgate_web_api_base_url = settings.norgate_api_url
+
+
+_apply_norgate_api_url_override()
+
 
 def _infer_split_ratios(bars: pd.DataFrame, tolerance: float = 0.01) -> pd.Series:
     """CAPITAL-adjusted `close` folds splits in (continuous across a split boundary), while
@@ -39,9 +58,11 @@ def _infer_split_ratios(bars: pd.DataFrame, tolerance: float = 0.01) -> pd.Serie
 def check_ndu_connection() -> bool:
     """Cheap live reachability probe for the Norgate Data Updater (NDU) app -- distinct from
     whether the `norgatedata` package is merely importable. Uses `norgatedata.status()`, which
-    hits NDU's local status endpoint with a 1s connect/1s read timeout and a single retry
+    hits NDU's status endpoint with a 1s connect/1s read timeout and a single retry
     (`norgatedata.norgatehelper.checkstatus`), so it never hangs the way a real data pull would
-    (those default to up to 10 retries with backoff). Returns `False` (never raises) if NDU
+    (those default to up to 10 retries with backoff). The endpoint probed follows
+    `HEIMDALL_NORGATE_API_URL` (see `_apply_norgate_api_url_override`), so in a container this
+    reaches the host's NDU. Returns `False` (never raises) if NDU
     isn't running, the package isn't installed, or anything else goes wrong -- this is a status
     indicator, not a call whose failure should break the endpoint reporting it."""
     try:

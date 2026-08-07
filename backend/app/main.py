@@ -26,19 +26,25 @@ from app.core.config import settings
 async def lifespan(app: FastAPI):
     # Keeps the Norgate/risk-free-rate cache fresh for as long as this server runs -- see
     # app/core/auto_sync.py's module docstring. Cancelled cleanly on shutdown rather than left
-    # to be killed mid-subprocess-launch by process exit.
-    task = asyncio.create_task(auto_sync.run_auto_sync_loop())
+    # to be killed mid-subprocess-launch by process exit. Skipped when disabled (containers:
+    # the sync scripts are Windows/NDU-bound and not shipped in the image -- see
+    # HEIMDALL_AUTO_SYNC_ENABLED / docker-compose.yml).
+    if settings.auto_sync_enabled:
+        task = asyncio.create_task(auto_sync.run_auto_sync_loop())
+    else:
+        task = None
     try:
         yield
     finally:
-        task.cancel()
+        if task is not None:
+            task.cancel()
 
 
 app = FastAPI(title=settings.app_name, lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
+    allow_origins=settings.cors_origins,
     allow_methods=["*"],
     allow_headers=["*"],
 )

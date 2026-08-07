@@ -1,7 +1,9 @@
 """FastMCP server wiring for Heimdall.
 
-- Registers the read-only tools (and, when `HEIMDALL_MCP_ENABLE_LIVE_TOOLS` is set, the live
-  reads) from `tools_read`.
+- Registers the read-only tools from `tools_read`; when `HEIMDALL_MCP_ENABLE_LIVE_TOOLS` is
+  set, the live reads too; when `HEIMDALL_MCP_ENABLE_WRITE_TOOLS` is set (default off), the
+  write tools from `tools_write` (save/update/delete strategies, update settings -- every
+  accepted mutation goes to the append-only audit log).
 - Default transport is **stdio**: `python -m app.mcp` blocks serving an MCP client on
   stdin/stdout -- how a local agent (Claude Code/Desktop, etc.) spawns it. Zero network.
 - Optional **streamable-HTTP** transport for remote clients: `build_http_app()` returns a
@@ -23,6 +25,7 @@ from starlette.responses import JSONResponse
 from app.core.config import settings
 from app.mcp import tools_read
 from app.mcp.tools_read import LIVE_READ_TOOLS, READ_TOOLS
+from app.mcp.tools_write import WRITE_TOOLS
 
 logger = logging.getLogger(__name__)
 
@@ -30,18 +33,26 @@ MCP_SERVER_NAME = "heimdall"
 
 
 def build_mcp() -> FastMCP:
-    mcp = FastMCP(
-        MCP_SERVER_NAME,
-        instructions=(
-            "Heimdall quant portfolio terminal -- read-only access to its local data cache, "
-            "saved strategies/portfolios, backtests, optimizations, reports, and live reads. "
-            "Use run_backtest/run_portfolio_backtest/optimize_portfolio to start heavy compute "
-            "and poll with the matching *_result tool. Reports come back base64-encoded."
-        ),
+    instructions = (
+        "Heimdall quant portfolio terminal -- access to its local data cache, "
+        "saved strategies/portfolios, backtests, optimizations, reports, and live reads. "
+        "Use run_backtest/run_portfolio_backtest/optimize_portfolio to start heavy compute "
+        "and poll with the matching *_result tool. Reports come back base64-encoded."
     )
+    if settings.mcp_enable_write_tools:
+        instructions += (
+            " Write tools are enabled (save_strategy/update_strategy/delete_strategy/"
+            "update_settings) -- every accepted write is recorded to the MCP audit log."
+        )
+    mcp = FastMCP(MCP_SERVER_NAME, instructions=instructions)
 
     for name, fn in READ_TOOLS.items():
         mcp.tool(name=name)(fn)
+    if settings.mcp_enable_write_tools:
+        for name, fn in WRITE_TOOLS.items():
+            mcp.tool(name=name)(fn)
+    else:
+        logger.info("MCP write tools disabled (HEIMDALL_MCP_ENABLE_WRITE_TOOLS unset).")
     if settings.mcp_enable_live_tools:
         for name, fn in LIVE_READ_TOOLS.items():
             mcp.tool(name=name)(fn)

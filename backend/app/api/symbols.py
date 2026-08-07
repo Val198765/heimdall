@@ -15,6 +15,7 @@ from fastapi import APIRouter
 from pydantic import BaseModel
 
 from app.data.cache_feed import CACHE_DIR
+from app.data.symbol_validation import validate_symbol
 
 router = APIRouter(prefix="/symbols", tags=["symbols"])
 
@@ -41,5 +42,12 @@ def list_symbols(q: str | None = None, limit: int = 20) -> SymbolListResponse:
     symbols = _cached_symbols()
     if q:
         q_upper = q.strip().upper()
+        # A search query can never reach the filesystem, but rejecting path-shaped input here
+        # keeps the whole symbol-input surface consistent with the cache-layer guard (Phase F
+        # #3): "..", "/" etc. are not valid prefixes of any cached symbol, so return nothing.
+        try:
+            validate_symbol(q_upper)
+        except ValueError:
+            return SymbolListResponse(symbols=[])
         symbols = [s for s in symbols if s.upper().startswith(q_upper)]
     return SymbolListResponse(symbols=symbols[: max(0, limit)])

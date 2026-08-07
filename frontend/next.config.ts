@@ -1,7 +1,9 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  /* config options here */
+  // Standalone output: `next build` emits .next/standalone with a self-contained server.js
+  // (app code + minimal node_modules) that the Docker runtime stage copies verbatim.
+  output: "standalone",
 };
 
 export default nextConfig;

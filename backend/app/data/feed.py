@@ -8,6 +8,8 @@ from typing import Protocol
 
 import pandas as pd
 
+from app.data.symbol_validation import validate_index, validate_symbol
+
 
 class DataFeed(Protocol):
     """A source of EOD OHLCV bars and index constituents."""
@@ -59,6 +61,7 @@ class CompositeFeed:
     def get_eod_bars(self, symbol: str, start: date, end: date) -> pd.DataFrame:
         from app.data.cache_feed import CacheMissError
 
+        symbol = validate_symbol(symbol)
         try:
             bars = self.primary.get_eod_bars(symbol, start, end)
             if not bars.empty:
@@ -70,6 +73,7 @@ class CompositeFeed:
     def get_index_constituents(self, index_symbol: str, as_of: date) -> list[str]:
         from app.data.cache_feed import CacheMissError
 
+        index_symbol = validate_index(index_symbol)
         try:
             return self.primary.get_index_constituents(index_symbol, as_of)
         except CacheMissError:
@@ -78,6 +82,7 @@ class CompositeFeed:
     def get_universe_symbols(self, index_symbol: str) -> list[str]:
         from app.data.cache_feed import CacheMissError
 
+        index_symbol = validate_index(index_symbol)
         try:
             return self.primary.get_universe_symbols(index_symbol)
         except CacheMissError:
@@ -86,6 +91,7 @@ class CompositeFeed:
     def get_eod_bars_bulk(self, symbols: list[str], start: date, end: date) -> dict[str, pd.DataFrame]:
         """Bulk path: ask `primary` for everything it has in one shot, then fill in any
         symbols it came back without (cache miss) one at a time from `fallback`."""
+        symbols = [validate_symbol(s) for s in symbols]
         primary_bulk = get_eod_bars_bulk(self.primary, symbols, start, end)
         missing = [s for s in symbols if s not in primary_bulk or primary_bulk[s].empty]
         if not missing:
@@ -97,4 +103,5 @@ class CompositeFeed:
     def get_constituents_frame(self, index_symbol: str) -> pd.DataFrame | None:
         """`None` propagates to callers as "no bulk membership available, fall back to
         per-day calls" — there's no meaningful fallback-feed equivalent of a bulk frame."""
+        index_symbol = validate_index(index_symbol)
         return get_constituents_frame(self.primary, index_symbol)

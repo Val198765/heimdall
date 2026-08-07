@@ -8,9 +8,9 @@ on:
 
 jobs:
   backend:
-    # windows-latest, not ubuntu, because `norgatedata` (a hard dependency of
-    # app/data/norgate_feed.py, imported at module load time by app/main.py) is built against
-    # the Windows-only Norgate Data Updater — the same platform this project is developed on.
+    # windows-latest, not ubuntu, for platform parity with the documented dev environment.
+    # The test suite is hermetic (FakeFeed fixtures -- no live Norgate connection required);
+    # `norgatedata` is a py3-none-any wheel with lazy imports, so Linux would also work.
     runs-on: windows-latest
     defaults:
       run:
@@ -45,3 +45,8 @@ jobs:
         run: npx tsc --noEmit -p tsconfig.json
       - name: Lint
         run: npm run lint
+      # `next build` (static prerender) catches what tsc+eslint can't -- e.g. a `window`
+      # reference in a client component's render path, which broke the production build
+      # (and therefore the Docker image) until 2026-08-06 (NavShell.tsx).
+      - name: Build (production)
+        run: npm run build

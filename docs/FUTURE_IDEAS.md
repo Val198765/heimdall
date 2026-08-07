@@ -444,3 +444,52 @@ Sources consulted: [Bloomberg PORT / Aladdin / BarraOne feature comparison](http
 [Black-Litterman in institutional practice](https://www.investglass.com/mastering-portfolio-optimization-with-the-black-litterman-model/),
 [Michaud resampled efficiency](https://www.ncbi.nlm.nih.gov/pmc/articles/PMC8066266/),
 [stress testing / scenario analysis best practice](https://ryanoconnellfinance.com/stress-testing-scenario-analysis/).
+
+## 18. Containerized IB Gateway (deferred 2026-08-06 — operator chose host Gateway for now)
+
+The Docker stack reaches the host's IB Gateway/TWS via `HEIMDALL_IBKR_HOST: host.docker.internal`
+(docker-compose.yml, verified live 2026-08-06: `/api/live/account` returns
+`connected: true` for paper account DUK083063). Containerizing the Gateway itself is queued
+as an option for when a fully self-contained `docker compose up` matters more than the
+host-session convenience.
+
+**Why it's non-trivial (the honest version):** IB Gateway is a GUI Java app. Running it
+headless needs (a) the IBKR **JKS key store** from your account (IBKR Client Portal →
+Settings → Secure Login System → download the `.jks` — it's tied to your account, keep it
+secret), (b) **IBC** (github.com/IbcAlpha/IBC — the standard automation layer) configured
+with your username/password, and (c) an interactive surface for **2FA**: either a VNC/noVNC
+console in the browser, or IBC's "read-only 2FA" mode (`IBAPI_RO=yes`) which auto-accepts the
+read-only session IBKR offers — note the latter is read-only for the FIRST connection only
+in some flows, so full trading 2FA may still need a human. IBKR's own docs also discourage
+running TWS/Gateway on machines other than the one you personally use; on a laptop with
+Docker Desktop this is a moot point, but worth knowing.
+
+**Recipe sketch (for when it's picked up):**
+```yaml
+  ibgateway:
+    image: <maintained ib-gateway image, e.g. ghcr.io/.../ib-gateway>
+    environment:
+      TWS_USERID: "${IBKR_USERNAME}"
+      TWS_PASSWORD: "${IBKR_PASSWORD}"
+      TRADING_MODE: paper            # ib_async clients connect on 4002 in paper mode
+      TWS_ACCEPT_INCOMING: "yes"     # allow the API connections without the popup
+      IBAPI_RO: "yes"                # read-only 2FA auto-accept (see caveat above)
+    ports:
+      - "127.0.0.1:4002:4002"        # and "[::1]:4002:4002" (IPv6-loopback lesson, see below)
+    volumes:
+      - ./data/ibkr-jts:/home/ibgateway/Jts  # JTS config dir; holds the .jks key store
+```
+Then point the backend at it with `HEIMDALL_IBKR_HOST: ibgateway` (compose service name)
+instead of `host.docker.internal`, and remove the host Gateway dependency. **Login flow**: on
+first boot the container imports the `.jks` into its JTS dir, IBC submits
+username/password, and 2FA is either accepted via noVNC at
+`http://localhost:5901` (or similar) or auto-accepted in read-only mode — then
+`HEIMDALL_IBKR_HOST: ibgateway` just works, same PAPER_PORTS guard (port 4002) unchanged.
+Trusted-IPs nuance: if the Gateway config restricts "Trusted IPs", add the backend
+container's subnet IP (e.g. `172.18.0.0/16` members) — or set `0.0.0.0`/blank only if you
+accept the risk, it's paper.
+
+**Remembered lessons that apply here**: publish BOTH `127.0.0.1` and `[::1]` loopbacks, and
+never let a host `.env.local`/env file leak into an image build (frontend `.dockerignore`
+excludes `.env*`; the API URL comes from a Dockerfile ARG). Same discipline for any
+`IBKR_*` secrets: pass them as compose `environment`/`env_file`, never baked at build time.

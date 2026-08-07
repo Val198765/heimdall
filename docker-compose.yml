@@ -1,0 +1,86 @@
+# Heimdall -- full stack in Docker (backend + frontend).
+#
+#   docker compose up --build        # backend on http://localhost:8000/api, UI on :3000
+#
+# What stays host-side, by design:
+#   - Norgate Data Updater (Windows-only app): the container reaches it over HTTP via
+#     HEIMDALL_NORGATE_API_URL (below) and auto-syncs the shared Parquet cache itself; a
+#     host-side `scripts/sync_norgate_cache.py` run remains a supported alternative.
+#   - IBKR Gateway/TWS for live trading: the backend reaches the host's Gateway via
+#     HEIMDALL_IBKR_HOST=host.docker.internal (set below, verified live). A fully
+#     containerized Gateway is queued as a follow-up — see docs/FUTURE_IDEAS.md #18.
+#
+# MCP server inside Docker -- two ways:
+#   stdio: docker compose exec -T backend python -m app.mcp
+#   HTTP : set HEIMDALL_MCP_ENABLE=true + HEIMDALL_MCP_TOKEN=<token> in backend/.env, then
+#          point a client at http://localhost:8000/mcp with that bearer token.
+# See docs/MCP.md "Running the MCP server inside Docker".
+
+services:
+  backend:
+    build:
+      context: ./backend
+    image: heimdall-backend:local
+    ports:
+      # localhost-only publish preserves the app's no-network-exposure posture from the host.
+      # BOTH loopbacks are published: browsers often resolve "localhost" to IPv6 ::1, and the
+      # frontend's API base is http://localhost:8000/api -- without ::1 the browser's fetch
+      # dies with "Failed to fetch" (connection refused) even though the container is healthy.
+      - "127.0.0.1:8000:8000"
+      - "[::1]:8000:8000"
+    env_file:
+      - path: ./backend/.env
+        required: false
+    extra_hosts:
+      # host.docker.internal is built into Docker Desktop; mapping it to the host gateway
+      # makes NDU/IBKR host access work on plain Docker Engine (Linux) too.
+      - "host.docker.internal:host-gateway"
+    environment:
+      # Auto-sync ON: the container refreshes the shared Parquet cache itself, once per day,
+      # against the host's NDU (HEIMDALL_NORGATE_API_URL below) -- scripts/ is shipped in the
+      # image. The cross-process sync lock (core/auto_sync.py) makes a concurrent host-side
+      # sync safe; host-side sync keeps working as an alternative.
+      HEIMDALL_AUTO_SYNC_ENABLED: "true"
+      # Reach the host's IB Gateway/TWS: Docker Desktop exposes the host as
+      # host.docker.internal. Overrides the backend's 127.0.0.1 default, which inside a
+      # container is the container's OWN loopback and can never reach the host. The port
+      # defaults to 4002 (Gateway paper) via the PAPER_PORTS guard in app/live/ibkr_client.py.
+      HEIMDALL_IBKR_HOST: host.docker.internal
+      HEIMDALL_IBKR_PORT: "4002"
+      # Reach the host's Norgate Data Updater (Windows-only app; this container is Linux).
+      # NDU is a plain HTTP API on :38889 and the `norgatedata` base URL is overridable
+      # (app/data/norgate_feed.py), so the NDU status indicator goes green, the live fallback
+      # leg can pull uncached symbols, and the auto-sync loop refreshes the shared cache
+      # (HEIMDALL_AUTO_SYNC_ENABLED above).
+      HEIMDALL_NORGATE_API_URL: "http://host.docker.internal:38889/api/v1/"
+    volumes:
+      # Shared runtime state: settings/library JSON + the Parquet cache. Host-side sync
+      # scripts write here; the container reads (and, via auto-sync, writes) the same files.
+      # NOTE: the container writes as uid 1000 (heimdall) -- on a Linux host the mounted
+      # backend/data must be writable by uid 1000 (Docker Desktop virtualizes ownership on
+      # Windows/macOS).
+      - ./backend/data:/app/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3).status == 200 else 1)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        # Baked into the client bundle at build time (browser -> host loopback -> backend).
+        NEXT_PUBLIC_API_URL: "http://localhost:8000/api"
+    image: heimdall-frontend:local
+    ports:
+      - "127.0.0.1:3000:3000"
+      - "[::1]:3000:3000"
+    depends_on:
+      backend:
+        condition: service_healthy

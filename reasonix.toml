@@ -4,7 +4,8 @@
 # Precedence: deny > ask > allow > fallback. "deny" is hard-blocked in EVERY approval mode (incl. YOLO).
 
 [permissions]
-mode = "ask"   # writer fallback: anything not matched below still asks
+mode = "allow"            # writer fallback: anything not matched below runs without prompting
+allow_dynamic_bash = true # opt-in: let the Allow fallback cover nested/indirect bash (python -c, eval, ...)
 
 # ── Git / GitHub actions that REQUIRE user approval (forced "ask" prompt) ──
 # Matches the spirit of .claude/settings.json but covers all git/gh write & remote ops.
@@ -32,6 +33,70 @@ ask = [
   "Bash(git am*)",
   "Bash(git apply*)",
   "Bash(gh *)",   # EVERY gh function requires approval
+
+  # ── Package install / uninstall: require approval ──
+  "Bash(npm install*)",
+  "Bash(npm i*)",
+  "Bash(npm ci*)",
+  "Bash(npm add*)",
+  "Bash(npm uninstall*)",
+  "Bash(npm rm*)",
+  "Bash(npx*)",                 # npx downloads packages on the fly
+  "Bash(npm exec*)",
+  "Bash(yarn add*)",
+  "Bash(yarn install*)",
+  "Bash(yarn remove*)",
+  "Bash(pnpm add*)",
+  "Bash(pnpm install*)",
+  "Bash(pnpm remove*)",
+  "Bash(bun add*)",
+  "Bash(bun install*)",
+  "Bash(bun remove*)",
+  "Bash(pip install*)",
+  "Bash(pip3 install*)",
+  "Bash(pip uninstall*)",
+  "Bash(pip3 uninstall*)",
+  "Bash(python -m pip install*)",
+  "Bash(python -m pip uninstall*)",
+  "Bash(python3 -m pip install*)",
+  "Bash(python3 -m pip uninstall*)",
+  "Bash(backend/.venv/Scripts/python.exe -m pip install*)",
+  "Bash(uv add*)",
+  "Bash(uv pip install*)",
+  "Bash(uv remove*)",
+  "Bash(uvx*)",                 # uvx downloads tools on the fly
+  "Bash(conda install*)",
+  "Bash(conda remove*)",
+  "Bash(mamba install*)",
+  "Bash(poetry add*)",
+  "Bash(poetry install*)",
+  "Bash(pipx install*)",
+  "Bash(cargo install*)",
+  "Bash(cargo uninstall*)",
+  "Bash(go get*)",
+  "Bash(go install*)",
+  "Bash(brew install*)",
+  "Bash(brew uninstall*)",
+  "Bash(apt install*)",
+  "Bash(apt-get install*)",
+  "Bash(apt remove*)",
+  "Bash(apt-get remove*)",
+  "Bash(dnf install*)",
+  "Bash(dotnet add package*)",
+  "Bash(nuget install*)",
+  "Bash(gem install*)",
+  "Bash(composer require*)",
+  "Bash(flutter pub add*)",
+  "Bash(docker pull*)",
+
+  # ── Downloads that write files to disk: require approval ──
+  "Bash(wget*)",
+  "Bash(curl -o*)",
+  "Bash(curl -O*)",
+  "Bash(curl --output*)",
+  "Bash(Invoke-WebRequest*)",
+  "Bash(iwr*)",
+  "Bash(irm*)",
 ]
 
 # ── Destructive operations: AUTOMATICALLY BLOCKED in every mode. ──
@@ -63,7 +128,15 @@ deny = [
   "Bash(gh repo delete*)",
   "Bash(gh release delete*)",
   "Bash(gh branch delete*)",
-  "Bash(rm -rf*)",                  # general destructive file removal
+  "Bash(rm -rf*)",                  # recursive/force removal
+  "Bash(rm *)",                     # ANY file/dir removal — user runs deletes themselves
+  "Bash(rmdir*)",
+  "Bash(rd *)",                     # Windows rmdir
+  "Bash(unlink*)",
+  "Bash(shred*)",
+  "Bash(del*)",                     # Windows del
+  "Bash(erase*)",
+  "Bash(Remove-Item*)",             # PowerShell Remove-Item
 ]
 
 # ── MCP servers (Reasonix is an MCP client) ──

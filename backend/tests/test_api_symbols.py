@@ -48,3 +48,18 @@ def test_list_symbols_prefix_filter_and_error_exclusion(
 
     resp_all = client.get("/api/symbols")
     assert resp_all.json()["symbols"] == ["AAA", "AAPL", "MSFT"]
+
+
+def test_list_symbols_rejects_path_shaped_query(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path
+):
+    """Phase F #3: a traversal-shaped search query is rejected (empty result), never treated
+    as a prefix or echoed anywhere a path could be built from it."""
+    import app.api.symbols as symbols_mod
+
+    monkeypatch.setattr(symbols_mod, "MANIFEST_PATH", tmp_path / "manifest.json")
+
+    for bad_q in ["../evil", "..\\..\\evil", "..", "a/b"]:
+        resp = client.get("/api/symbols", params={"q": bad_q})
+        assert resp.status_code == 200, bad_q
+        assert resp.json() == {"symbols": []}, bad_q

@@ -30,6 +30,7 @@ from datetime import date, datetime, timezone
 import norgatedata
 import pandas as pd
 
+from app.core.atomic_store import write_text_atomic
 from app.data.cache_feed import (
     CACHE_DIR,
     MEMBERSHIP_DIR,
@@ -43,6 +44,37 @@ from app.data.norgate_feed import NorgateFeed
 
 DEFAULT_START = "1970-01-01"
 MANIFEST_PATH = CACHE_DIR / "manifest.json"
+# Live progress snapshot for the Settings page -- the auto-sync status endpoint reads this
+# while a sync is running ({status, phase, done, total, current, updated_at}). Best-effort:
+# a progress write must never abort the sync, so every failure is swallowed.
+PROGRESS_PATH = CACHE_DIR / ".sync_progress.json"
+
+
+def write_progress(
+    status: str,
+    phase: str | None = None,
+    done: int | None = None,
+    total: int | None = None,
+    current: str | None = None,
+) -> None:
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(
+            PROGRESS_PATH,
+            json.dumps(
+                {
+                    "status": status,
+                    "phase": phase,
+                    "done": done,
+                    "total": total,
+                    "current": current,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                },
+                default=str,
+            ),
+        )
+    except Exception:  # noqa: BLE001 - best-effort progress, never abort the sync
+        pass
 
 # The two Norgate databases that between them cover every US equity symbol Norgate has ever
 # served — live and delisted. `norgatedata.database_symbols(name)` lists a database's full
@@ -175,6 +207,8 @@ def sync_classifications(symbols: list[str], manifest: dict, progress_every: int
     `sync_symbol_price` -- never aborts the whole run."""
     sector_map = read_sector_map()
     errors = 0
+    total = len(symbols)
+    write_progress("running", phase="classifications", done=0, total=total)
     for i, symbol in enumerate(symbols, start=1):
         try:
             sector = norgatedata.classification_at_level(symbol, "GICS", "Name", 1)
@@ -187,6 +221,7 @@ def sync_classifications(symbols: list[str], manifest: dict, progress_every: int
         if progress_every and i % progress_every == 0:
             print(f"  ...{i}/{len(symbols)} ({len(sector_map)} classified, {errors} errors)")
             write_sector_map(sector_map)
+            write_progress("running", phase="classifications", done=i, total=total, current=symbol)
 
     write_sector_map(sector_map)
     manifest["classifications"] = manifest.get("classifications", {})
@@ -209,14 +244,18 @@ def sync_prices(
 ) -> None:
     feed = NorgateFeed()
     counts: dict[str, int] = {}
+    total = len(symbols)
+    write_progress("running", phase="prices", done=0, total=total)
     for i, symbol in enumerate(symbols, start=1):
         status = sync_symbol_price(feed, symbol, end, lookback_days, manifest, force_full)
         counts[status] = counts.get(status, 0) + 1
         if progress_every and i % progress_every == 0:
             print(f"  ...{i}/{len(symbols)} ({counts})")
             save_manifest(manifest)
+            write_progress("running", phase="prices", done=i, total=total, current=symbol)
     print(f"  done: {counts}")
     save_manifest(manifest)
+    write_progress("running", phase="prices", done=total, total=total)
 
 
 def main() -> None:
@@ -256,6 +295,8 @@ def main() -> None:
     end = date.fromisoformat(args.end)
     manifest = load_manifest()
 
+    write_progress("running")  # clear any stale snapshot from a previous (possibly killed) run
+
     symbols_to_sync: list[str] = list(args.symbols or [])
     if args.all_equities:
         for db in EQUITY_DATABASES:
@@ -274,11 +315,14 @@ def main() -> None:
         save_manifest(manifest)
 
     if args.all_major_indices:
-        for index_symbol in MAJOR_INDICES:
+        total_indices = len(MAJOR_INDICES)
+        for n, index_symbol in enumerate(MAJOR_INDICES, start=1):
             print(f"Syncing membership for {index_symbol}...")
+            write_progress("running", phase="membership", done=n - 1, total=total_indices, current=index_symbol)
             frame = sync_membership_incremental(index_symbol, f"{index_symbol} Current & Past", manifest)
             print(f"  {index_symbol}: {len(frame.columns)} historical constituents cached")
             save_manifest(manifest)
+            write_progress("running", phase="membership", done=n, total=total_indices, current=index_symbol)
 
     if args.sync_classifications:
         classification_symbols = list(args.symbols) if args.symbols else [
@@ -289,6 +333,7 @@ def main() -> None:
         save_manifest(manifest)
 
     save_manifest(manifest)
+    write_progress("done")  # final snapshot; the status endpoint only surfaces progress while running
 
 
 if __name__ == "__main__":

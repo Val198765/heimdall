@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { apiGet, apiPut } from "@/lib/api";
+import { apiGet, apiPost, apiPut } from "@/lib/api";
 
 type EngineSettings = {
   rebalance_frequency: string;
@@ -43,6 +43,15 @@ type AutoSyncStatus = {
   last_attempt_date: string | null;
   last_error: string | null;
   latest_cached_trading_day: string | null;
+  is_running: boolean;
+  sync_progress: {
+    status?: string;
+    phase?: string;
+    done?: number | null;
+    total?: number | null;
+    current?: string | null;
+    updated_at?: string | null;
+  } | null;
 };
 
 export default function SettingsPage() {
@@ -51,16 +60,38 @@ export default function SettingsPage() {
   const [coverage, setCoverage] = useState<DataCoverage | null>(null);
   const [rfStatus, setRfStatus] = useState<RiskFreeRateStatus | null>(null);
   const [autoSync, setAutoSync] = useState<AutoSyncStatus | null>(null);
+  const [syncTrigger, setSyncTrigger] = useState<"idle" | "starting" | "error">("idle");
 
   useEffect(() => {
     apiGet<EngineSettings>("/settings").then(setSettings).catch(() => setStatus("error"));
     apiGet<DataCoverage>("/data-coverage").then(setCoverage).catch(() => {});
     apiGet<RiskFreeRateStatus>("/settings/risk-free-rate-status").then(setRfStatus).catch(() => {});
-    const loadAutoSync = () => apiGet<AutoSyncStatus>("/data-status/auto-sync").then(setAutoSync).catch(() => {});
-    loadAutoSync();
-    const t = setInterval(loadAutoSync, 30_000);
-    return () => clearInterval(t);
   }, []);
+
+  // Poll the auto-sync status -- fast (5s) while a sync is running so the progress bar moves,
+  // slow (30s) otherwise. Re-creates the interval only when the running flag flips.
+  useEffect(() => {
+    const loadAutoSync = () =>
+      apiGet<AutoSyncStatus>("/data-status/auto-sync").then(setAutoSync).catch(() => {});
+    loadAutoSync();
+    const ms = autoSync?.is_running ? 5_000 : 30_000;
+    const t = setInterval(loadAutoSync, ms);
+    return () => clearInterval(t);
+  }, [autoSync?.is_running]);
+
+  const triggerSync = async () => {
+    setSyncTrigger("starting");
+    try {
+      await apiPost<{ ok: boolean }>("/data-status/auto-sync/trigger", {});
+      setSyncTrigger("idle");
+    } catch {
+      // 409 = already running (or a network error) -- re-read so the UI matches reality.
+      setSyncTrigger("error");
+    }
+    apiGet<AutoSyncStatus>("/data-status/auto-sync").then(setAutoSync).catch(() => {});
+  };
+
+  const syncBusy = autoSync?.is_running || syncTrigger === "starting";
 
   if (!settings) {
     return <p style={{ color: "var(--text-muted)" }}>Loading settings…</p>;
@@ -324,8 +355,22 @@ export default function SettingsPage() {
       </div>
 
       <div className="panel mt-4 p-5">
-        <div className="panel-label mb-3">Data Cache Coverage</div>
-        <AutoSyncNote autoSync={autoSync} />
+        <div className="mb-3 flex items-center justify-between gap-3">
+          <span className="panel-label">Data Cache Coverage</span>
+          <button
+            onClick={triggerSync}
+            disabled={syncBusy}
+            className="rounded border px-2.5 py-1 text-[11px] transition-colors"
+            style={{
+              borderColor: "var(--border)",
+              color: syncBusy ? "var(--text-muted)" : "var(--series-1)",
+              cursor: syncBusy ? "default" : "pointer",
+            }}
+          >
+            {syncBusy ? "Syncing…" : "Sync now"}
+          </button>
+        </div>
+        <AutoSyncNote autoSync={autoSync} triggerError={syncTrigger === "error"} />
         {!coverage && <p className="text-[12px]" style={{ color: "var(--text-muted)" }}>Loading…</p>}
         {coverage && (
           <div className="grid gap-4">
@@ -409,7 +454,13 @@ function CoverageTile({ label, value, tone = "neutral" }: { label: string; value
   );
 }
 
-function AutoSyncNote({ autoSync }: { autoSync: AutoSyncStatus | null }) {
+const SYNC_PHASE_LABELS: Record<string, string> = {
+  prices: "Prices",
+  membership: "Index membership",
+  classifications: "GICS classifications",
+};
+
+function AutoSyncNote({ autoSync, triggerError }: { autoSync: AutoSyncStatus | null; triggerError?: boolean }) {
   if (!autoSync) return null;
 
   const fmt = (iso: string | null) => (iso ? new Date(iso).toLocaleString() : "—");
@@ -420,12 +471,47 @@ function AutoSyncNote({ autoSync }: { autoSync: AutoSyncStatus | null }) {
   const todayIso = new Date().toISOString().slice(0, 10);
   const attemptedToday = autoSync.last_attempt_date === todayIso;
 
-  const syncInProgress = attemptedToday && autoSync.last_sync_started_at && !autoSync.last_sync_finished_at;
+  // Live progress bar while a sync is executing (is_running from the backend, driven by the
+  // in-memory start/finish timestamps -- never by a stale progress file).
+  if (autoSync.is_running) {
+    const p = autoSync.sync_progress;
+    const total = p?.total ?? 0;
+    const done = p?.done ?? 0;
+    const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : null;
+    const phase = p?.phase ? (SYNC_PHASE_LABELS[p.phase] ?? p.phase) : null;
+    return (
+      <div className="mb-3" style={{ color: "var(--text-secondary)" }}>
+        <p className="text-[11px]">
+          Sync running since {fmt(autoSync.last_sync_started_at)}
+          {phase ? <> — {phase}</> : null}
+          {p?.current ? <> · {p.current}</> : null}
+        </p>
+        {pct !== null && (
+          <div className="mt-1.5 flex items-center gap-2">
+            <div
+              className="h-1.5 flex-1 overflow-hidden rounded-full"
+              style={{ background: "var(--panel-raised)" }}
+            >
+              <div
+                className="h-full rounded-full transition-all"
+                style={{ width: `${pct}%`, background: "var(--series-1)" }}
+              />
+            </div>
+            <span className="tabular shrink-0 text-[11px]" style={{ color: "var(--text-muted)" }}>
+              {pct}% · {done.toLocaleString()} / {total.toLocaleString()}
+            </span>
+          </div>
+        )}
+        <p className="mt-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
+          Progress refreshes every few seconds. The first catch-up run is the slow one
+          (incremental ~16k symbols through NDU); later daily runs are fast.
+        </p>
+      </div>
+    );
+  }
 
   let line: React.ReactNode;
-  if (syncInProgress) {
-    line = <>Auto-sync started {fmt(autoSync.last_sync_started_at)} and is running now…</>;
-  } else if (attemptedToday && autoSync.last_sync_ok === false) {
+  if (attemptedToday && autoSync.last_sync_ok === false) {
     line = (
       <>
         Auto-sync ran today but failed — check the backend log.{" "}
@@ -443,10 +529,18 @@ function AutoSyncNote({ autoSync }: { autoSync: AutoSyncStatus | null }) {
     );
   }
 
-  const tone = attemptedToday && autoSync.last_sync_ok === false ? "var(--status-critical)" : "var(--text-muted)";
+  const tone =
+    attemptedToday && autoSync.last_sync_ok === false
+      ? "var(--status-critical)"
+      : triggerError
+        ? "var(--status-critical)"
+        : "var(--text-muted)";
   return (
     <p className="mb-3 text-[11px]" style={{ color: tone }}>
       {line}
+      {triggerError && !(attemptedToday && autoSync.last_sync_ok === false) && (
+        <> A sync was already running, so no new one was started.</>
+      )}
     </p>
   );
 }

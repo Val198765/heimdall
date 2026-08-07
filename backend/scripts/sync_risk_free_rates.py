@@ -28,6 +28,13 @@ from pathlib import Path
 
 import pandas as pd
 
+# Apply HEIMDALL_NORGATE_API_URL so this script also reaches a host-side NDU when run inside
+# a container (same override app/data/norgate_feed.py applies for the main app; no-op on the
+# host where the default matches the package's own localhost base).
+from app.data.norgate_feed import _apply_norgate_api_url_override
+
+_apply_norgate_api_url_override()
+
 RATES_DIR = Path(__file__).resolve().parent.parent / "data" / "cache" / "rates"
 OUTPUT_PATH = RATES_DIR / "risk_free_rate_daily.parquet"
 

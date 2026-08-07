@@ -40,6 +40,18 @@ npm run dev
 Open `http://localhost:3000`. The frontend expects the backend at `http://localhost:8000/api`
 by default — override with `NEXT_PUBLIC_API_URL` if needed.
 
+**Or run the whole stack in Docker** (backend + frontend; Linux containers, no host venv/node
+needed):
+
+```bash
+docker compose up --build        # backend on :8000, UI on :3000 (both localhost-only)
+```
+
+The compose file mounts `backend/data` as a shared volume, so Norgate cache sync still runs
+**on the host** (Windows/NDU-bound — see below) and the container reads the same files. The
+MCP server runs inside the container too — see [docs/MCP.md](docs/MCP.md#docker) for how a
+local agent registers it.
+
 Everything above gets you backtesting, strategy building, portfolio construction, and risk/
 optimization. Two pieces are optional and only matter if you need them:
 - **Live paper trading** needs Interactive Brokers TWS/Gateway running locally — see
@@ -58,7 +70,7 @@ optimization. Two pieces are optional and only matter if you need them:
 | Risk & Optimization | `/risk` | Bounds-constrained mean-variance/risk-budgeted/Treynor-Black optimizer across sleeves, with risk-profile presets, an efficient frontier chart, stress testing, and net-of-cost performance |
 | Live Trading | `/live` | Connect to an IBKR paper account, see current holdings vs. target weights, and place holdings-aware rebalancing orders through the same strategy/portfolio code path used in backtests |
 | Settings | `/settings` | Universe, benchmark, rebalance timing, leverage cap, mode, and the cost/financing model defaults (AUM, commission, slippage, MER, financing rate/spread, collateral haircut) |
-| MCP (agent API) | `python -m app.mcp` | Model Context Protocol server for local AI assistants: list strategies/portfolios, check data coverage, backtest strategies or saved portfolios, optimize, pull tear sheets — read-only, stdio by default. See [docs/MCP.md](docs/MCP.md) |
+| MCP (agent API) | `python -m app.mcp` | Model Context Protocol server for local AI assistants: list strategies/portfolios, check data coverage, backtest strategies or saved portfolios, optimize, pull tear sheets — read-only by default (stdio); write tools (save/update/delete strategies, update settings) opt-in behind `HEIMDALL_MCP_ENABLE_WRITE_TOOLS` with an append-only audit log. See [docs/MCP.md](docs/MCP.md) |
 
 ## Cost & financing model
 
@@ -188,10 +200,11 @@ npx tsc --noEmit                             # typecheck
 See [docs/ROADMAP.md](docs/ROADMAP.md) for the full history of what's shipped and
 [docs/ENGINE_ISSUES.md](docs/ENGINE_ISSUES.md) / [docs/FUTURE_IDEAS.md](docs/FUTURE_IDEAS.md) for
 open work. As of 2026-08-06, the audit's Phase E performance pass is done (see
-[docs/AUDIT_PLAN.md](docs/AUDIT_PLAN.md)) and the read-only MCP server ships
-([docs/MCP.md](docs/MCP.md)) with a global background-job concurrency cap. What remains open
-from the audit: rate limiting, path-traversal guards on feed symbols, and the auto-sync
-filesystem lock (Phase F — only meaningful before any network exposure), plus:
+[docs/AUDIT_PLAN.md](docs/AUDIT_PLAN.md)), the read-only MCP server ships
+([docs/MCP.md](docs/MCP.md)) with a global background-job concurrency cap, Phase 2 MCP write
+tools are behind `HEIMDALL_MCP_ENABLE_WRITE_TOOLS` with an append-only audit log, and the
+Phase F path-traversal guards + auto-sync filesystem lock are closed. What remains open:
+rate limiting (Phase F — deliberately deferred while localhost-only), plus:
 
 - **Full process isolation for strategy code** — the execution-timeout work above bounds *slow*
   code (a wall-clock deadline between rebalance days, plus a background-job runtime limit), but
@@ -202,9 +215,9 @@ filesystem lock (Phase F — only meaningful before any network exposure), plus:
 - **A GICS fundamental factor model** as a v2 beyond the PCA statistical factor model, if PCA's
   purely statistical decomposition proves insufficient in practice (see
   [docs/FUTURE_IDEAS.md](docs/FUTURE_IDEAS.md) #5).
-- **MCP Phase 2/3** — write tools (save/update strategies, settings) and live gating
-  (two-step rebalance confirmation), both behind the config flags already added in
-  [docs/MCP.md](docs/MCP.md).
+- **MCP Phase 2/3** — write tools (save/update strategies, settings) **done 2026-08-06** behind
+  `HEIMDALL_MCP_ENABLE_WRITE_TOOLS` with an append-only audit log; live gating (two-step
+  rebalance confirmation, `HEIMDALL_MCP_ENABLE_LIVE_TOOLS`) remains — see [docs/MCP.md](docs/MCP.md).
 
 ## License
 

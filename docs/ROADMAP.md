@@ -460,4 +460,85 @@ Backend suite: 421 passing (was 409 at Phase E close-out). Frontend CI lint/tsc 
 Docs: `docs/MCP.md` new; AUDIT_PLAN Phase F marked done for the thread cap + MCP Phase 1;
 README gained an MCP row and an updated roadmap.
 
+### MCP Phase 2 write tools + Phase F security hardening — done (2026-08-06)
+- **MCP write tools** ([docs/MCP.md](docs/MCP.md), AUDIT_PLAN §6.5 P2): `app/mcp/tools_write.py`
+  — `save_strategy` / `update_strategy` / `delete_strategy` / `update_settings`, registered
+  only when `HEIMDALL_MCP_ENABLE_WRITE_TOOLS=true` (default off). Every accepted mutation is
+  recorded to a new append-only audit log (`core/mcp_audit.py` →
+  `backend/data/mcp_audit.jsonl`: timestamp, tool, args, operator). `update_settings` is a
+  partial update over a curated field subset (cost/financing/leverage/risk knobs; Reg-T
+  margin internals and tax defaults stay UI-only).
+- **Path-traversal guards** (AUDIT_PLAN Phase F #3): `app/data/symbol_validation.py`
+  (`validate_symbol` / `validate_index`) wired into every feed entry point that builds a
+  filename (`CachedFeed` reads+writes, `DuckDBFeed` bulk+membership, `CompositeFeed` all
+  entry points so the live fallback leg is covered) and into `/api/symbols` search.
+- **Auto-sync filesystem lock** (AUDIT_PLAN Phase F #4): `core/auto_sync.py::sync_lock()`
+  — non-blocking cross-process exclusive lock (`msvcrt.locking` / `fcntl.flock`) around
+  `_run_sync()` so two uvicorn workers can't launch cache-sync subprocesses concurrently.
+- Rate limiting (Phase F #2's remaining half) deliberately deferred — localhost-only +
+  edge IAM at deploy time; documented in AUDIT_PLAN Phase F.
+
+Backend suite: 480 passing (was 421 at the MCP Phase 1 entry; +59 tests total — Phase 2
+write tools + validation/lock guards). Ruff clean on all touched files.
+
+### Docker compose stack + MCP-in-docker — done (2026-08-06)
+- **`backend/Dockerfile`** (python:3.12-slim, editable install — required because every
+  store/feed resolves `data/` from `__file__` — non-root `heimdall` user, `uvicorn` on
+  8000) + **`frontend/Dockerfile`** (node:22 multi-stage: `npm ci` → `next build` with
+  `output: "standalone"` → runtime `node server.js` as `nextjs`) + **`docker-compose.yml`**
+  (backend+frontend published only on `127.0.0.1`, shared `./backend/data` volume, healthcheck
+  on `/api/health`, `env_file: backend/.env` optional).
+- **Auto-sync disabled in containers** via new `HEIMDALL_AUTO_SYNC_ENABLED` flag (default
+  true; `main.py` lifespan skips the loop when false) — the sync scripts are
+  Windows/NDU-bound and not shipped in the image; host-side sync writes into the shared
+  volume. Documented in `backend/.env.example`.
+- **MCP inside Docker** (docs/MCP.md "Docker"): stdio via
+  `docker compose exec -T backend python -m app.mcp` (client registration snippet included);
+  token-gated HTTP at `http://localhost:8000/mcp` unchanged.
+- **Fixed a real frontend build bug this exposed**: `NavShell.tsx`'s `useState` lazy
+  initializer read `window.localStorage` during static prerender → `next build` failed with
+  "window is not defined" (CI only ran tsc+eslint, never a production build). Guarded with
+  `typeof window === "undefined"`; **CI frontend job now also runs `npm run build`** so this
+  class of bug can't ship again.
+- ⚠️ → **Image build verified 2026-08-06**: `docker compose up --build` succeeded once the
+  Docker daemon was stable (Docker Desktop engine flapped on the first attempts — environment
+  issue, resolved by the operator). Smoke-tested live: backend `/api/health` 200, `/api/settings`
+  returns the host's saved settings (shared data volume works), frontend `/` 200 with
+  `<title>Heimdall</title>`, and the MCP stdio server runs inside the container via
+  `docker compose exec -T backend python -m app.mcp` — full initialize handshake + all 17
+  read-only tools listed.
+- **Two browser-connectivity bugs found + fixed while the user exercised the stack** (both
+  would have shipped silently otherwise):
+  1. **`frontend/.env.local` leaked into the image build** — `next build` loads `.env.local`,
+     which set `NEXT_PUBLIC_API_URL=http://localhost:8010/api` (the dev-server port), so the
+     baked bundle called :8010 while compose serves the API on :8000 → every browser fetch
+     failed ("no connectivity", settings not loading, backtests dead) even though the backend
+     was healthy. Fixed: `frontend/.dockerignore` now excludes `.env*`; the image gets its
+     API URL from an explicit `ARG NEXT_PUBLIC_API_URL=http://localhost:8000/api` in
+     `frontend/Dockerfile`, and docker-compose passes it explicitly.
+  2. **IPv6 loopback not published + narrow CORS** — compose bound only `127.0.0.1` while
+     browsers resolve `localhost` to `::1` first (connection refused → "Failed to fetch"),
+     and the backend whitelisted only `http://localhost:3000` (opening the UI at
+     `127.0.0.1:3000` would be CORS-blocked). Fixed: compose publishes `[::1]` alongside
+     `127.0.0.1` for both services, and CORS is now settings-driven
+     (`HEIMDALL_CORS_ORIGINS`, default both loopback spellings) + pinned by tests
+     (`tests/test_cors.py`).
+  3. **NDU indicator red in the container** — the NDU is a Windows-only app that can't run
+     in a Linux container, but its HTTP API (`:38889`) is reachable from the container via
+     `host.docker.internal` (verified live, no 451 remote-access block). Added
+     `HEIMDALL_NORGATE_API_URL` (default = the `norgatedata` package's own localhost base;
+     applied by `_apply_norgate_api_url_override()` in `app/data/norgate_feed.py`); compose
+     sets `http://host.docker.internal:38889/api/v1/` → `/api/data-status` returns
+     `ndu_connected: true` and the live fallback leg can pull uncached symbols from the
+     host's NDU.
+  4. **Stale cache in the container** — the container reads the shared Parquet cache, which
+     is only as fresh as the last sync; auto-sync was disabled in compose and no host sync
+     had run (cache showed 08-04 while NDU had 08-06). Fixed: `scripts/` is now shipped in
+     the backend image, `HEIMDALL_AUTO_SYNC_ENABLED=true` in compose, and
+     `sync_risk_free_rates.py` applies the NDU URL override too — the container auto-syncs
+     the shared cache daily against the host's NDU (cross-process lock keeps concurrent
+     host-side syncs safe). First catch-up run verified updating files live (AAPL → 08-06).
+  Verified browser-equivalent end-to-end: POST `/api/backtest/run/start` → poll
+  `/api/backtest/run/{id}` → `ok:true` with full series on real cached data.
+
 See [FUTURE_IDEAS.md](FUTURE_IDEAS.md) for what's still deferred and why.

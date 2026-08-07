@@ -15,6 +15,8 @@ import json
 import pytest
 from mcp.server.fastmcp import FastMCP
 
+from app.core import mcp_audit, settings_store, strategy_store
+from app.core.config import settings
 from app.mcp import tools_read
 from app.mcp.server import build_mcp
 
@@ -54,6 +56,9 @@ def test_registers_read_tools_only(mcp: FastMCP):
     # No write/live tools by default (gated behind HEIMDALL_MCP_ENABLE_WRITE_TOOLS /
     # HEIMDALL_MCP_ENABLE_LIVE_TOOLS).
     assert "save_strategy" not in names
+    assert "update_strategy" not in names
+    assert "delete_strategy" not in names
+    assert "update_settings" not in names
     assert "get_live_account" not in names
 
 
@@ -246,3 +251,154 @@ def test_run_saved_portfolio_backtest_rejects_unknown_id(mcp: FastMCP, tmp_path,
         "end": "2024-02-15",
     })
     assert "error" in result
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 -- write tools (gated behind HEIMDALL_MCP_ENABLE_WRITE_TOOLS)
+# ---------------------------------------------------------------------------
+
+
+def _enable_write_tools(monkeypatch) -> FastMCP:
+    """Flag on + fresh server -- the default `mcp` fixture is built with the flag off."""
+    monkeypatch.setattr(settings, "mcp_enable_write_tools", True)
+    return build_mcp()
+
+
+def test_write_tools_registered_when_flag_on(monkeypatch):
+    mcp = _enable_write_tools(monkeypatch)
+    names = {t.name for t in asyncio.run(mcp.list_tools())}
+    assert {"save_strategy", "update_strategy", "delete_strategy", "update_settings"} <= names
+
+
+def test_write_tools_stay_out_when_flag_off(mcp: FastMCP):
+    # Covered by test_registers_read_tools_only too; keep the explicit gate check readable.
+    names = {t.name for t in asyncio.run(mcp.list_tools())}
+    assert not {"save_strategy", "update_strategy", "delete_strategy", "update_settings"} & names
+
+
+def test_save_update_delete_strategy_roundtrip(tmp_path, monkeypatch):
+    monkeypatch.setattr(strategy_store, "STRATEGIES_PATH", tmp_path / "strategies.json")
+    mcp = _enable_write_tools(monkeypatch)
+
+    saved = _call(mcp, "save_strategy", {
+        "name": "Momentum",
+        "code": EQUAL_WEIGHT_CODE,
+        "symbols": ["AAA", "BBB"],
+    })
+    assert "error" not in saved, saved
+    strategy_id = saved["id"]
+    assert saved["name"] == "Momentum"
+    assert saved["symbols"] == ["AAA", "BBB"]
+    assert saved["universe_index"] is None
+
+    # The library now contains it (same shape the read tool returns).
+    listed = _call(mcp, "list_strategies", {})
+    assert listed == {"strategies": [saved]}
+
+    # Full-replace update (PUT semantics).
+    updated = _call(mcp, "update_strategy", {
+        "strategy_id": strategy_id,
+        "name": "Momentum v2",
+        "code": EQUAL_WEIGHT_CODE,
+        "symbols": ["AAA"],
+    })
+    assert "error" not in updated, updated
+    assert updated["name"] == "Momentum v2"
+    assert updated["symbols"] == ["AAA"]
+    assert updated["id"] == strategy_id
+
+    # Unknown id -> clean error, no audit entry for a failed mutation.
+    missing = _call(mcp, "update_strategy", {
+        "strategy_id": "nope",
+        "name": "X",
+        "code": EQUAL_WEIGHT_CODE,
+        "symbols": ["AAA"],
+    })
+    assert "error" in missing
+
+    deleted = _call(mcp, "delete_strategy", {"strategy_id": strategy_id})
+    assert deleted == {"ok": True}
+    assert _call(mcp, "list_strategies", {}) == {"strategies": []}
+
+    gone = _call(mcp, "delete_strategy", {"strategy_id": strategy_id})
+    assert "error" in gone
+
+
+def test_save_strategy_requires_exactly_one_universe_source(tmp_path, monkeypatch):
+    monkeypatch.setattr(strategy_store, "STRATEGIES_PATH", tmp_path / "strategies.json")
+    mcp = _enable_write_tools(monkeypatch)
+
+    neither = _call(mcp, "save_strategy", {"name": "X", "code": EQUAL_WEIGHT_CODE})
+    assert "error" in neither
+    assert "exactly one" in neither["error"]
+
+    both = _call(mcp, "save_strategy", {
+        "name": "X",
+        "code": EQUAL_WEIGHT_CODE,
+        "symbols": ["AAA"],
+        "universe_index": "SPX",
+    })
+    assert "error" in both
+
+    # Nothing was persisted by the rejected calls.
+    assert _call(mcp, "list_strategies", {}) == {"strategies": []}
+
+
+def test_update_settings_is_partial_and_curated(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", tmp_path / "settings.json")
+    (tmp_path / "settings.json").write_text(json.dumps({
+        "aum": 5_000_000.0,
+        "mer_annual": 0.005,
+        "rebalance_frequency": "weekly",
+    }))
+    mcp = _enable_write_tools(monkeypatch)
+
+    result = _call(mcp, "update_settings", {"aum": 9_999_999.0, "commission_bps": 2.5})
+    assert "error" not in result, result
+    assert result["aum"] == 9_999_999.0
+    assert result["commission_bps"] == 2.5
+    # Unpassed fields keep their current values.
+    assert result["mer_annual"] == 0.005
+    assert result["rebalance_frequency"] == "weekly"
+    # And the persisted file reflects the partial update.
+    persisted = json.loads((tmp_path / "settings.json").read_text())
+    assert persisted["aum"] == 9_999_999.0
+    assert persisted["rebalance_frequency"] == "weekly"
+
+
+def test_update_settings_exposes_only_curated_fields(monkeypatch):
+    # The tool schema only advertises the curated subset -- compliance-sensitive fields
+    # (Reg-T margins, tax defaults) are not exposed to a client at all.
+    mcp = _enable_write_tools(monkeypatch)
+    schemas = {t.name: t.inputSchema for t in asyncio.run(mcp.list_tools())}
+    assert schemas["update_settings"]["properties"].keys() == {
+        "rebalance_frequency", "max_gross_leverage", "risk_free_rate",
+        "aum", "commission_bps", "slippage_bps", "mer_annual",
+        "financing_spread", "collateral_haircut", "short_borrow_bps",
+        "margin_mode", "allow_revolver",
+    }
+
+
+def test_write_tools_append_to_audit_log(tmp_path, monkeypatch):
+    monkeypatch.setattr(strategy_store, "STRATEGIES_PATH", tmp_path / "strategies.json")
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", tmp_path / "settings.json")
+    monkeypatch.setattr(mcp_audit, "MCP_AUDIT_PATH", tmp_path / "mcp_audit.jsonl")
+    mcp = _enable_write_tools(monkeypatch)
+
+    _call(mcp, "save_strategy", {
+        "name": "Audited",
+        "code": EQUAL_WEIGHT_CODE,
+        "symbols": ["AAA"],
+    })
+    _call(mcp, "update_settings", {"aum": 123456.0})
+
+    lines = (tmp_path / "mcp_audit.jsonl").read_text().strip().splitlines()
+    assert len(lines) == 2
+    first = json.loads(lines[0])
+    assert first["tool"] == "save_strategy"
+    assert first["args"]["name"] == "Audited"
+    assert first["operator"] == "mcp"
+    assert "timestamp" in first
+    second = json.loads(lines[1])
+    assert second["tool"] == "update_settings"
+    assert second["args"] == {"aum": 123456.0}

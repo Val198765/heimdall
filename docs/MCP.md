@@ -8,7 +8,7 @@ uses, with the same job/poll pattern and the same single-operator trust model.
 
 ## Status
 
-- **Phase 1 (read-only) — implemented.** 15 tools, 3 resources, 1 prompt.
+- **Phase 1 (read-only) — implemented.** 17 tools, 3 resources, 1 prompt.
 - Phase 2 (write tools) and Phase 3 (live gating) — **not implemented**, gated behind config
   flags that are ignored until the tools exist (see below).
 

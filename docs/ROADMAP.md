@@ -444,19 +444,20 @@ back to the earliest available rate. Backend suite: 409 passing (was 408 + 1 fai
 ### MCP read-only server + background-job concurrency cap — done (2026-08-06)
 Two Phase F items shipped ([docs/MCP.md](docs/MCP.md), [AUDIT_PLAN.md](docs/AUDIT_PLAN.md)
 Phase F #2/#5):
-- **Read-only MCP server** (`app/mcp/`, `mcp==1.9.4`): 15 tools over FastMCP — strategies,
-  portfolios, settings, data coverage, universes, symbol search, job-based backtest /
-  portfolio-backtest / optimize (start + poll), synchronous strategy run, and base64 PDF/Excel
-  tear sheets — plus `heimdall://` resources and a `summarize-strategy` prompt. Thin adapters
-  over the existing API handlers (never engine internals), one MCP compute job at a time,
-  stdio default transport (`python -m app.mcp`, zero network) with an optional token-gated
-  streamable-HTTP mount. Live-read tools implemented but off by default
-  (`HEIMDALL_MCP_ENABLE_LIVE_TOOLS`).
+- **Read-only MCP server** (`app/mcp/`, `mcp==1.9.4`): 17 tools over FastMCP — strategies,
+  portfolios (including running a **saved library portfolio** by id), settings, data coverage,
+  universes, symbol search, job-based backtest / portfolio-backtest / optimize (start + poll),
+  synchronous strategy run, and base64 PDF/Excel tear sheets — plus `heimdall://` resources and
+  a `summarize-strategy` prompt. Thin adapters over the existing API handlers (never engine
+  internals), one MCP compute job at a time, stdio default transport (`python -m app.mcp`, zero
+  network) with an optional token-gated streamable-HTTP mount. Live-read tools implemented but
+  off by default (`HEIMDALL_MCP_ENABLE_LIVE_TOOLS`).
 - **Global job thread cap** (`core/jobs.py` `MAX_CONCURRENT_JOBS`, default 2,
   env-overridable): CPU-bound backtests/optimizers queue in order instead of running all at
   once and thrashing the GIL. Applies to every job the REST API and MCP share.
 
-Backend suite: 418 passing (was 409). Docs: `docs/MCP.md` new; AUDIT_PLAN Phase F marked
-done for the thread cap + MCP Phase 1; README gained an MCP row and an updated roadmap.
+Backend suite: 421 passing (was 409 at Phase E close-out). Frontend CI lint/tsc now clean.
+Docs: `docs/MCP.md` new; AUDIT_PLAN Phase F marked done for the thread cap + MCP Phase 1;
+README gained an MCP row and an updated roadmap.
 
 See [FUTURE_IDEAS.md](FUTURE_IDEAS.md) for what's still deferred and why.

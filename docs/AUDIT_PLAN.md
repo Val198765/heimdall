@@ -285,8 +285,10 @@ Path A (recommended): backend-hosted agent endpoint `POST /api/agent/chat` (new 
 >   hardening (path traversal, atomic writes, error leakage, finite-value validation) stays in Phase A.
 > - Phase F below is adjusted accordingly (auth item removed; MCP unchanged).
 
-> **✅ Implementation status (2026-08-06): Phases A-E are implemented and verified.** Backend suite:
-> 409 passed, 0 new lint errors. The one pre-existing failure present at the 2026-08-04 close-out
+> **✅ Implementation status (2026-08-06): Phases A-E implemented and verified, plus Phase F
+> #2 (job thread cap) and #5 (MCP Phase 1 read-only server).** Backend suite: 421 passed, 0 new
+> lint errors; frontend `eslint .` and `tsc --noEmit` clean. The one pre-existing failure
+> present at the 2026-08-04 close-out
 > (`test_run_backtest_exposure_scaled_metrics_near_zero_for_dollar_neutral_strategy`) was fixed
 > during Phase E — see that phase's entry for the root cause (pre-rate-series windows getting
 > all-NaN risk-free rates) and the measured speedups.
@@ -330,7 +332,7 @@ Measured wins (before → after): `shrinkage_covariance` phi_hat ~44x (177.9ms �
 2. Rate limiting / job thread cap on `/backtest`, `/portfolio`, `/risk` — **thread cap done 2026-08-06** (`core/jobs.py` `MAX_CONCURRENT_JOBS` bounded semaphore, default 2, env-overridable; excess jobs queue in order instead of GIL-thrashing together). *Rate limiting itself still open (only matters if the edge IAM doesn't already throttle).*
 3. Path-traversal guards on symbol/index strings; feed symbol validation (§4.1).
 4. Auto-sync filesystem lock for multi-process safety (§4.1).
-5. MCP implementation per §6 (phases 1-3) — **Phase 1 (read-only) done 2026-08-06** (see `docs/MCP.md`): `app/mcp/` with 15 read-only tools + 3 resources + `summarize-strategy` prompt, stdio default transport (`python -m app.mcp`), token-gated streamable-HTTP mount, one-active-MCP-compute-job semaphore, `tests/test_mcp_tools.py` (8 tests, hermetic via FakeFeed). Phases 2 (write tools) and 3 (live gating) remain.
+5. MCP implementation per §6 (phases 1-3) — **Phase 1 (read-only) done 2026-08-06** (see `docs/MCP.md`): `app/mcp/` with 17 read-only tools (incl. `run_saved_portfolio_backtest` for library portfolios) + 3 resources + `summarize-strategy` prompt, stdio default transport (`python -m app.mcp`), token-gated streamable-HTTP mount, one-active-MCP-compute-job semaphore, `tests/test_mcp_tools.py` (11 tests, hermetic via FakeFeed). Phases 2 (write tools) and 3 (live gating) remain.
 
 ---
 
@@ -339,7 +341,7 @@ Measured wins (before → after): `shrinkage_covariance` phi_hat ~44x (177.9ms �
 - **Run:** `cd backend && .venv/Scripts/python -m pytest -q` and `.venv/Scripts/python -m ruff check .`; `cd frontend && npx eslint . && npx tsc --noEmit`.
 - Report tests that pin current behavior: `test_api_backtest.py:356-397` (PDF magic + sheet names), `test_api_margin_reports.py:83-114` (content types) — formatting rework is additive; keep them green and extend with the §5.4 verification checklist.
 - Tax changes must extend `test_taxes.py` / `test_tax_lots.py` / `test_margin_ledger.py` (existing wash-window, leap-day, short-flip, Reg T short-financing regressions must stay green).
-- After Phase F/MCP, extend `tests/conftest.py` `FakeFeed` fixtures to cover MCP tool tests.
+- MCP tool tests live in `tests/test_mcp_tools.py` (11 tests, hermetic via the same `FakeFeed` fixtures the API tests use — no real Norgate/DuckDB dependency). The GitHub Actions frontend job runs `eslint` + `tsc --noEmit`; both are clean on `dev` (2026-08-06, after the NavShell/BacktestResultPanel lint fixes).
 
 ---
 

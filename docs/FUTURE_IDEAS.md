@@ -121,7 +121,7 @@ fundamental factor model (using #4's sector data) is a natural v2.
 
 </details>
 
-## 6. Effective breadth (Clarke/de Silva/Thorley)
+## 6. Effective breadth (Clarke/de Silva/Thorley) — done (see ROADMAP.md §I)
 
 **What**: the Fundamental Law's `breadth()` currently counts non-zero positions per rebalance
 and annualizes by trading days — already documented in the code as overstating breadth under
@@ -135,11 +135,10 @@ this once the simple version has been validated against a few real strategies' r
 check whether the simple v1's implied IR is systematically too optimistic vs. realized before
 adding the more complex estimator).
 
-## 7. Deeper ex-post metrics
+## 7. Deeper ex-post metrics — done (see ROADMAP.md §G: grew from 7 to 18 metrics)
 
-`ex_post.py` has 7 metrics (IR, tracking error, active return, hit rate, max drawdown, Sharpe,
-benchmark Sharpe). Standard additions, all mechanical given the daily return series already in
-hand:
+`ex_post.py` had 7 metrics (IR, tracking error, active return, hit rate, max drawdown, Sharpe,
+benchmark Sharpe). Standard additions below, all shipped:
 - **Sortino ratio** (downside deviation instead of full volatility in the denominator)
 - **Calmar ratio** (annualized return / max drawdown)
 - **Omega ratio** (probability-weighted ratio of gains to losses above/below a threshold)
@@ -445,6 +444,44 @@ Sources consulted: [Bloomberg PORT / Aladdin / BarraOne feature comparison](http
 [Michaud resampled efficiency](https://www.ncbi.nlm.nih.gov/pmc/articles/PMC8066266/),
 [stress testing / scenario analysis best practice](https://ryanoconnellfinance.com/stress-testing-scenario-analysis/).
 
+## 18. Containerized IB Gateway ✅ DONE 2026-08-08 (see docker-compose.yml + README "Live trading in Docker")
+
+The Docker stack now ships its own IB Gateway in paper mode: the `ibgateway` service
+(`ghcr.io/gnzsnz/ib-gateway`, an IBC-based image with Xvfb + x11vnc) plus a `novnc` sidecar
+(`gotget/novnc`, websockify) giving a browser console at **http://localhost:6080** for the
+Gateway GUI — the 2FA surface. IBC auto-logs-in with `IBKR_USERNAME`/`IBKR_PASSWORD` from the
+project-root `.env`; the backend reaches it at `ibgateway:4004` (`HEIMDALL_IBKR_HOST`/
+`HEIMDALL_IBKR_PORT`, and 4004 was added to the `PAPER_PORTS` guard in
+`app/live/ibkr_client.py`). A host-installed Gateway remains supported by overriding those
+two vars back to `host.docker.internal`/4002.
+
+**Login story (the honest version, unchanged):** IB Gateway is a GUI Java app, so
+headless login needs (a) credentials the automation layer (IBC) submits at startup, and
+(b) an interactive surface for **2FA**: the noVNC console in the browser, where the human
+accepts IBKR's push prompt. IBKR's own docs discourage running TWS/Gateway on machines other
+than the one you personally use; on a laptop with Docker Desktop this is a moot point, but
+worth knowing. Two caveats that still apply:
+
+- **Read-only 2FA auto-accept** (`IBAPI_RO=yes` in some images): auto-accepts the read-only
+  session IBKR offers — note the latter is read-only for the FIRST connection only in some
+  flows, so full trading 2FA may still need a human. The gnzsnz image's knob is
+  `READ_ONLY_API`; we leave it `no` (we need trading on paper).
+- **Trusted-IPs nuance**: if the Gateway config restricts "Trusted IPs", add the backend
+  container's subnet IP (e.g. `172.18.0.0/16` members) — or set `0.0.0.0`/blank only if you
+  accept the risk, it's paper. `TWS_ACCEPT_INCOMING=yes` (set in compose) normally avoids
+  the popup entirely.
+
+**JKS / key store:** this image generates the key store on first login under the settings
+dir (`TWS_SETTINGS_PATH`, mounted to `./data/ibgateway`). If your account uses IBKR's Secure
+Login System, download the `.jks` from IBKR Client Portal → Settings → Secure Login System
+and drop it into that mounted folder before the first start; IB Gateway imports it during
+login. Treat the folder like a credential — it is gitignored.
+
+**Remembered lessons that apply here** (all in the shipped compose): publish BOTH `127.0.0.1`
+and `[::1]` loopbacks; never let a host `.env.local`/env file leak into an image build
+(frontend `.dockerignore` excludes `.env*`; the API URL comes from a Dockerfile ARG); and
+pass `IBKR_*` secrets via the root `.env` interpolation, never baked at build time.
+
 ## 19. UX/defaults feedback from a real Docker-stack test run (2026-08-08, not yet actioned)
 
 Raised while testing L/S 12-1 Momentum (S&P 500) against the live Docker stack. Four distinct
@@ -487,42 +524,4 @@ bugs, all are "worth checking" per the user's own framing.
    UI audit pass (Strategy Console, Portfolio Builder, Risk & Optimization, Settings) once the
    above are resolved, since some of the redundancy may resolve itself once #1-#4 land (e.g. a
    combined "index universe" toggle that also sets whole_shares removes one separate control).
-
-## 18. Containerized IB Gateway ✅ DONE 2026-08-08 (see docker-compose.yml + README "Live trading in Docker")
-
-The Docker stack now ships its own IB Gateway in paper mode: the `ibgateway` service
-(`ghcr.io/gnzsnz/ib-gateway`, an IBC-based image with Xvfb + x11vnc) plus a `novnc` sidecar
-(`gotget/novnc`, websockify) giving a browser console at **http://localhost:6080** for the
-Gateway GUI — the 2FA surface. IBC auto-logs-in with `IBKR_USERNAME`/`IBKR_PASSWORD` from the
-project-root `.env`; the backend reaches it at `ibgateway:4004` (`HEIMDALL_IBKR_HOST`/
-`HEIMDALL_IBKR_PORT`, and 4004 was added to the `PAPER_PORTS` guard in
-`app/live/ibkr_client.py`). A host-installed Gateway remains supported by overriding those
-two vars back to `host.docker.internal`/4002.
-
-**Login story (the honest version, unchanged):** IB Gateway is a GUI Java app, so
-headless login needs (a) credentials the automation layer (IBC) submits at startup, and
-(b) an interactive surface for **2FA**: the noVNC console in the browser, where the human
-accepts IBKR's push prompt. IBKR's own docs discourage running TWS/Gateway on machines other
-than the one you personally use; on a laptop with Docker Desktop this is a moot point, but
-worth knowing. Two caveats that still apply:
-
-- **Read-only 2FA auto-accept** (`IBAPI_RO=yes` in some images): auto-accepts the read-only
-  session IBKR offers — note the latter is read-only for the FIRST connection only in some
-  flows, so full trading 2FA may still need a human. The gnzsnz image's knob is
-  `READ_ONLY_API`; we leave it `no` (we need trading on paper).
-- **Trusted-IPs nuance**: if the Gateway config restricts "Trusted IPs", add the backend
-  container's subnet IP (e.g. `172.18.0.0/16` members) — or set `0.0.0.0`/blank only if you
-  accept the risk, it's paper. `TWS_ACCEPT_INCOMING=yes` (set in compose) normally avoids
-  the popup entirely.
-
-**JKS / key store:** this image generates the key store on first login under the settings
-dir (`TWS_SETTINGS_PATH`, mounted to `./data/ibgateway`). If your account uses IBKR's Secure
-Login System, download the `.jks` from IBKR Client Portal → Settings → Secure Login System
-and drop it into that mounted folder before the first start; IB Gateway imports it during
-login. Treat the folder like a credential — it is gitignored.
-
-**Remembered lessons that apply here** (all in the shipped compose): publish BOTH `127.0.0.1`
-and `[::1]` loopbacks; never let a host `.env.local`/env file leak into an image build
-(frontend `.dockerignore` excludes `.env*`; the API URL comes from a Dockerfile ARG); and
-pass `IBKR_*` secrets via the root `.env` interpolation, never baked at build time.
 

@@ -47,9 +47,24 @@ widely-recognized ones spanning large/mid/small cap across both major exchanges:
 Any other watchlist Norgate offers can still be synced on demand:
 `--watchlist "<Index> Current & Past" --index "<Index>"`.
 
-## What's in a cached price file (`backend/data/cache/prices/<SYMBOL>.parquet`)
+## Where prices actually live: one consolidated file, not one per symbol
 
-Indexed by `Date`. Columns, straight from `norgatedata.price_timeseries`:
+`scripts/sync_norgate_cache.py` writes every symbol's price history into a single file,
+`backend/data/cache/prices_all.parquet` (one `symbol` column, all symbols) — not the older
+one-file-per-symbol layout described below, which is now a read fallback only (for a cache
+that hasn't been re-synced since this changed). See
+[ENGINE_ISSUES.md](ENGINE_ISSUES.md) §12 for why: through Docker's Windows↔container bind
+mount, each of the old 16,066 individual file opens cost ~6.5ms (300-800x native), dominating
+real backtest time regardless of query speed. An already-synced cache can be migrated
+immediately with `scripts/migrate_price_cache.py` (no Norgate calls — pure local
+consolidation) instead of waiting for the next sync to touch every symbol. `DuckDBFeed.
+get_eod_bars_bulk` (`app/data/timeseries_db.py`) reads the consolidated file when present,
+falling back to the per-symbol layout otherwise.
+
+## What's in a cached price row (same columns whether read from the consolidated file or the legacy per-symbol layout)
+
+Indexed by `Date` (plus a `symbol` column in the consolidated file). Columns, straight from
+`norgatedata.price_timeseries`:
 
 | Column | Meaning |
 |---|---|
@@ -147,11 +162,14 @@ top-up of a couple of names before a specific backtest.
 
 ### Parallelism: the sync is fast now
 
-Every symbol is an independent HTTP pull + its own parquet file, so the sync fetches
+Every symbol is an independent HTTP pull, so the *fetch* still happens
 **concurrently through a thread pool** (`--parallel N`, default **8**; `--parallel 1` restores
-the old fully-sequential behavior). The first full sync (`--all-equities`, ~16k live +
-delisted US names) went from ~1 hour+ to a few minutes on a typical machine, and slow/backoff
-symbols (delisted names, NDU retries) overlap instead of blocking the queue. The daily
+the old fully-sequential behavior) -- that part hasn't changed. The *write* has: each symbol's
+fetched data is held in memory and the whole consolidated cache is written once at the end of
+the run (see the section above), not once per symbol as it used to be. The first full sync
+(`--all-equities`, ~16k live + delisted US names) went from ~1 hour+ to a few minutes on a
+typical machine, and slow/backoff symbols (delisted names, NDU retries) overlap instead of
+blocking the queue. The daily
 auto-sync (HEIMDALL_AUTO_SYNC_ENABLED) and the Settings "Sync now" button both get the
 default parallelism automatically. NDU is a localhost HTTP API and the `norgatedata` client
 is a thread-safe `requests.Session`, so bump `--parallel 16` freely on a beefier machine.

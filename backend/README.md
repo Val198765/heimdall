@@ -107,7 +107,8 @@ To manually verify against **real** Norgate data (requires NDU running):
   --start 1990-01-01
 ```
 
-Writes to `backend/data/cache/prices/{symbol}.parquet`, `backend/data/cache/membership/{index}.parquet`,
+Writes to `backend/data/cache/prices_all.parquet` (one consolidated file, all symbols — see
+[docs/DATA.md](../docs/DATA.md) for why), `backend/data/cache/membership/{index}.parquet`,
 `backend/data/cache/classifications/` (GICS sector/industry, via `--sync-classifications`), and
 `backend/data/cache/rates/risk_free_rate_daily.parquet` (via the separate
 `scripts/sync_risk_free_rates.py`). All gitignored — machine-local runtime state, not source —

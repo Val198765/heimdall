@@ -292,6 +292,8 @@ export default function StrategiesPage() {
             slower than the same calculation done with a couple of{" "}
             <code className="tabular">.iloc[scalar]</code> lookups or raw numpy, at the same
             universe size. Worth rewriting a hot per-symbol loop this way if a backtest feels slow.
+            Full guide: <code className="tabular">docs/WRITING_STRATEGIES.md</code> — the
+            contract, what&apos;s in scope, performance dos/don&apos;ts, and worked examples.
           </p>
 
           <div className="mt-3 border-t pt-3" style={{ borderColor: "var(--border)" }}>

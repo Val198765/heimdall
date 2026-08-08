@@ -1,160 +1,89 @@
-# Next Session — Handoff (written 2026-08-06, updated 2026-08-08)
+# Next Session — Handoff (written 2026-08-08)
 
-Work items queued for the next session, with the details needed to pick up cold. Everything
-below is verified current as of the 2026-08-08 session.
+Work items queued for the next session, with the details needed to pick up cold. Supersedes
+the previous version of this file, which was a completed handoff for the 2026-08-06/08-08
+audit work — everything in it shipped; see `docs/ROADMAP.md` for that history instead of this
+file now.
 
 ## Current state (so you don't re-audit)
 
-- **Backend suite: 515 passing, 0 failing** (`cd backend && .venv/Scripts/python -m pytest -q`).
-  (480 at the 08-06 close + 8 pending-actions store + 9 agent API + 7 agent chat + 4 MCP
-  live-tool tests this session.)
-- **Lint/typecheck clean:** `cd backend && .venv/Scripts/python -m ruff check .` (repo-wide
-  baseline = 5 pre-existing errors, all in files untouched by recent work: `app/analytics/
-  crowding.py` unused import, `app/engine/backtest.py:145,147` lambdas, `app/engine/
-  margin_ledger.py:115` ambiguous `l`, `tests/test_costs.py:77` unused var); `cd frontend &&
-  npx eslint .` and `npx tsc --noEmit` both exit 0; `npm run build` clean.
-- **GitHub Actions** `.github/workflows/tests.yml` runs backend pytest on `windows-latest`
-  and frontend eslint+tsc+build.
-- **Audit status:** Phases A–E done; Phase F #2 (job thread cap), #3 (path-traversal
-  guards), #4 (auto-sync lock), and #5 (MCP Phase 1 read-only + Phase 2 write tools + Phase 3
-  live gating) done. See `docs/AUDIT_PLAN.md` — the status block at §7 and the Phase E/F
-  entries are the current source of truth.
-- **Docs are current as of today:** `docs/MCP.md` (Phases 1-3), `docs/ROADMAP.md` (dated
-  entry 2026-08-08), `docs/ARCHITECTURE.md`, `README.md` (incl. "Live trading in Docker"),
-  `backend/README.md`, `docs/NEXT_SESSION.md` (this file).
-
-## How the MCP server works (context for Phase 2/3)
-
-- Package: `backend/app/mcp/` (`__init__.py`, `server.py`, `tools_read.py`, `__main__.py`).
-- Run it: `cd backend && .venv/Scripts/python -m app.mcp` (stdio; `PYTHONPATH=backend` from
-  repo root). Dep `mcp==1.9.4` is pinned in `backend/pyproject.toml` and installed in the
-  venv.
-- `tools_read.py` is thin adapters over the API handlers (`app/api/*`); `READ_TOOLS` /
-  `LIVE_READ_TOOLS` dicts at the bottom are the registry. `server.py::build_mcp()` registers
-  them via FastMCP, plus `heimdall://` resources and the `summarize-strategy` prompt.
-- Heavy compute tools return `{job_id}` and poll via `get_*_result` — they reuse
-  `core/jobs.py` (create_job/run_in_background/get_job) and a module-level
-  `_active_compute_job_id` semaphore (one MCP compute job at a time, in `tools_read.py`).
-- **Known FastMCP gotcha:** bare-list tool returns get split into one content block per
-  element — always return `{"key": [...]}` for lists (see `list_strategies`/`list_portfolios`).
-- Config keys live in `backend/app/core/config.py` Settings: `mcp_enabled`, `mcp_token`,
-  `mcp_enable_write_tools` (unused so far — Phase 2), `mcp_enable_live_tools`
-  (unused so far — Phase 3), all `HEIMDALL_` prefixed, read from `backend/.env`.
-- Tests: `backend/tests/test_mcp_tools.py` (11 tests) — hermetic via the conftest `client`
-  fixture's FakeFeed monkeypatching. Pattern: `build_mcp()` → `asyncio.run(mcp.call_tool(...))`
-  → `json.loads(contents[0].text)`; note `_call` helper handles empty-content (empty list).
-- Client registration already done: `.claude/launch.json` (`heimdall-mcp`) and
-  `reasonix.toml` (`[[plugins]] heimdall`, `PYTHONPATH=backend`).
+- **Backend suite: 575 passing, 0 failing** (`cd backend && .venv/Scripts/python -m pytest -q`).
+- **Lint:** `cd backend && .venv/Scripts/python -m ruff check .` — 6 pre-existing errors, all in
+  files untouched by recent work (`analytics/crowding.py` unused import, `engine/backtest.py`
+  two lambda-assignment style nits, `engine/margin_ledger.py` ambiguous `l`,
+  `tests/test_costs.py` unused var, `tests/test_mcp_tools.py` ambiguous `l`) — not a regression,
+  just never cleaned up; safe to fix opportunistically if you're already in one of those files.
+- **Frontend:** `cd frontend && npx eslint . && npx tsc --noEmit` both clean.
+- **This session's work** (2026-08-08, see `docs/ENGINE_ISSUES.md` §11/§12 for the full
+  numbers): request validation on leverage/risk fields; tax-lot doc corrections (the L/S
+  short-leg gaps `docs/ENGINE_ISSUES.md` §10 flagged were already fixed — docs were stale, not
+  the code); a real performance pass end to end — fixed `engine/strategy.py`'s per-symbol
+  DataFrame-slicing overhead, made multi-sleeve blends always parallelize, swapped Excel export
+  to xlsxwriter with direct bulk writes, **consolidated the Parquet price cache from one file
+  per symbol (16,066 files) into one file**, and **moved Docker's `/app/data` off a host bind
+  mount onto a native volume** — together an ~18-20x real-world speedup (22-24s → 1.2s on a
+  12-1 Momentum S&P 500 backtest against the live Docker stack); then a live-trading crash fix
+  (`SystemExit` from forking a worker process alongside the IBKR connection, plus a
+  `norgatedata` `sys.exit()` → normal-exception translation).
+- **Docker**: `docker-compose.yml`'s backend service now mounts a native volume
+  (`backend_data`), not `./backend/data`. A host-side `scripts/sync_norgate_cache.py` run no
+  longer works against the Docker deployment (the container's own daily auto-sync, HTTP-based,
+  covers it) — run it inside the container instead if a manual sync is ever needed. See
+  README.md's Docker section and `docs/ENGINE_ISSUES.md` §12.
 
 ---
 
-## Work queue (recommended order)
+## Work queue
 
-### 1. MCP Phase 2 — write tools ✅ DONE 2026-08-06
-Shipped this session: `app/mcp/tools_write.py` (`save_strategy` / `update_strategy` /
-`delete_strategy` / `update_settings`), registered only when `settings.mcp_enable_write_tools`
-is true; append-only audit log `core/mcp_audit.py` → `backend/data/mcp_audit.jsonl`
-(timestamp, tool, args, operator; every accepted mutation); `update_settings` is a partial
-update over a curated 12-field subset (Reg-T margins and tax defaults NOT exposed). 7 new
-tests in `tests/test_mcp_tools.py` (18 total). Docs: `docs/MCP.md`, AUDIT_PLAN §6.5 P2 +
-Phase F #5, README, ROADMAP. **Gotcha that bit this session:** FastMCP's tool-signature
-introspection crashes on string annotations — `tools_write.py` deliberately has **no**
-`from __future__ import annotations` (tools_read.py never had it).
+### 1. UX/defaults follow-up from real Docker-stack testing (docs/FUTURE_IDEAS.md §19)
 
-### 2. MCP Phase 3 — live gating ✅ DONE 2026-08-08
+Five items raised while testing against the live stack, none urgent, all need a short design
+pass before building:
+1. Should `whole_shares` default on when the universe is a dynamic index? Needs a "why" first
+   (dividend/split accounting? tax-lot reachability? Reg T realism?) before flipping a default
+   with real cost/behavior implications.
+2. Clarify what "full universe, any stock" actually means beyond the existing
+   `universeMode="symbols"` (already unconstrained) — might be "every cached symbol, no index
+   filter," a genuinely new mode, or just documentation.
+3. Proactive exposure scale-down instead of reactive forced-liquidation when there's no
+   revolver — needs a concrete buffer design, not just "scale down more."
+4. `max_gross_leverage` and `allow_revolver` are independent knobs today, which is confusing
+   (a Reg T run can set leverage > 1.0x with no revolver and reliably self-liquidate) — add a
+   UI warning for that combination, or couple the two more explicitly.
+5. General "too many buttons" UI audit, best done after #1-#4 land since some redundancy may
+   resolve itself (e.g. a combined toggle).
 
-Shipped this session: `app/mcp/tools_live.py` (`preview_rebalance` stages a pending action —
-no order is ever placed from MCP — + `list_pending_actions`, behind
-`HEIMDALL_MCP_ENABLE_LIVE_TOOLS`); `core/pending_actions_store.py` (TTL, idempotency-key
-dedupe, atomic claim→complete/release so a confirm executes exactly once); `app/api/agent.py`
-(`GET /agent/pending`, `POST /agent/confirm` — recomputes fresh via the shared
-`api/live._execute_submission`, `POST /agent/pending/{id}/cancel`); Pending Confirmations
-panel in `/live` + `/assistant`; `POST /agent/chat` (in-app agent loop over the same tool
-callables, OpenAI-compatible, `HEIMDALL_AGENT_*` config, one run at a time) + the
-`/assistant` page (nav gated on `NEXT_PUBLIC_AGENT_ENABLED`). `cancel_all_orders` stays out
-of MCP entirely. Tests: `test_pending_actions.py` (8), `test_api_agent.py` (9),
-`test_api_agent_chat.py` (7), 4 MCP live-tool tests in `test_mcp_tools.py` (22 total).
+### 2. Docker volume follow-through (optional)
 
-### 3. Phase F security items ✅ DONE 2026-08-06 (rate limiting deliberately deferred)
-- **Path-traversal guards** (Phase F #3): `app/data/symbol_validation.py`
-  (`validate_symbol` — strict ticker charset; `validate_index` — permissive for real index
-  names, rejects separators/`..`/control/Windows-reserved chars), wired into `CachedFeed`
-  (reads+writes), `DuckDBFeed` (bulk+membership), `CompositeFeed` (all entry points, so the
-  live fallback leg is covered) and `/api/symbols` search. Tests: `tests/test_symbol_validation.py`
-  + `test_api_symbols.py`.
-- **Auto-sync filesystem lock** (Phase F #4): `core/auto_sync.py::sync_lock()` —
-  non-blocking cross-process exclusive lock (`msvcrt.locking` / `fcntl.flock`, no-op fallback
-  with warning) around `_run_sync()`; second worker skips instead of racing. Tests in
-  `test_auto_sync.py`.
-- **Rate limiting** (Phase F #2's remaining half): **deferred by operator decision** —
-  localhost-only + edge IAM at deploy time; revisit only if that changes.
+The bind-mount → native-volume move (§12) fixed the dominant cost. Two smaller, optional
+follow-ons if more speed is ever needed:
+- Check whether this Docker Desktop install could also benefit from VirtioFS/synchronized-file-
+  share mode for any remaining host-touching paths (not urgent — the file-count fix removed
+  most of what made the old bridge cost matter).
+- The old `./backend/data` directory (507MB, includes the pre-consolidation per-symbol cache)
+  is still sitting on the host, unused by the running stack. Left in place deliberately (real
+  data, wasn't asked to delete it) — worth confirming with the user before cleaning it up.
 
-### 4. Dockerize the app ✅ DONE 2026-08-06 — build + smoke-test VERIFIED
+### 3. Deferred from the original audit (still genuinely open, low priority)
 
-Shipped: `backend/Dockerfile` (python:3.12-slim, **editable** install -- every store/feed
-resolves `data/` from `__file__`, so the `app` package must live at /app, not in
-site-packages; non-root `heimdall` user), `frontend/Dockerfile` (node:22 multi-stage with
-`output: "standalone"` added to `next.config.ts`), `docker-compose.yml` (127.0.0.1-only
-publishes, shared `./backend/data` volume, `/api/health` healthcheck, optional
-`env_file`), `.dockerignore` files, and new `HEIMDALL_AUTO_SYNC_ENABLED` flag (default true;
-compose sets false -- sync scripts are Windows/NDU-bound and not in the image). MCP-in-docker
-registration (`docker compose exec -T backend python -m app.mcp`) documented in docs/MCP.md.
-
-**Real bug found while validating the frontend image step**: `NavShell.tsx` `useState` lazy
-initializer read `window.localStorage` → `next build` (static prerender) failed. Fixed with a
-`typeof window === "undefined"` guard; **CI frontend job now runs `npm run build`** too
-(.github/workflows/tests.yml) so it can't regress.
-
-**Verified live** (after the operator stabilized Docker Desktop, whose engine was flapping):
-`docker compose up --build` green for both images; `/api/health` 200, `/api/settings`
-returns the host's saved settings (shared volume works), frontend `/` 200, and the MCP stdio
-server answered the initialize handshake + listed all 17 read-only tools inside the container.
-Teardown when done: `docker compose down`.
-
-**Two browser-connectivity bugs found while the operator exercised the stack (both fixed):**
-1. `frontend/.env.local` (`NEXT_PUBLIC_API_URL=http://localhost:8010/api`) leaked into the
-   image build → baked bundle called :8010, compose serves :8000 → all browser fetches failed.
-   Fixed: `.dockerignore` excludes `.env*`; `frontend/Dockerfile` takes
-   `ARG NEXT_PUBLIC_API_URL=http://localhost:8000/api`; compose passes it explicitly.
-2. Compose bound only IPv4 `127.0.0.1` (browsers resolve `localhost`→`::1` first) and CORS
-   allowed only `http://localhost:3000`. Fixed: publish `[::1]` too; CORS now
-   settings-driven (`HEIMDALL_CORS_ORIGINS`, both loopback spellings, `tests/test_cors.py`).
-Backtest verified end-to-end through the stack: `/api/backtest/run/start` → poll → `ok:true`.
-
-### 5. Optional / deferred (only if time, or when you want features)
-
-- `compile_on_rebalance` code caching keyed on code hash (`engine/runner.py:138`) — Low
-  from §3 audit table.
-- Identical-sleeve dedup in `engine/sleeves.py` — Low from §3 audit table.
-- Persistent process pool for parallel-sleeves mode (`engine/sleeves.py:112,203-207`) — Low,
-  documented ~2.2x win when enabled; only if parallel sleeves become default.
-- Future-ideas (NOT queued): full process isolation for strategy code, GICS fundamental
-  factor model, effective breadth, deeper ex-post metrics. See `docs/FUTURE_IDEAS.md` and
-  README's "What remains open" for rationale.
+- **Full process isolation for strategy code** — the execution-timeout work bounds *slow* code
+  but can't forcibly kill a hung `on_rebalance` call. Needs subprocess-based execution with a
+  real OS-level kill signal; only worth it if this is ever exposed beyond a single trusted
+  operator (see `docs/ARCHITECTURE.md#strategy-code-execution-trust-model`).
+- **Rate limiting** (Phase F) — deliberately deferred while localhost-only; revisit only if
+  that changes.
+- **A GICS fundamental factor model** as a v2 beyond the PCA statistical factor model, if PCA's
+  purely statistical decomposition proves insufficient in practice (`docs/FUTURE_IDEAS.md` #5).
 
 ---
 
 ## Verification checklist for the end of next session
 
 ```bash
-cd backend && .venv/Scripts/python -m pytest -q          # expect 515+ new tests, 0 failed
-cd backend && .venv/Scripts/python -m ruff check .       # expect ≤5 pre-existing errors, 0 new
-cd frontend && npx eslint . && npx tsc --noEmit && npm run build   # expect exit 0
+cd backend && .venv/Scripts/python -m pytest -q          # expect 575+ passing, 0 failed
+cd backend && .venv/Scripts/python -m ruff check .        # expect 6 pre-existing errors, 0 new
+cd frontend && npx eslint . && npx tsc --noEmit           # expect exit 0
 ```
 
-Then: update `docs/AUDIT_PLAN.md` (implementation status block + dated phase entries),
-`docs/ROADMAP.md` (dated entry), and commit + push (git ops require explicit user approval
-per the repo's git guardrails).
-
-## Open follow-ups (verified this session, queued)
-
-- **Containerized IB Gateway ✅ DONE 2026-08-08** — `ibgateway` service
-  (`ghcr.io/gnzsnz/ib-gateway`, IBC auto-login via root-`.env` `IBKR_USERNAME`/
-  `IBKR_PASSWORD`, paper mode) + `novnc` sidecar (browser console at http://localhost:6080
-  for login/2FA); backend wired to `ibgateway:4004`; `4004` in `PAPER_PORTS`; settings
-  volume `./data/ibgateway` (gitignored). Login story in README "Live trading in Docker" +
-  FUTURE_IDEAS #18. Host-Gateway path (`host.docker.internal:4002`) remains supported by
-  overriding `HEIMDALL_IBKR_HOST`/`PORT`.
-- **MCP Phase 3 — live gating ✅ DONE 2026-08-08** — see Work queue item 2 above. The only
-  remaining MCP-scope item is the optional external MCP *client* (Phase 2's
-  `HEIMDALL_MCP_CLIENT_SERVERS` / `client.py`), which was never part of the requested scope.
+Then: update `docs/ROADMAP.md` (dated entry) and `docs/ENGINE_ISSUES.md` if new findings came
+up, and commit + push (git ops require explicit user approval per the repo's git guardrails).

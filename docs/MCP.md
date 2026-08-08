@@ -217,7 +217,8 @@ Register that as the client command instead of `backend/.venv/Scripts/python.exe
 ```
 
 (`-T` disables the pseudo-TTY so stdin/stdout stay clean pipes for the stdio protocol.) The
-server reads the same mounted `./backend/data` stores as the host server would.
+server reads the same `/app/data` (a native Docker volume, not a host directory — see the
+README's Docker section) every other in-container process uses.
 
 **HTTP transport (remote/container-to-container access):** the token-gated mount works
 unchanged — set `HEIMDALL_MCP_ENABLE=true` and `HEIMDALL_MCP_TOKEN=<token>` in `backend/.env`

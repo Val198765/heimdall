@@ -48,11 +48,19 @@ cp .env.example .env        # optional: IBKR credentials for the containerized G
 docker compose up --build   # backend on :8000, UI on :3000, Gateway console on :6080
 ```
 
-The compose file mounts `backend/data` as a shared volume, so Norgate cache sync still runs
-**on the host** (Windows/NDU-bound — see below) and the container reads the same files. The
-MCP server runs inside the container too — see [docs/MCP.md](docs/MCP.md#docker) for how a
-local agent registers it. The IB Gateway now runs **inside** the stack (paper mode) — see
-[Live trading in Docker](#live-trading-in-docker) below for how login/2FA works.
+`/app/data` (settings, saved strategies/portfolios, the Norgate Parquet cache, the blotter)
+lives in a **native Docker volume**, not a host bind mount — every read/write stays inside the
+Linux VM instead of crossing the Windows↔container filesystem bridge, which measured 300-800x
+slower per file access than native (see [docs/ENGINE_ISSUES.md](docs/ENGINE_ISSUES.md) §12).
+Norgate sync runs via the container's own daily auto-sync (talks to NDU over HTTP — see below);
+a host-side `scripts/sync_norgate_cache.py` run is no longer a supported path for the Docker
+setup specifically (run it inside the container instead:
+`docker compose exec backend python scripts/sync_norgate_cache.py ...`), though running the
+whole backend natively (not in Docker, per the Quickstart above) still works exactly as before —
+there's no bridge to worry about outside Docker. The MCP server runs inside the container too —
+see [docs/MCP.md](docs/MCP.md#docker) for how a local agent registers it. The IB Gateway now runs
+**inside** the stack (paper mode) — see [Live trading in Docker](#live-trading-in-docker) below
+for how login/2FA works.
 
 Everything above gets you backtesting, strategy building, portfolio construction, and risk/
 optimization. Two pieces are optional and only matter if you need them:

@@ -23,7 +23,7 @@ import duckdb
 import pandas as pd
 
 from app.core.file_cache import memoized_file
-from app.data.cache_feed import CacheMissError, MEMBERSHIP_DIR, PRICES_DIR
+from app.data.cache_feed import CacheMissError, MEMBERSHIP_DIR, PRICES_CONSOLIDATED_PATH, PRICES_DIR
 from app.data.symbol_validation import validate_index, validate_symbol
 
 
@@ -46,11 +46,57 @@ class DuckDBFeed:
         return df
 
     def get_eod_bars_bulk(self, symbols: list[str], start: date, end: date) -> dict[str, pd.DataFrame]:
-        """One DuckDB scan across every requested symbol's Parquet file, instead of one
-        pandas.read_parquet call per symbol. Symbols with no cached file are silently omitted
-        (caller/CompositeFeed treats a missing key as a cache miss to fall back on)."""
+        """One DuckDB scan across every requested symbol's cached data, instead of one
+        pandas.read_parquet call per symbol. Symbols with no cached data are silently omitted
+        (caller/CompositeFeed treats a missing key as a cache miss to fall back on).
+
+        Prefers `PRICES_CONSOLIDATED_PATH` (one file, every symbol -- see its docstring in
+        cache_feed.py for why: through the Docker bind mount this app is actually deployed
+        behind, opening hundreds of small per-symbol files cost milliseconds *each*, dominating
+        real backtest wall time regardless of query speed). Falls back to the older one-
+        file-per-symbol layout when the consolidated file doesn't exist yet -- a cache that
+        hasn't been re-synced since this shipped still works, just at the old speed, rather than
+        breaking outright."""
         unique_symbols = list(dict.fromkeys(symbols))
         unique_symbols = [validate_symbol(s) for s in unique_symbols]
+        if not unique_symbols:
+            return {}
+
+        if PRICES_CONSOLIDATED_PATH.exists():
+            cur = self._con.cursor()
+            # Which of the requested symbols are cached *at all* -- separate from the date-range
+            # filter below, so a symbol with cached data entirely outside [start, end] still
+            # gets an empty-DataFrame entry (present key) rather than being indistinguishable
+            # from a symbol that was never cached (missing key -> `get_eod_bars`'s
+            # CacheMissError). Cheap: DuckDB only has to scan the `symbol` column for this.
+            present = set(
+                cur.execute(
+                    'select distinct symbol from read_parquet(?) where symbol in (select unnest(?::varchar[]))',
+                    [str(PRICES_CONSOLIDATED_PATH), unique_symbols],
+                ).df()["symbol"]
+            )
+            if not present:
+                return {}
+
+            frame = cur.execute(
+                """
+                select *
+                from read_parquet(?)
+                where "Date" >= ? and "Date" <= ? and symbol in (select unnest(?::varchar[]))
+                order by "symbol", "Date"
+                """,
+                [str(PRICES_CONSOLIDATED_PATH), pd.Timestamp(start), pd.Timestamp(end), unique_symbols],
+            ).df()
+
+            result: dict[str, pd.DataFrame] = {}
+            if not frame.empty:
+                frame = frame.set_index("Date")
+                for symbol, group in frame.groupby("symbol"):
+                    result[symbol] = group.drop(columns=["symbol"]).sort_index()
+            for s in present:
+                result.setdefault(s, pd.DataFrame())
+            return result
+
         paths = {s: PRICES_DIR / f"{s}.parquet" for s in unique_symbols}
         existing = {s: p for s, p in paths.items() if p.exists()}
         if not existing:

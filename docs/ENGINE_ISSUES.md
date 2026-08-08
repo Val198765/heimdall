@@ -98,19 +98,52 @@ once the app is actually deployed the way it's actually run (Docker Compose, per
 docker-compose.yml). This is now the single largest measured bottleneck in the whole app --
 worse than everything found in §11 combined, and specific to the deployment now in use.
 
-**Not yet fixed -- two independent angles, either alone would help, together would compound:**
-1. **Consolidate the per-symbol Parquet files into fewer, larger files** (e.g. one file per
-   index/watchlist, or a handful of shards) -- directly cuts the file-open count regardless of
-   the mount's per-syscall cost. Touches `scripts/sync_norgate_cache.py` (the writer) and
-   `data/timeseries_db.py`/`data/cache_feed.py` (the reader), and needs a migration path for
-   caches that already exist in the old one-file-per-symbol layout. The bigger, more durable fix.
-2. **Docker volume strategy**: a bind mount was a deliberate choice (host-side NDU sync needs to
-   write where the container reads), so this isn't a free swap -- but Docker Desktop's newer
-   VirtioFS/synchronized-file-share mechanisms are meaningfully faster than the legacy gRPC-FUSE
-   bridge for many-small-file access patterns; worth checking which one this Docker Desktop
-   install is actually using before assuming a config change alone would fix it.
-Neither implemented yet -- flagging for a decision on which (or both) to do, same posture as the
-Excel-export options in §11 were before that got picked.
+**Fixed (2026-08-08): consolidated the per-symbol Parquet files into one file.**
+`cache_feed.py` adds `PRICES_CONSOLIDATED_PATH` (`prices_all.parquet`, every symbol, one
+`symbol` column, written atomically via temp-file + `os.replace`, same pattern
+`core/atomic_store.py` uses for the JSON stores). `DuckDBFeed.get_eod_bars_bulk` prefers it,
+falling back to the old one-file-per-symbol layout when the consolidated file doesn't exist yet
+(an unmigrated cache still works, just at the old speed). `sync_norgate_cache.py`'s `sync_prices`
+now loads the whole existing consolidated cache into memory once up front (each worker thread
+updates only its own symbol's in-memory entry, so no lock is needed there), and writes the
+complete result back in one batched call at the end -- replacing what used to be ~16,000
+individual small-file reads *and* ~16,000 individual small-file writes with one read and one
+write. A one-time `scripts/migrate_price_cache.py` consolidates an already-synced cache
+immediately (no Norgate calls -- pure local file consolidation) rather than waiting for the next
+scheduled sync to touch every symbol.
+
+Measured on the real cache (16,066 symbols, run inside the actual `backend` container): the
+migration itself took **316s** (304s reading all 16,066 old files once -- the exact bind-mount
+tax this fix exists to stop paying repeatedly -- plus 13s to write the new consolidated file).
+After migrating, the same 12-1 Momentum (S&P 500) backtest that took **22-24s** at the top of
+this section now takes **3.7s end to end** (engine-reported compute time: 2.0s) -- a **~6x**
+real-world improvement, confirmed by re-profiling: `get_eod_bars_bulk` no longer appears in the
+profile's top functions at all; the remaining cost is entirely the strategy's own `.iloc`/column
+access (see §"the L/S 12-1 momentum" discussion below for that separate, smaller finding).
+Covered by `tests/test_cache_feed.py`, `tests/test_timeseries_db.py`,
+`tests/test_sync_norgate_cache.py`.
+
+**Fixed (2026-08-08): moved `/app/data` off the bind mount entirely.** Once the file-count fix
+above was in, the user pointed out the sharper version of the same idea: sync happens once a
+day but backtests run hundreds of times, so the bridge should only ever be crossed for the
+sync, not for every read. `docker-compose.yml`'s `backend` service now mounts a **native Docker
+volume** (`backend_data`) instead of `./backend/data`, for all of `/app/data` -- not just the
+price cache, but settings, saved strategies/portfolios, and the blotter too, none of which ever
+needed host visibility in the first place (they're written by the backend itself, not by the
+NDU-dependent host-side sync). The trade-off: a host-side `scripts/sync_norgate_cache.py` run
+can no longer write into the same place the container reads (a named volume isn't a host
+directory) -- the container's own daily auto-sync (already fetching from NDU over HTTP, not
+filesystem access) covers this, so nothing was lost; run the script inside the container
+instead if a manual sync is ever needed (`docker compose exec backend python
+scripts/sync_norgate_cache.py ...`).
+
+Existing data was migrated with a one-off `docker run` copying the old bind-mounted directory
+into the new volume (verified: settings, strategy/portfolio libraries, MCP audit log, and the
+already-consolidated price cache all present and correct afterward).
+
+Measured on top of the file-consolidation fix above: the same 12-1 Momentum (S&P 500) backtest
+that was at 3.7s after that fix is now **1.2s** -- another ~3x, and **~18-20x faster than the
+original 22-24s** this section started with.
 
 **Also fixed this session** (unrelated to the above, found while chasing the same "why is it
 slow" thread): `reporting/tear_sheet.py::render_excel` now uses `engine="xlsxwriter"` instead of

@@ -4,8 +4,18 @@
 #
 # What stays host-side, by design:
 #   - Norgate Data Updater (Windows-only app): the container reaches it over HTTP via
-#     HEIMDALL_NORGATE_API_URL (below) and auto-syncs the shared Parquet cache itself; a
-#     host-side `scripts/sync_norgate_cache.py` run remains a supported alternative.
+#     HEIMDALL_NORGATE_API_URL (below) and auto-syncs the Parquet cache itself, once per day.
+#     `/app/data` lives in a native Docker volume (backend_data, below), not a host bind mount
+#     -- every read/write to it (settings, saved strategies, the Norgate cache, the blotter)
+#     stays inside the Linux VM instead of crossing the Windows<->container filesystem bridge,
+#     which measured 300-800x slower per file access than native (see
+#     docs/ENGINE_ISSUES.md §12 -- that section's fix consolidated the price cache into one
+#     file; this removes the bridge for every other read too, and for the one file that's left).
+#     Trade-off: a host-side `scripts/sync_norgate_cache.py` run can no longer write into the
+#     same place the container reads (a native volume isn't a host directory) -- run it inside
+#     the container instead (`docker compose exec backend python scripts/sync_norgate_cache.py
+#     ...`), or run the whole backend natively (not in Docker) per the Quickstart above, where
+#     there's no bridge in the first place.
 #
 # The IB Gateway now runs IN the stack (ibgateway service, paper mode). It logs in
 # automatically with the credentials in the project-root .env (IBKR_USERNAME/IBKR_PASSWORD);
@@ -59,12 +69,16 @@ services:
       # (HEIMDALL_AUTO_SYNC_ENABLED above).
       HEIMDALL_NORGATE_API_URL: "http://host.docker.internal:38889/api/v1/"
     volumes:
-      # Shared runtime state: settings/library JSON + the Parquet cache. Host-side sync
-      # scripts write here; the container reads (and, via auto-sync, writes) the same files.
-      # NOTE: the container writes as uid 1000 (heimdall) -- on a Linux host the mounted
-      # backend/data must be writable by uid 1000 (Docker Desktop virtualizes ownership on
-      # Windows/macOS).
-      - ./backend/data:/app/data
+      # Runtime state: settings/library JSON, the Parquet cache, the blotter. A native Docker
+      # volume, not a host bind mount -- see the file-level comment at the top of this file for
+      # why. Not visible as a plain directory from the host; use `docker compose exec backend
+      # ls /app/data` (or `docker compose cp`) to inspect it, or `docker volume inspect
+      # nordgate_portfolio_terminal_backend_data` for its on-disk location if you need direct
+      # host access. No uid/gid dance needed the way the old bind mount required: the
+      # Dockerfile creates `/app/data` owned by uid 1000 (heimdall) before this mount point is
+      # ever used, and Docker seeds a fresh named volume from the image's existing directory
+      # (contents + ownership) the first time it's mounted -- a bind mount doesn't get that.
+      - backend_data:/app/data
     depends_on:
       ibgateway:
         condition: service_started
@@ -151,3 +165,9 @@ services:
       - "[::1]:6080:6080"
     depends_on:
       - ibgateway
+
+volumes:
+  # Native Docker volume for the backend's /app/data (settings, saved strategies/portfolios,
+  # the Norgate Parquet cache, the blotter) -- see the backend service's `volumes:` comment
+  # above for why this replaced a host bind mount.
+  backend_data:

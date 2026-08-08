@@ -10,7 +10,7 @@ from datetime import date
 
 import pandas as pd
 from fastapi import APIRouter, HTTPException, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.analytics.costs import CostModel, effective_short_borrow_bps
 from app.analytics.crowding import DEFAULT_FACTOR_PROXIES
@@ -93,28 +93,13 @@ class OptimizeRequest(BaseModel):
     benchmark_symbol: str
     start: date
     end: date
-    max_gross_leverage: float = 1.0
-    # Which objective decides sleeve weights:
-    #  - "risk_aversion": maximize mu.w - risk_aversion * w'Sigma w (mean_variance_weights).
-    #  - "risk_budget": maximize expected return subject to forecasted (ex-ante,
-    #    shrinkage-covariance) tracking error <= target_tracking_error.
-    #  - "volatility_target": maximize expected return subject to the portfolio's own
-    #    (sample-covariance) annualized volatility <= target_volatility -- same mechanics as
-    #    risk_budget, just against the raw sample covariance and framed as an absolute risk
-    #    dial rather than a shrinkage-model active-risk budget.
-    #  - "min_variance": ignore expected return entirely, solve for the smallest-variance point
-    #    fully invested to max_gross_leverage (min_variance_weights).
-    #  - "custom": run a user-supplied `weighting_code` script (see engine/weighting.py) --
-    #    the escape hatch for anything the four presets above can't express.
-    #  - "treynor_black": regress each sleeve's returns on a factor basket (the benchmark as the
-    #    market factor, plus `factor_proxies` below), solve active weights that maximize the
-    #    resulting factor-adjusted alpha subject to a residual tracking-error budget
-    #    (`target_tracking_error`), and report a beta-neutralizing core-allocation diagnostic --
-    #    see analytics/treynor_black.py. Replaces Black-Litterman.
+    max_gross_leverage: float = Field(1.0, gt=0.0, le=20.0)
+    # Which objective decides sleeve weights -- see docs/API.md's "POST /risk/optimize" section
+    # for what each of the five modes solves.
     optimize_mode: str = "risk_aversion"
-    risk_aversion: float = 3.0
-    target_tracking_error: float | None = None
-    target_volatility: float | None = None
+    risk_aversion: float = Field(3.0, gt=0.0)
+    target_tracking_error: float | None = Field(None, gt=0.0)
+    target_volatility: float | None = Field(None, gt=0.0)
     # Only used when optimize_mode == "custom": Python source defining
     # `compute_weights(mu, cov, sleeve_returns, bounds, max_gross_leverage) -> dict[str, float]`,
     # run in the same sandboxed-code mechanism as strategy `on_rebalance` code.
@@ -131,7 +116,7 @@ class OptimizeRequest(BaseModel):
     # by default since it's meaningfully more compute (n_resamples re-solves) than everything
     # else this endpoint does.
     run_resampling: bool = False
-    n_resamples: int = 300
+    n_resamples: int = Field(300, ge=1, le=10_000)
     # Off by default -- see `engine/sleeves.py::compute_sleeve_returns`'s `parallel` docstring
     # for the measurements behind this (threading: no real speedup; multiprocessing: ~2x on a
     # real 5-sleeve blend, at the cost of every worker re-fetching its own price data). Only
@@ -150,14 +135,10 @@ class OptimizeRequest(BaseModel):
     covariance_model: str = "shrinkage"
     n_factors: int | None = None
     # Cash floor applied to the *chosen* allocation after solving, regardless of optimize_mode --
-    # closes two real gaps found auditing cash/collateral handling (2026-08-01): built-in modes
-    # (risk_aversion/risk_budget/volatility_target/min_variance/treynor_black) already respect
-    # `max_gross_leverage` as a hard constraint of their own solve, but had no cash-floor concept
-    # at all; `optimize_mode="custom"` receives `max_gross_leverage` as an input its own script
-    # can choose to ignore, with nothing enforcing it afterward. `min_cash_pct=0.0` (the default)
-    # is a no-op -- see `engine/exposure.py::scale_to_investable_fraction`, applied uniformly to
-    # the final `weights` right after they're solved, whichever mode produced them.
-    min_cash_pct: float = 0.0
+    # see `engine/exposure.py::scale_to_investable_fraction`, applied uniformly to the final
+    # `weights` right after they're solved (also enforces the floor against a "custom" mode's
+    # own script, which could otherwise ignore max_gross_leverage entirely).
+    min_cash_pct: float = Field(0.0, ge=0.0, lt=1.0)
     # US federal tax-lot estimation, applied identically to every sleeve then aggregated at the
     # blend level -- same scoping/semantics as `api/portfolio.py::BlendRequest.tax_model` (only
     # takes effect when `tax_model.enabled`, requires `whole_shares=True`). `None` (the default)
@@ -834,11 +815,11 @@ class WalkForwardRequest(BaseModel):
     benchmark_symbol: str
     start: date
     end: date
-    max_gross_leverage: float = 1.0
+    max_gross_leverage: float = Field(1.0, gt=0.0, le=20.0)
     optimize_mode: str = "risk_aversion"
-    risk_aversion: float = 3.0
-    target_tracking_error: float | None = None
-    target_volatility: float | None = None
+    risk_aversion: float = Field(3.0, gt=0.0)
+    target_tracking_error: float | None = Field(None, gt=0.0)
+    target_volatility: float | None = Field(None, gt=0.0)
     weighting_code: str | None = None
     # Trading days used to fit weights on each step, and trading days those fixed weights are
     # then held out-of-sample before the window rolls forward and re-fits. Defaults: ~6 months

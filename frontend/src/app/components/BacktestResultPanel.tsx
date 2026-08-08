@@ -99,6 +99,20 @@ export type BacktestSeriesPoint = {
   benchmark_cum_return: number;
 };
 
+// US federal tax-lot estimate for a whole_shares=True run with tax_model.enabled -- see
+// backend/app/analytics/taxes.py::compute_tax_summary. Only populated under those two
+// conditions; absent (undefined/null) otherwise.
+export type TaxSummary = {
+  realized_short_term_gain: number;
+  realized_long_term_gain: number;
+  wash_sale_disallowed_total: number;
+  dividend_income: number;
+  tax_owed: number;
+  tax_by_year: Record<string, number>;
+  after_tax_nav: number;
+  after_tax_return: number;
+};
+
 export type Diagnostics = {
   elapsed_seconds: number;
   empty_weight_days: number;
@@ -141,6 +155,7 @@ export type BacktestResultShape = {
   // informational, never applied automatically. See engine/runner.py::compile_on_rebalance.
   recommended_margin_mode?: string | null;
   diagnostics?: Diagnostics | null;
+  tax_summary?: TaxSummary | null;
   error: string | null;
 };
 
@@ -636,6 +651,30 @@ export function BacktestResultPanel({
             Diagnostic only — Reg T/FINRA 4210 figures are a simplified static-percentage model,
             not real portfolio margining (TIMS) or an actual broker&apos;s house requirements
             (typically stricter). See Settings for the exact percentages used.
+          </p>
+        </div>
+      )}
+
+      {result.tax_summary && (
+        <div>
+          <div className="panel-label mb-3">Tax Summary (US federal estimate)</div>
+          <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+            <StatTile label="Short-Term Gain" value={dollar(result.tax_summary.realized_short_term_gain)} />
+            <StatTile label="Long-Term Gain" value={dollar(result.tax_summary.realized_long_term_gain)} />
+            <StatTile label="Dividend Income" value={dollar(result.tax_summary.dividend_income)} />
+            <StatTile
+              label="Wash-Sale Disallowed"
+              value={dollar(result.tax_summary.wash_sale_disallowed_total)}
+              tone={result.tax_summary.wash_sale_disallowed_total > 0 ? "bad" : "neutral"}
+            />
+            <StatTile label="Tax Owed" value={dollar(result.tax_summary.tax_owed)} tone="bad" />
+            <StatTile label="After-Tax NAV" value={dollar(result.tax_summary.after_tax_nav)} />
+            <StatTile label="After-Tax Return" value={pct(result.tax_summary.after_tax_return)} />
+          </div>
+          <p className="mt-2 text-[10.5px]" style={{ color: "var(--text-muted)" }}>
+            FIFO cost basis, short/long-term rates, wash-sale disallowance (26 U.S.C. §1091) —
+            federal estimate only, no state/local unless an additional rate is set in Settings.
+            See <code className="tabular">app/analytics/taxes.py</code> for the exact mechanics.
           </p>
         </div>
       )}

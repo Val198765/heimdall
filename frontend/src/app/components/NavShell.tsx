@@ -46,7 +46,9 @@ const SECTIONS = [
     heading: "Execution",
     items: [
       { href: "/live", label: "Live Trading" },
-      { href: "/assistant", label: "Assistant" },
+      ...(process.env.NEXT_PUBLIC_AGENT_ENABLED === "true"
+        ? [{ href: "/assistant", label: "Assistant" }]
+        : []),
     ],
   },
   {

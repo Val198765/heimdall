@@ -2,7 +2,7 @@ from collections.abc import Callable
 from datetime import date
 
 from fastapi import APIRouter, HTTPException, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.analytics.costs import CostModel
 from app.analytics.ex_post import compute_metrics, net_exposure_scaled_benchmark_return
@@ -45,8 +45,8 @@ class RunBacktestRequest(SleeveRunMixin):
     end: date
     cost_model: CostModel | None = None
     whole_shares: bool = False
-    min_cash_pct: float = 0.0
-    max_gross_leverage: float = 1.0
+    min_cash_pct: float = Field(0.0, ge=0.0, lt=1.0)
+    max_gross_leverage: float = Field(1.0, gt=0.0, le=20.0)
     # US federal tax-lot estimation (see analytics/taxes.py, engine/tax_lots.py) -- only takes
     # effect when `tax_model.enabled` is True, and requires `whole_shares=True` (the engine
     # raises a clear error otherwise, since there's no cost basis to track without real share

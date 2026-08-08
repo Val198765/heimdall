@@ -135,6 +135,33 @@ def test_run_backtest_exposure_scaled_metrics_near_zero_for_dollar_neutral_strat
     assert body["net_metrics"]["beta"] is not None
 
 
+def test_run_backtest_whole_shares_tax_mode_still_prices_the_short_leg(client: TestClient):
+    """Regression test: docs/ENGINE_ISSUES.md's "Gap A"/"Gap B" once described whole_shares=True
+    + tax_model.enabled runs as blind to an L/S strategy's short leg (short_borrow/short_mv
+    forced to 0, short positions never lot-tracked). `engine/share_accounting.py::run_share_based`
+    and `engine/tax_lots.py::TaxLotTracker` both split/track long and short separately today --
+    this locks that in so it can't silently regress back to the old combined-leverage behavior."""
+    resp = client.post(
+        "/api/backtest/run",
+        json={
+            "code": DOLLAR_NEUTRAL_CODE,
+            "symbols": ["AAA", "ZZZ"],
+            "benchmark_symbol": "ZZZ",
+            "start": "2024-01-01",
+            "end": "2024-03-15",
+            "whole_shares": True,
+            "tax_model": {"enabled": True},
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    # The short leg still costs real borrow fees...
+    assert body["cost_totals"]["total_short_borrow"] > 0
+    # ...and its realized P&L reaches the tax summary (not just the long leg's).
+    assert body["tax_summary"]["realized_short_term_gain"] != 0.0
+
+
 SHORT_ONLY_CODE = """
 def on_rebalance(snapshot):
     return {"AAA": -0.5, "BBB": -0.5}

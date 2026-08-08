@@ -12,6 +12,119 @@ except where marked "not yet measured."
 
 ---
 
+## 11. Performance at 40-year data scale (2026-08-08)
+
+**Context**: the Norgate cache is currently ~2 years deep; the plan is to grow it to ~40 years.
+Profiled the full pipeline at synthetic 40yr scale (10,080 trading days) crossed with 80- and
+500-symbol universes, real `time.perf_counter`/`cProfile` measurements, not estimates. Phase E's
+prior fixes (`precompute_slice_positions`, the redundant universe re-fetch,
+`brinson_fachler_over_time` vectorization, the shrinkage-covariance einsum rewrite) all still
+hold at this scale -- not re-litigated here.
+
+**Fixed:**
+- **`engine/strategy.py::slice_bars_up_to`** was the dominant cost of a wide-universe
+  `whole_shares=True` run -- a 40yr/80-symbol daily-rebalance-of-everything backtest spent up to
+  ~90% of wall time inside pandas' per-call DataFrame-slice construction (`.iloc[:n]`'s internal
+  `_slice`/`_engine`/`__finalize__` machinery), not the strategy's own math. `_fast_row_slice`
+  (new) bypasses `.iloc`'s generic-indexer dispatch and calls `DataFrame._mgr.get_slice` +
+  `_from_mgr` directly -- confirmed identical output via `.equals()`, measured ~40% faster per
+  call in isolation, ~15% faster end-to-end wall time on the worst-case scenario above (19.4s ->
+  16.4s). Falls back to plain `.iloc` on `AttributeError`. See `tests/test_strategy.py`.
+- **`engine/sleeves.py::compute_sleeve_returns`** now always parallelizes (own OS process per
+  sleeve) for any multi-sleeve blend against the real feed -- previously opt-in only, off by
+  default in Portfolio Builder/Risk & Optimization's UI (the request-level `parallel_sleeves`
+  field/UI toggle are gone; the `parallel` function argument is still accepted for backward
+  compatibility but no longer changes behavior). At 40yr/500-symbol scale a 3-sleeve blend
+  extrapolates to ~48s sequential vs. ~2x faster parallel, and even a 2-sleeve blend's spawn cost
+  is small next to a real backtest's own runtime -- not worth a conditional.
+- **`analytics/attribution.py::sector_exposure_over_time`**'s final reshape used `iterrows()`
+  (builds a full label-indexed `Series` per row just to discard it) -- replaced with
+  `to_dict(orient="index")`. Confirmed identical output, measured ~3.6x faster at 40yr/500-symbol
+  scale (267ms -> 73ms). Minor in absolute terms, cheap and safe to apply.
+
+**Confirmed fine, no action needed:** continuous-weight `BacktestEngine.run` (genuinely
+O(N x M) with a small constant, 500 symbols x 40yr in ~14s), `run_share_based`'s own day-loop,
+`margin_ledger.compute_margin_ledger`, the optimizer/shrinkage-covariance/Michaud-resampling path
+(all operate over sleeve count, not day count), `live/target_weights.py`'s fixed 45-day lookback
+(structurally independent of total cache depth), `reporting/tear_sheet.py::render_pdf` (bounded
+chart/table sizes regardless of series length), `analytics/crowding.py`/`liquidity.py`/
+`stress_testing.py`, `core/jobs.py`'s progress callback, both walk-forward engines (linear in
+window count, no redundant re-fetch found), and API-layer response serialization (Pydantic/JSON
+overhead is single-digit milliseconds even at a 10,080-point series). `data/timeseries_db.py::
+DuckDBFeed`'s bulk scan was also called fine here, based on a synthetic-Parquet benchmark --
+**that call was wrong, see §12: the real bottleneck was never the query, it was the filesystem
+underneath it, which a synthetic same-process benchmark can't reproduce.**
+
+**Fixed since, no longer open:** `reporting/tear_sheet.py::render_excel`'s N x M-cell scaling --
+see §12's "Also fixed" for what shipped (xlsxwriter swap + bypassing `to_excel` for the two wide
+sheets, ~2.6x faster: 140s -> 53s at the worst-case 40yr/500-symbol scale).
+
+---
+
+## 12. The real bottleneck the synthetic benchmarks above never saw: Docker bind-mount + one-file-per-symbol cache (2026-08-08)
+
+**Context**: §11's synthetic-data profiling said the engine and the data-read path were both
+fine. Then a real 12-1 Momentum (S&P 500) backtest, run against the actual Docker Compose stack
+(`docker compose up`) with real cached data (543 symbols, ~2 years, already synced -- not a cold
+cache), took **22-24 seconds** for a run the engine alone should do in under a second. Reproduced
+with `docker compose exec backend python -c "..."` + `cProfile` directly inside the running
+`backend` container, isolating the actual cause:
+
+```
+2811693 function calls (2731494 primitive calls) in 27.545 seconds
+   ncalls  tottime  cumtime  filename:lineno(function)
+        1   22.166   22.471  app/data/timeseries_db.py:48(get_eod_bars_bulk)
+      625    3.692    3.724  {built-in method posix.stat}
+```
+
+**Root cause, confirmed by isolating the two pieces separately:** `backend/data` (the Norgate
+Parquet cache) is a **host bind mount** into the Linux container (`docker-compose.yml`'s comment
+explains why: the cache-sync ETL is Windows-only/NDU-bound and has to run on the host, writing
+into the same directory the container reads). Docker Desktop's Windows<->Linux bind-mount bridge
+has real per-syscall overhead -- measured **`Path.exists()` at 6.5ms/call and `Path.stat()` at
+6.3ms/call** inside the container (a native filesystem does this in low *microseconds*, a
+300-800x difference). The cache itself is **one Parquet file per symbol** (confirmed: 16,066
+files, ~337MB total, ~21KB average file size) -- `get_eod_bars_bulk`'s single DuckDB
+`read_parquet([...paths])` query still has to open every one of those small files individually,
+so its cost is dominated by *file count*, not query complexity or row count. 600 individual
+`.exists()` calls alone cost ~3.9s; the DuckDB scan across those same 600 files cost ~20.4s.
+Neither the row count (543 symbols x ~500 days is tiny) nor DuckDB's own scan logic is the
+problem -- it's hundreds of small cross-VM file opens, each individually slow.
+
+**Why §11 missed this**: that pass benchmarked `DuckDBFeed` against synthetic Parquet files
+written and read in the *same host process* (no Docker, no bind mount) -- a fair test of the
+query/merge logic, but it silently assumed native-filesystem file-open costs, which don't hold
+once the app is actually deployed the way it's actually run (Docker Compose, per README/
+docker-compose.yml). This is now the single largest measured bottleneck in the whole app --
+worse than everything found in §11 combined, and specific to the deployment now in use.
+
+**Not yet fixed -- two independent angles, either alone would help, together would compound:**
+1. **Consolidate the per-symbol Parquet files into fewer, larger files** (e.g. one file per
+   index/watchlist, or a handful of shards) -- directly cuts the file-open count regardless of
+   the mount's per-syscall cost. Touches `scripts/sync_norgate_cache.py` (the writer) and
+   `data/timeseries_db.py`/`data/cache_feed.py` (the reader), and needs a migration path for
+   caches that already exist in the old one-file-per-symbol layout. The bigger, more durable fix.
+2. **Docker volume strategy**: a bind mount was a deliberate choice (host-side NDU sync needs to
+   write where the container reads), so this isn't a free swap -- but Docker Desktop's newer
+   VirtioFS/synchronized-file-share mechanisms are meaningfully faster than the legacy gRPC-FUSE
+   bridge for many-small-file access patterns; worth checking which one this Docker Desktop
+   install is actually using before assuming a config change alone would fix it.
+Neither implemented yet -- flagging for a decision on which (or both) to do, same posture as the
+Excel-export options in §11 were before that got picked.
+
+**Also fixed this session** (unrelated to the above, found while chasing the same "why is it
+slow" thread): `reporting/tear_sheet.py::render_excel` now uses `engine="xlsxwriter"` instead of
+`openpyxl`, and bypasses `pandas.DataFrame.to_excel` entirely for the two wide sheets
+(`Historical_Asset_Weights`, `Daily_Return_Contributions`) in favor of direct
+`worksheet.write_column` calls -- `to_excel` goes through pandas' own per-cell Python dispatch
+layer regardless of which engine is underneath it, so swapping the engine alone only captured
+part of the win. Measured **140s -> 53s (2.6x)** at the worst-case 40yr/500-symbol synthetic
+scale from §11; confirmed byte-for-byte equivalent formatting (header styling, freeze panes,
+number formats, conditional formatting, embedded chart, autofilters) via
+`tests/test_reporting_tear_sheet.py` + `tests/test_api_margin_reports.py`, both passing.
+
+---
+
 ## 10. Tax-lot tracking: open gaps found while walking through real L/S and beta-fund runs (2026-08-02)
 
 **Context**: US federal tax-lot cost-basis tracking (`engine/tax_lots.py`, `analytics/taxes.py`)
@@ -19,48 +132,43 @@ shipped this session, wired into `BacktestEngine.run`/`/backtest/run` behind `wh
 Verified end to end against two real runs on cached Dow/SPY data (an L/S 20-1 Momentum sleeve and
 a 70% SPY / 30% momentum-tilt blend) plus an independent audit agent -- all tax arithmetic
 (cost basis, gain, wash-sale disallowance, short/long-term netting, tax owed) checked out exactly
-by hand. Two real, unresolved gaps surfaced in the process, not yet fixed:
+by hand. Four gaps (A-D below) were originally found and left open; all four are now closed --
+see each entry for what changed and where the regression coverage lives.
 
-**Gap A: `whole_shares=True` mode has no long/short split, so tax tracking silently blinds the
-cost model to an L/S strategy's entire short leg.** `engine/share_accounting.py::run_share_based`
-computes one combined `leverage` series (gross exposure, no sign split); `engine/backtest.py`
-(lines ~458-463) then feeds that whole thing into `long_exposure` and hard-codes
-`short_exposure=0.0` whenever `whole_shares=True` -- a pre-existing, documented limitation
-("real short-share mechanics... are a bigger lift than this pass covers"), but tax-lot tracking's
-`whole_shares=True` requirement means turning tax tracking on for *any* L/S strategy now also
-turns short-borrow cost and Reg T short-collateral modeling *off*, with nothing in the API
-response warning of it. Verified concretely: running the same dollar-neutral L/S Dow strategy
-with `whole_shares=True` + `tax_model.enabled=True` showed `total_short_borrow=$0.00` and
-`short_mv=$0.00` in every margin-ledger row, vs. `$12,046`/`~$5.02M` respectively in the same
-strategy run the normal way (`whole_shares=False`). Fix would mean giving `run_share_based` real
-signed per-symbol share positions (long and short) instead of one unsigned leverage number --
-a genuine feature build, not a quick patch.
+**Gap A (fixed 2026-08-03, see `engine/share_accounting.py`'s module docstring): `whole_shares=True`
+mode now splits long/short properly.** `run_share_based` returns `long_exposure`/`short_exposure`
+as separate series (split by the sign of each day's share count) instead of one combined
+`leverage` figure with `short_exposure` hard-coded to 0 -- `engine/backtest.py` consumes both
+directly. Confirmed via a dollar-neutral L/S run with `whole_shares=True` +
+`tax_model.enabled=True`: `total_short_borrow` and margin-ledger `short_mv` are both real nonzero
+figures, not the `$0.00` this gap originally described. Locked in by
+`test_run_backtest_whole_shares_tax_mode_still_prices_the_short_leg` in
+`tests/test_api_backtest.py`.
 
-**Gap B: `TaxLotTracker` never gives short positions lot-based cost-basis tracking at all**
-(`engine/tax_lots.py`'s own documented simplification) -- a short's realized P&L never enters
-`realized_gains`/`tax_summary`, only the long leg's. Independent of Gap A, but compounds with it:
-for an L/S strategy in whole-share mode, both the cost model *and* the tax model are blind to the
-short side, which could easily read as "the short book made/cost nothing" rather than "not
-modeled yet."
+**Gap B (fixed): `TaxLotTracker` now lot-tracks short positions too.** `engine/tax_lots.py`'s
+module docstring states it explicitly ("Short positions ARE lot-tracked on the short side... all
+short-sale gains are short-term by law"), with `ShortLot`/`short_lots`/`_short_opens` doing the
+FIFO cover-side accounting. A short's realized P&L reaches `realized_gains`/`tax_summary` same as
+the long leg's -- see `tests/test_tax_lots.py`, and the same regression test as Gap A above
+(`realized_short_term_gain != 0.0` on a dollar-neutral L/S run).
 
-**Gap C: tax-lot tracking is single-strategy only, not reachable from Portfolio Builder or Risk &
-Optimization.** `engine/sleeves.py`'s two `engine.run(...)` call sites (`_run_one_sleeve_in_process`,
-the sequential loop in `compute_sleeve_returns`) never pass `tax_model`, and `BlendRequest`/
-`OptimizeRequest` have no `tax_model` field at all -- confirmed zero matches outside
-`api/backtest.py`. `TearSheetData.tax_summary` is fully wired to render in both PDF and Excel, so
-a `/portfolio/backtest/report/pdf` or `/risk/optimize/report/pdf` export can never populate it,
-with nothing signaling why. Intentional scope boundary for this session (real lot tracking only
-makes sense where `whole_shares` is even reachable, which today is single-strategy `/backtest/run`
-only), not an oversight -- listed here so it isn't rediscovered as a mystery later.
+**Gap C (fixed): tax-lot tracking is reachable from Portfolio Builder and Risk & Optimization,
+not just single-strategy `/backtest/run`.** `BlendRequest` (`api/portfolio.py`) and
+`OptimizeRequest`/`WalkForwardRequest` (`api/risk.py`) both carry a `tax_model` field, threaded
+through `engine/sleeves.py`'s `compute_sleeve_returns`/`_run_one_sleeve_in_process` down to each
+sleeve's own `BacktestEngine.run` call, then aggregated at the blend level. A
+`/portfolio/backtest/report/pdf` or `/risk/optimize/report/pdf` export populates
+`TearSheetData.tax_summary` the same way `/backtest/run`'s report does.
 
-**Gap D: no frontend UI for tax settings.** `EngineSettings.tax_*` fields and
-`settings_store.py::default_tax_model` exist and are exercised by `/api/settings` + a passing
-test, but the Settings page has no tax toggle/rate inputs, and Strategy Console/Portfolio
-Builder have no `tax_model` control either -- reachable only via direct API calls today.
-
-None of these are correctness bugs in what's shipped (the tax arithmetic itself is verified
-correct); they're scope boundaries worth closing in priority order A > C > D > B if/when tax
-modeling needs to cover L/S and multi-sleeve books, not just long-only single-strategy ones.
+**Gap D (fixed): the Settings page now has a Tax Modeling panel** (enable toggle, short/long-term
+rate, dividend rate, additional state/local/NIIT rate, wash-sale toggle) that persists to
+`EngineSettings.tax_*` via the existing `/api/settings` round-trip. Since every endpoint above
+falls back to `default_tax_model(settings)` whenever a request omits `tax_model` and
+`whole_shares=True`, turning this on once in Settings makes tax modeling apply automatically to
+any whole-share run across Strategy Console, Portfolio Builder, and Risk & Optimization -- no
+per-page `tax_model` control needed. `BacktestResultPanel.tsx` also renders a Tax Summary block
+(short/long-term gain, dividend income, wash-sale disallowance, tax owed, after-tax NAV/return)
+whenever a result carries one.
 
 ---
 
@@ -178,15 +286,6 @@ exact-zero guard, for whatever residual sliver of weight lands in "Unclassified"
 with a `_MIN_SECTOR_WEIGHT = 1e-8` floor: a sector weight below that magnitude is now treated as
 zero (return contribution 0) instead of divided into, in both the single-period and vectorized
 paths. Covered by `test_attribution.py`.
-
-**Smaller finding**: `/backtest/run`'s `series` list comprehension does
-`gross_cum.loc[d]`/`net_cum.loc[d]`/`benchmark_cum.loc[d]` -- three label-based lookups per day
-(`backend/app/api/backtest.py`) -- the same anti-pattern `precompute_slice_positions`
-was written to eliminate inside the engine itself (see `engine/strategy.py`'s docstring: "profiling
-showed it as the dominant cost... at scale"). Cheap at 216 days (not measurable above noise
-here), but would show up on a multi-year daily backtest. Same fix pattern as before: zip the
-three series' `.to_numpy()` arrays with the shared date index instead of three per-day `.loc`
-calls.
 
 **Smaller finding**: `/backtest/run`'s `series` list comprehension does
 `gross_cum.loc[d]`/`net_cum.loc[d]`/`benchmark_cum.loc[d]` -- three label-based lookups per day

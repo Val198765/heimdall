@@ -20,6 +20,12 @@ type EngineSettings = {
   reg_t_maintenance_margin_long: number;
   reg_t_maintenance_margin_short: number;
   allow_revolver: boolean;
+  tax_enabled: boolean;
+  tax_short_term_rate: number;
+  tax_long_term_rate: number;
+  tax_dividend_rate: number;
+  tax_wash_sale_enabled: boolean;
+  tax_additional_rate: number;
   agent_api_key: string;
   agent_base_url: string;
   agent_model: string;
@@ -346,6 +352,90 @@ export default function SettingsPage() {
             />
           </Field>
         </div>
+      </div>
+
+      <div className="panel mt-4 grid gap-5 p-5">
+        <div className="panel-label">Tax Modeling</div>
+        <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+          US federal tax-lot estimation (FIFO cost basis, short/long-term rates, wash-sale
+          disallowance) — only takes effect on a run with <code className="tabular">whole_shares</code>{" "}
+          enabled (the &quot;Whole shares&quot; toggle in Strategy Console / Portfolio Builder /
+          Risk &amp; Optimization); a continuous-weight run has no real share lots to track. This
+          default applies whenever a run doesn&apos;t specify its own tax settings — see{" "}
+          <code className="tabular">app/analytics/taxes.py</code>.
+        </p>
+
+        <Field label="Enable tax modeling by default">
+          <div className="flex items-center gap-2 text-sm">
+            <input
+              id="tax-enabled-toggle"
+              type="checkbox"
+              checked={settings.tax_enabled}
+              onChange={(e) => update("tax_enabled", e.target.checked)}
+            />
+            <label htmlFor="tax-enabled-toggle">
+              {settings.tax_enabled ? "Enabled" : "Disabled (default)"}
+            </label>
+          </div>
+        </Field>
+
+        {settings.tax_enabled && (
+          <>
+            <div className="grid grid-cols-2 gap-3">
+              <Field label="Short-term capital gains rate (%)">
+                <input
+                  type="number"
+                  step="1"
+                  className="input"
+                  value={settings.tax_short_term_rate * 100}
+                  onChange={(e) => update("tax_short_term_rate", (parseFloat(e.target.value) || 0) / 100)}
+                />
+              </Field>
+              <Field label="Long-term capital gains rate (%)">
+                <input
+                  type="number"
+                  step="1"
+                  className="input"
+                  value={settings.tax_long_term_rate * 100}
+                  onChange={(e) => update("tax_long_term_rate", (parseFloat(e.target.value) || 0) / 100)}
+                />
+              </Field>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <Field label="Dividend income rate (%)">
+                <input
+                  type="number"
+                  step="1"
+                  className="input"
+                  value={settings.tax_dividend_rate * 100}
+                  onChange={(e) => update("tax_dividend_rate", (parseFloat(e.target.value) || 0) / 100)}
+                />
+              </Field>
+              <Field label="Additional rate — state/local/NIIT (%)">
+                <input
+                  type="number"
+                  step="1"
+                  className="input"
+                  value={settings.tax_additional_rate * 100}
+                  onChange={(e) => update("tax_additional_rate", (parseFloat(e.target.value) || 0) / 100)}
+                />
+              </Field>
+            </div>
+            <Field label="Wash-sale disallowance (26 U.S.C. §1091)">
+              <div className="flex items-center gap-2 text-sm">
+                <input
+                  id="wash-sale-toggle"
+                  type="checkbox"
+                  checked={settings.tax_wash_sale_enabled}
+                  onChange={(e) => update("tax_wash_sale_enabled", e.target.checked)}
+                />
+                <label htmlFor="wash-sale-toggle">
+                  {settings.tax_wash_sale_enabled ? "Enabled (default)" : "Disabled"}
+                </label>
+              </div>
+            </Field>
+          </>
+        )}
       </div>
 
       <div className="panel mt-4 grid gap-5 p-5">

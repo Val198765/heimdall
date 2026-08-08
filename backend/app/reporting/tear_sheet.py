@@ -19,11 +19,8 @@ import matplotlib
 
 matplotlib.use("Agg")  # headless: no display, safe to import inside a request handler
 import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
-from openpyxl.chart import LineChart, Reference
-from openpyxl.formatting.rule import ColorScaleRule
-from openpyxl.styles import Alignment, Font, PatternFill
-from openpyxl.utils import get_column_letter
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
@@ -612,6 +609,35 @@ def render_pdf(data: TearSheetData) -> bytes:
     return buf.getvalue()
 
 
+def _write_wide_sheet(writer, name: str, df: pd.DataFrame) -> None:
+    """Writes a wide, day-indexed DataFrame (Historical_Asset_Weights, Daily_Return_Contributions
+    -- hundreds of symbol columns x thousands of days) directly via xlsxwriter's `write_column`
+    instead of `df.to_excel(writer, ...)`. Measured ~2.6x faster: `to_excel` still goes through
+    pandas' own per-cell Python dispatch (`pandas/io/formats/excel.py`) even with the xlsxwriter
+    engine underneath it, so swapping the engine alone (what every other sheet in this workbook
+    still does -- their row/column counts are small enough it isn't worth this) only captured
+    part of the win. At the scale these two sheets actually reach (a 40yr/500-symbol run), they
+    were the two costliest sheets in the whole workbook -- see docs/ENGINE_ISSUES.md §11.
+
+    Only writes the data -- the header row, column widths/number formats, freeze panes, and
+    everything else in `render_excel`'s `sheet_specs` loop is unchanged and still applies to a
+    sheet created this way (it only needs `writer.sheets[name]` to exist, which this sets)."""
+    sheet = writer.book.add_worksheet(name)
+    writer.sheets[name] = sheet
+    date_fmt = writer.book.add_format({"num_format": "yyyy-mm-dd"})
+    sheet.write_column(1, 0, [d.to_pydatetime() for d in df.index], date_fmt)
+    values = df.to_numpy()
+    for col_i in range(values.shape[1]):
+        col = values[:, col_i]
+        # The common case (no NaN) writes the raw numpy column directly -- fast. A column with
+        # any NaN falls back to a per-element Python list with NaN mapped to `None` (xlsxwriter
+        # writes `None` as a blank cell, matching what `to_excel` does with a NaN cell -- `write`
+        # would otherwise raise on a bare NaN/inf without an explicit `nan_inf_to_errors` option).
+        if np.isnan(col).any():
+            col = [None if np.isnan(v) else v for v in col]
+        sheet.write_column(1, col_i + 1, col)
+
+
 def render_excel(data: TearSheetData) -> bytes:
     buf = BytesIO()
     net_equity = (1 + data.net_returns.fillna(0)).cumprod()
@@ -724,7 +750,7 @@ def render_excel(data: TearSheetData) -> bytes:
         }
     )
 
-    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+    with pd.ExcelWriter(buf, engine="xlsxwriter") as writer:
         disclosures_df.to_excel(writer, sheet_name="Disclosures", index=False)
         executive_summary_df.to_excel(writer, sheet_name="Executive_Summary", index=False)
         run_params.to_excel(writer, sheet_name="Run_Parameters", index=False)
@@ -763,9 +789,9 @@ def render_excel(data: TearSheetData) -> bytes:
         ex_post.to_excel(writer, sheet_name="ExPost_Analytics", index=False)
         daily_series.to_excel(writer, sheet_name="Daily_Series")
         if not data.weights_history.empty:
-            data.weights_history.to_excel(writer, sheet_name="Historical_Asset_Weights")
+            _write_wide_sheet(writer, "Historical_Asset_Weights", data.weights_history)
         if not contributions.empty:
-            contributions.to_excel(writer, sheet_name="Daily_Return_Contributions")
+            _write_wide_sheet(writer, "Daily_Return_Contributions", contributions)
             monthly_attribution.to_excel(writer, sheet_name="Monthly_Attribution")
         if monthly_returns_matrix:
             monthly_returns_df = pd.DataFrame(monthly_returns_matrix).T
@@ -792,59 +818,49 @@ def render_excel(data: TearSheetData) -> bytes:
         if not fills_df.empty:
             fills_df.to_excel(writer, sheet_name="Trade_Blotter", index=False)
 
-        # Reasonable column widths, bold navy header row, and a frozen header/index (row 2, so
-        # the header stays visible when scrolling a long sheet; date-indexed sheets also freeze
-        # column A so the date column stays visible when scrolling right).
-        header_fill = PatternFill(start_color=NAVY_HEX.lstrip("#"), end_color=NAVY_HEX.lstrip("#"), fill_type="solid")
-        header_font = Font(color="FFFFFF", bold=True)
+        workbook = writer.book
+        # xlsxwriter can't restyle an already-written cell the way openpyxl could post-hoc --
+        # every format has to be attached at write time (or by rewriting the same cell with a
+        # format, for the handful of per-row cases below). `get_fmt` memoizes `Format` objects
+        # (xlsxwriter recommends reuse over creating a fresh one per cell) scoped to this single
+        # `workbook` instance -- a cache shared across calls/workbooks would hand back a `Format`
+        # tied to a *different* xlsxwriter Workbook, which silently corrupts the output.
+        _format_cache: dict[tuple, object] = {}
+
+        def get_fmt(**props):
+            key = tuple(sorted(props.items()))
+            if key not in _format_cache:
+                _format_cache[key] = workbook.add_format(props)
+            return _format_cache[key]
+
+        header_fmt = get_fmt(bold=True, font_color="FFFFFF", bg_color=NAVY_HEX)
+        # Column widths + a per-sheet number format both go through one `set_column` call per
+        # column below (xlsxwriter's `set_column` fully overwrites a column's stored (width,
+        # format) pair on every call -- setting them in two passes would let the second call
+        # silently blank out the first's width). `has_index`: whether `to_excel` wrote this
+        # sheet's DataFrame index as column A. `column_formats`: {column_name: number_format},
+        # applied per-column -- `None`/omitted columns keep Excel's default "General" format.
+        # Date-indexed sheets also freeze column A so the date stays visible scrolling right.
         date_indexed_sheets = {
             "Daily_Series", "Historical_Asset_Weights", "Daily_Return_Contributions",
             "Monthly_Attribution", "Monthly_Returns", "Sector_Attribution", "Margin_Ledger",
         }
-        for name, sheet in writer.sheets.items():
-            # Column-width estimation: scan at most the header + first ~25 data rows instead of
-            # every cell in the sheet. Wide frames (Historical_Asset_Weights, Monthly_Returns...)
-            # run to hundreds of thousands of cells; a full scan touched every one of them purely
-            # to estimate a width that the header/early rows already pin down (values are all the
-            # same format, so early rows are representative).
-            for row in sheet.iter_rows(
-                min_row=1, max_row=min(sheet.max_row, 26), max_col=sheet.max_column
-            ):
-                for c in row:
-                    if c.value is not None:
-                        hint = len(str(c.value))
-                        dim = sheet.column_dimensions[c.column_letter]
-                        cur = dim.width or 0
-                        if hint > cur:
-                            dim.width = min(max(hint + 2, 10), 40)
-            # Column with no data at all still needs a sane default.
-            for col_letter in (get_column_letter(i) for i in range(1, sheet.max_column + 1)):
-                if sheet.column_dimensions[col_letter].width is None:
-                    sheet.column_dimensions[col_letter].width = 10
-            for cell in sheet[1]:
-                cell.fill = header_fill
-                cell.font = header_font
-            sheet.freeze_panes = "B2" if name in date_indexed_sheets else "A2"
-            sheet.sheet_properties.tabColor = NAVY_HEX.lstrip("#")
-
-        # Disclosures sheet: wide, word-wrapped column instead of the generic 40-char-capped
-        # width every other sheet gets above -- these are full paragraphs, not short labels.
-        disclosures_sheet = writer.sheets["Disclosures"]
-        disclosures_sheet.column_dimensions["A"].width = 110
-        for row in disclosures_sheet.iter_rows(min_row=2):
-            for cell in row:
-                cell.alignment = Alignment(wrap_text=True, vertical="top")
-            disclosures_sheet.row_dimensions[row[0].row].height = 60
-
-        # Percent/dollar number formats -- targeted at the known rate/dollar columns per sheet
-        # rather than guessing generically across every numeric column.
-        _apply_number_format(writer.sheets["Run_Parameters"], run_params, {
-            "MER (annual)": "0.00%", "Financing base rate": "0.00%", "Financing spread": "0.00%",
-            "Max gross leverage": "0.00", "Min cash floor": "0.00%", "AUM": "$#,##0",
-        }, value_column="Value", key_column="Parameter")
-        _apply_row_number_format(writer.sheets["ExPost_Analytics"], ex_post, ("Gross", "Net"))
+        sheet_specs: dict[str, tuple[pd.DataFrame, bool, dict[str, str] | None]] = {
+            "Disclosures": (disclosures_df, False, None),
+            "Executive_Summary": (executive_summary_df, False, {
+                "Net Sharpe": "0.00", "Net Return (ann.)": "0.00%", "Max Drawdown (net)": "0.00%",
+            }),
+            "Run_Parameters": (run_params, False, {
+                "MER (annual)": "0.00%", "Financing base rate": "0.00%", "Financing spread": "0.00%",
+                "Max gross leverage": "0.00", "Min cash floor": "0.00%", "AUM": "$#,##0",
+            }),
+            # ExPost_Analytics mixes ratios/return-fractions/a day-count within the same Gross/Net
+            # columns -- a column-wide format can't express that; handled per-row below instead.
+            "ExPost_Analytics": (ex_post, False, None),
+            "Daily_Series": (daily_series, True, {c: "0.00%" for c in daily_series.columns}),
+        }
         if data.cost_totals:
-            _apply_number_format(writer.sheets["Cost_Summary"], cost_summary_df, {
+            sheet_specs["Cost_Summary"] = (cost_summary_df, False, {
                 "Trading expense ratio (ann.)": "0.00%", "Financing expense ratio (ann.)": "0.00%",
                 "Short borrow expense ratio (ann.)": "0.00%", "MER realized (ann.)": "0.00%",
                 "Total expense ratio (ann.)": "0.00%",
@@ -852,90 +868,142 @@ def render_excel(data: TearSheetData) -> bytes:
                 "Total short borrow ($)": "$#,##0", "Total MER ($)": "$#,##0",
                 "Total liquidated value ($)": "$#,##0", "Total interest accrued ($)": "$#,##0",
                 "Ending margin debit balance ($)": "$#,##0", "Ending revolver balance ($)": "$#,##0",
-            }, value_column="Value", key_column="Cost")
-        _apply_number_format(writer.sheets["Executive_Summary"], executive_summary_df, {
-            "Net Sharpe": "0.00", "Net Return (ann.)": "0.00%", "Max Drawdown (net)": "0.00%",
-        }, value_column="Value", key_column="Metric")
-        _apply_column_number_format(
-            writer.sheets["Daily_Series"], daily_series,
-            {c: "0.00%" for c in daily_series.columns}, has_index=True,
-        )
+            })
+        if not data.weights_history.empty:
+            sheet_specs["Historical_Asset_Weights"] = (
+                data.weights_history, True, {c: "0.00%" for c in data.weights_history.columns}
+            )
+        if not contributions.empty:
+            sheet_specs["Daily_Return_Contributions"] = (
+                contributions, True, {c: "0.00%" for c in contributions.columns}
+            )
+            sheet_specs["Monthly_Attribution"] = (
+                monthly_attribution, True, {c: "0.00%" for c in monthly_attribution.columns}
+            )
+        if monthly_returns_matrix:
+            sheet_specs["Monthly_Returns"] = (
+                monthly_returns_df, True, {c: "0.00%" for c in monthly_returns_df.columns}
+            )
+        if not holdings_df.empty:
+            sheet_specs["Top_Holdings"] = (holdings_df, False, {"weight": "0.00%"})
+        if not sector_df.empty:
+            # Sector_Attribution columns are all return-fraction splits (allocation/selection/
+            # contribution) -- a weight-looking decimal like 0.0123 should read 1.23%.
+            sheet_specs["Sector_Attribution"] = (sector_df, True, {c: "0.00%" for c in sector_df.columns})
+        if not liquidity_df.empty:
+            sheet_specs["Liquidity"] = (liquidity_df, False, {"weight": "0.00%", "days_to_liquidate": "0.0"})
+        if not factor_df.empty:
+            sheet_specs["Factor_Correlations"] = (factor_df, False, {"correlation": "0.00"})
+        if data.margin_ledger is not None and not data.margin_ledger.empty:
+            sheet_specs["Margin_Ledger"] = (
+                data.margin_ledger, True, {c: "$#,##0" for c in data.margin_ledger.columns}
+            )
+        if data.margin_events:
+            events_fmt = {}
+            if "reduced_fraction" in events_df.columns:
+                events_fmt["reduced_fraction"] = "0.0%"
+            for col in ("liquidated_dollars", "amount"):
+                if col in events_df.columns:
+                    events_fmt[col] = "$#,##0"
+            sheet_specs["Margin_Events"] = (events_df, False, events_fmt or None)
         if not tax_summary_df.empty:
-            _apply_number_format(writer.sheets["Tax_Summary"], tax_summary_df, {
+            sheet_specs["Tax_Summary"] = (tax_summary_df, False, {
                 "realized_short_term_gain": "$#,##0", "realized_long_term_gain": "$#,##0",
                 "wash_sale_disallowed_total": "$#,##0", "dividend_income": "$#,##0",
                 "tax_owed": "$#,##0", "after_tax_nav": "$#,##0", "after_tax_return": "0.00%",
-            }, value_column="Value", key_column="Metric")
+            })
         if not realized_gains_df.empty:
-            _apply_column_number_format(writer.sheets["Realized_Gains"], realized_gains_df, {
+            sheet_specs["Realized_Gains"] = (realized_gains_df, False, {
                 "proceeds": "$#,##0.00", "cost_basis": "$#,##0.00", "gain": "$#,##0.00",
             })
         if not fills_df.empty:
-            _apply_column_number_format(writer.sheets["Trade_Blotter"], fills_df, {
+            sheet_specs["Trade_Blotter"] = (fills_df, False, {
                 "quantity": "#,##0", "price": "$#,##0.00", "trade_value": "$#,##0.00",
                 "commission": "$#,##0.00", "slippage": "$#,##0.00",
             })
 
-        # The rest of the workbook was shipping as raw unformatted floats (Excel's default
-        # "General" format) -- a portfolio weight literally reading `0.01016676242579706`
-        # instead of `1.02%`. Every remaining sheet gets the same targeted treatment as above.
-        if not data.weights_history.empty:
-            _apply_column_number_format(
-                writer.sheets["Historical_Asset_Weights"], data.weights_history,
-                {c: "0.00%" for c in data.weights_history.columns}, has_index=True,
-            )
-        if not contributions.empty:
-            _apply_column_number_format(
-                writer.sheets["Daily_Return_Contributions"], contributions,
-                {c: "0.00%" for c in contributions.columns}, has_index=True,
-            )
-            _apply_column_number_format(
-                writer.sheets["Monthly_Attribution"], monthly_attribution,
-                {c: "0.00%" for c in monthly_attribution.columns}, has_index=True,
-            )
-        if not holdings_df.empty:
-            _apply_column_number_format(writer.sheets["Top_Holdings"], holdings_df, {"weight": "0.00%"})
-        if not factor_df.empty:
-            _apply_column_number_format(writer.sheets["Factor_Correlations"], factor_df, {"correlation": "0.00"})
-        if not liquidity_df.empty:
-            _apply_column_number_format(
-                writer.sheets["Liquidity"], liquidity_df,
-                {"weight": "0.00%", "days_to_liquidate": "0.0"},
-            )
-        if data.margin_ledger is not None and not data.margin_ledger.empty:
-            # Every Margin_Ledger column is a dollar amount.
-            _apply_column_number_format(
-                writer.sheets["Margin_Ledger"], data.margin_ledger,
-                {c: "$#,##0" for c in data.margin_ledger.columns}, has_index=True,
-            )
-        if monthly_returns_matrix:
-            _apply_column_number_format(
-                writer.sheets["Monthly_Returns"], monthly_returns_df,
-                {c: "0.00%" for c in monthly_returns_df.columns}, has_index=True,
-            )
-            mr_sheet = writer.sheets["Monthly_Returns"]
-            n_data_rows = len(monthly_returns_df)
-            if n_data_rows > 0:
-                mr_rule = ColorScaleRule(
-                    start_type="min", start_color="FDE8E8",
-                    mid_type="num", mid_value=0, mid_color="FFFFFF",
-                    end_type="max", end_color="DEF7EC",
-                )
-                mr_sheet.conditional_formatting.add(f"B2:M{n_data_rows + 1}", mr_rule)
-        if not sector_df.empty:
-            # Sector_Attribution columns are all return-fraction splits (allocation/selection/
-            # contribution) -- a weight-looking decimal like 0.0123 should read 1.23%.
-            _apply_column_number_format(
-                writer.sheets["Sector_Attribution"], sector_df,
-                {c: "0.00%" for c in sector_df.columns}, has_index=True,
-            )
-        if data.margin_events:
-            events_sheet = writer.sheets["Margin_Events"]
-            if "reduced_fraction" in events_df.columns:
-                _apply_column_number_format(events_sheet, events_df, {"reduced_fraction": "0.0%"})
-            for col in ("liquidated_dollars", "amount"):
-                if col in events_df.columns:
-                    _apply_column_number_format(events_sheet, events_df, {col: "$#,##0"})
+        # Reasonable column widths (scan at most the header + first ~25 data rows, vectorized --
+        # wide frames like Historical_Asset_Weights run to hundreds of thousands of cells, and a
+        # full scan touched every one of them purely to estimate a width the early rows already
+        # pin down), the format from `sheet_specs` per column, a bold navy header row, and a
+        # frozen header/index (row 2, so the header stays visible scrolling down).
+        for name, (df, has_index, col_formats) in sheet_specs.items():
+            sheet = writer.sheets[name]
+            headers = ([df.index.name or ""] if has_index else []) + [str(c) for c in df.columns]
+            sample = (df.reset_index() if has_index else df).head(25).astype(str)
+            for col_i, header in enumerate(headers):
+                width = len(header)
+                if col_i < sample.shape[1] and len(sample):
+                    col_max = sample.iloc[:, col_i].str.len().max()
+                    if pd.notna(col_max):
+                        width = max(width, int(col_max))
+                width = min(max(width + 2, 10), 40)
+                fmt_str = col_formats.get(header) if col_formats else None
+                cell_fmt = get_fmt(num_format=fmt_str) if fmt_str else None
+                sheet.set_column(col_i, col_i, width, cell_fmt)
+                sheet.write(0, col_i, header, header_fmt)
+            sheet.freeze_panes(1, 1 if name in date_indexed_sheets else 0)
+            sheet.set_tab_color(NAVY_HEX)
+
+        # ExPost_Analytics: per-row format, keyed by the row's Metric label (see `sheet_specs`
+        # comment above) -- xlsxwriter can't restyle an already-written cell, so this rewrites
+        # each Gross/Net cell with its own value plus a format, same value `to_excel` already
+        # wrote. Cheap: ExPost_Analytics has ~25 rows regardless of backtest length.
+        ep_sheet = writer.sheets["ExPost_Analytics"]
+        ep_col_idx = {c: i for i, c in enumerate(ex_post.columns)}
+        for row_i, key in enumerate(ex_post["Metric"], start=1):
+            fmt = get_fmt(num_format=EXPOST_NUMBER_FORMATS.get(key, "0.00"))
+            for col_name in ("Gross", "Net"):
+                value = ex_post.iloc[row_i - 1][col_name]
+                ep_sheet.write(row_i, ep_col_idx[col_name], None if pd.isna(value) else float(value), fmt)
+
+        # Row-oriented (Parameter/Value-shaped) sheets: same "rewrite the cell with its own value
+        # plus a format" pattern as ExPost_Analytics above, keyed by each row's label column.
+        def apply_row_formats(sheet_name: str, df: pd.DataFrame, formats: dict[str, str], key_column: str, value_column: str = "Value") -> None:
+            sheet = writer.sheets[sheet_name]
+            value_idx = list(df.columns).index(value_column)
+            for row_i, (key, value) in enumerate(zip(df[key_column], df[value_column]), start=1):
+                fmt_str = formats.get(key)
+                if fmt_str is None:
+                    continue
+                fmt = get_fmt(num_format=fmt_str)
+                if isinstance(value, str):
+                    sheet.write(row_i, value_idx, value, fmt)
+                else:
+                    sheet.write(row_i, value_idx, None if pd.isna(value) else float(value), fmt)
+
+        apply_row_formats("Run_Parameters", run_params, {
+            "MER (annual)": "0.00%", "Financing base rate": "0.00%", "Financing spread": "0.00%",
+            "Max gross leverage": "0.00", "Min cash floor": "0.00%", "AUM": "$#,##0",
+        }, key_column="Parameter")
+        if data.cost_totals:
+            apply_row_formats("Cost_Summary", cost_summary_df, {
+                "Trading expense ratio (ann.)": "0.00%", "Financing expense ratio (ann.)": "0.00%",
+                "Short borrow expense ratio (ann.)": "0.00%", "MER realized (ann.)": "0.00%",
+                "Total expense ratio (ann.)": "0.00%",
+                "Total trading cost ($)": "$#,##0", "Total financing ($)": "$#,##0",
+                "Total short borrow ($)": "$#,##0", "Total MER ($)": "$#,##0",
+                "Total liquidated value ($)": "$#,##0", "Total interest accrued ($)": "$#,##0",
+                "Ending margin debit balance ($)": "$#,##0", "Ending revolver balance ($)": "$#,##0",
+            }, key_column="Cost")
+        apply_row_formats("Executive_Summary", executive_summary_df, {
+            "Net Sharpe": "0.00", "Net Return (ann.)": "0.00%", "Max Drawdown (net)": "0.00%",
+        }, key_column="Metric")
+        if not tax_summary_df.empty:
+            apply_row_formats("Tax_Summary", tax_summary_df, {
+                "realized_short_term_gain": "$#,##0", "realized_long_term_gain": "$#,##0",
+                "wash_sale_disallowed_total": "$#,##0", "dividend_income": "$#,##0",
+                "tax_owed": "$#,##0", "after_tax_nav": "$#,##0", "after_tax_return": "0.00%",
+            }, key_column="Metric")
+
+        # Disclosures sheet: wide, word-wrapped column instead of the generic 40-char-capped
+        # width every other sheet gets above -- these are full paragraphs, not short labels.
+        disclosures_sheet = writer.sheets["Disclosures"]
+        wrap_fmt = get_fmt(text_wrap=True, valign="top")
+        disclosures_sheet.set_column(0, 0, 110)
+        for row_i, text in enumerate(disclosures_df["Disclosures"], start=1):
+            disclosures_sheet.write(row_i, 0, text, wrap_fmt)
+            disclosures_sheet.set_row(row_i, 60)
 
         # Autofilters on every row-data sheet so long detail tables are filterable.
         for name in (
@@ -944,89 +1012,48 @@ def render_excel(data: TearSheetData) -> bytes:
             "Liquidity", "Factor_Correlations", "Margin_Ledger", "Margin_Events",
             "Realized_Gains", "Trade_Blotter",
         ):
-            if name in writer.sheets:
-                writer.sheets[name].auto_filter.ref = writer.sheets[name].dimensions
+            if name in sheet_specs:
+                df, has_index, _ = sheet_specs[name]
+                n_cols = len(df.columns) + (1 if has_index else 0)
+                writer.sheets[name].autofilter(0, 0, len(df), n_cols - 1)
 
         # Native embedded line chart for the equity curve, mirroring the PDF's chart instead of
         # leaving Excel with numbers only.
         daily_sheet = writer.sheets["Daily_Series"]
-        n_rows = len(daily_series) + 1
-        chart = LineChart()
-        chart.title = "Growth of $1 (Cumulative Return)"
-        chart.style = 2
-        chart.y_axis.title = "Cumulative Return"
-        chart.x_axis.title = "Date"
-        chart.height, chart.width = 8, 18
-        cats = Reference(daily_sheet, min_col=1, min_row=2, max_row=n_rows)
+        n_rows = len(daily_series)  # last 0-indexed data row (data starts at row 1)
+        chart = workbook.add_chart({"type": "line"})
+        chart.set_title({"name": "Growth of $1 (Cumulative Return)"})
+        chart.set_x_axis({"name": "Date"})
+        chart.set_y_axis({"name": "Cumulative Return"})
+        # openpyxl's `height, width = 8, 18` were centimeters; xlsxwriter takes pixels (96 DPI).
+        chart.set_size({"width": round(18 * 37.795), "height": round(8 * 37.795)})
         for col_name in ("Net_Cum_Return", "Benchmark_Cum_Return"):
-            col_idx = list(daily_series.columns).index(col_name) + 2  # +1 for index col, +1 for 1-based
-            data_ref = Reference(daily_sheet, min_col=col_idx, min_row=1, max_row=n_rows)
-            chart.add_data(data_ref, titles_from_data=True)
-        chart.set_categories(cats)
-        daily_sheet.add_chart(chart, "K2")
+            col_idx = list(daily_series.columns).index(col_name) + 1  # +1 for the index column
+            chart.add_series({
+                "name": ["Daily_Series", 0, col_idx],
+                "categories": ["Daily_Series", 1, 0, n_rows, 0],
+                "values": ["Daily_Series", 1, col_idx, n_rows, col_idx],
+            })
+        daily_sheet.insert_chart("K2", chart)
 
-        # Color-scale conditional formatting on Monthly_Attribution, mirroring the PDF heatmap's
-        # green/red logic (unstyled in Excel before this).
+        # Color-scale conditional formatting on Monthly_Attribution/Monthly_Returns, mirroring
+        # the PDF heatmap's green/red logic.
+        color_scale = {
+            "type": "3_color_scale",
+            "min_color": "FDE8E8", "mid_color": "FFFFFF", "max_color": "DEF7EC",
+            "min_type": "min", "mid_type": "num", "mid_value": 0, "max_type": "max",
+        }
         if not monthly_attribution.empty:
-            attr_sheet = writer.sheets["Monthly_Attribution"]
             n_data_rows = len(monthly_attribution)
             n_data_cols = len(monthly_attribution.columns)
             if n_data_rows > 0 and n_data_cols > 0:
-                last_col_letter = get_column_letter(n_data_cols + 1)
-                rule = ColorScaleRule(
-                    start_type="min", start_color="FDE8E8",
-                    mid_type="num", mid_value=0, mid_color="FFFFFF",
-                    end_type="max", end_color="DEF7EC",
+                writer.sheets["Monthly_Attribution"].conditional_format(
+                    1, 1, n_data_rows, n_data_cols, color_scale
                 )
-                attr_sheet.conditional_formatting.add(f"B2:{last_col_letter}{n_data_rows + 1}", rule)
+        if monthly_returns_matrix:
+            n_data_rows = len(monthly_returns_df)
+            n_data_cols = len(monthly_returns_df.columns)
+            if n_data_rows > 0:
+                writer.sheets["Monthly_Returns"].conditional_format(1, 1, n_data_rows, n_data_cols, color_scale)
 
     return buf.getvalue()
-
-
-def _apply_row_number_format(
-    sheet,
-    df: pd.DataFrame,
-    value_columns: tuple[str, ...],
-    key_column: str = "Metric",
-    formats: dict[str, str] | None = None,
-) -> None:
-    """Per-row number format across `value_columns`, keyed by the row's `key_column` label --
-    used for ExPost_Analytics, where the same Gross/Net columns mix ratios, return fractions,
-    and a day count (a column-wide format can't express that mix).
-
-    Note: this touches one cell per (row, value column) pair -- cheap here (ExPost has ~25
-    rows), unlike the wide weights sheets that use `_apply_column_number_format`."""
-    if formats is None:
-        formats = EXPOST_NUMBER_FORMATS
-    for row_i, key in enumerate(df[key_column], start=2):
-        fmt = formats.get(key, "0.00")
-        for col_name in value_columns:
-            col_idx = list(df.columns).index(col_name) + 1
-            sheet.cell(row=row_i, column=col_idx).number_format = fmt
-
-
-def _apply_number_format(sheet, df: pd.DataFrame, formats: dict[str, str], value_column: str, key_column: str) -> None:
-    """Row-oriented (Parameter/Value) sheet: applies a per-row number format keyed by the row's
-    `key_column` label -- used for Run_Parameters, where every row shares one Value column."""
-    value_idx = list(df.columns).index(value_column) + 1
-    for row_i, key in enumerate(df[key_column], start=2):
-        if key in formats:
-            sheet.cell(row=row_i, column=value_idx).number_format = formats[key]
-
-
-def _apply_column_number_format(sheet, df: pd.DataFrame, formats: dict[str, str], has_index: bool = False) -> None:
-    """Column-oriented sheet: applies a number format to every cell in named columns.
-
-    Implemented as column-level `number_format` on the sheet's `column_dimensions` (one style
-    assignment per column, written to the XLSX `<col style=...>` element) rather than a per-cell
-    loop — for wide frames like Historical_Asset_Weights (hundreds of symbols x thousands of
-    days, ~500k cells) the old per-cell loop touched every cell and cost multiple seconds of
-    export time. Excel applies a column's style to every cell in that column that doesn't carry
-    an explicit style of its own, which is exactly the case here (data cells are written by
-    `to_excel` with the default style; only the header row gets explicit fill/font)."""
-    offset = 2 if has_index else 1  # +1 for the index column openpyxl writes, +1 for 1-based
-    for col_name, fmt in formats.items():
-        if col_name not in df.columns:
-            continue
-        col_idx = list(df.columns).index(col_name) + offset
-        sheet.column_dimensions[get_column_letter(col_idx)].number_format = fmt

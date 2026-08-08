@@ -187,28 +187,28 @@ def compute_sleeve_returns(
     the sleeve returns alone carry) read them back out without a second fetch. `None` (the
     default) uses a private dict scoped to this call, same as before this parameter existed.
 
-    `parallel=True` (off by default, same "measure first" posture as Michaud resampling) runs
-    each sleeve in its own OS process via `ProcessPoolExecutor` instead of the sequential loop
-    below -- see ENGINE_ISSUES.md §3/§8 for the measurements behind this default. Threading gave
-    no real speedup (the per-day strategy loop is GIL-bound Python, and losing the shared
-    `data_cache` outweighed whatever numpy-release speedup threading did offer); multiprocessing
-    genuinely parallelizes that CPU-bound loop and measured ~2x wall-clock on a real 5-sleeve
-    S&P 100 blend, at the cost of every worker re-fetching its own bulk price data (no
-    cross-process `data_cache` sharing) and the fixed cost of spawning a process per sleeve. That
-    trade only pays off with enough sleeves and/or slow-enough per-sleeve strategy code to amortize
-    the spawn cost -- left opt-in rather than a new default for exactly that reason. Only takes
-    effect when `len(sleeves) > 1` **and** `feed is app.data.default_feed.default_feed` -- a
-    worker process cannot receive an arbitrary caller-supplied feed (a live `DuckDBFeed` holds an
-    unpicklable `duckdb` connection), so it always reconstructs the real default feed itself
-    in-process instead; passing `parallel=True` with any other feed (e.g. tests' `FakeFeed`)
-    silently falls back to the sequential path below rather than raising, so callers don't need
-    to special-case tests."""
+    Every multi-sleeve blend against the real feed runs each sleeve in its own OS process via
+    `ProcessPoolExecutor` (unconditionally -- the `parallel` argument is accepted for backward
+    compatibility but no longer changes this) instead of the sequential loop below -- see
+    ENGINE_ISSUES.md §3/§8/§11 for the measurements behind this. Threading gave no real speedup
+    (the per-day strategy loop is GIL-bound Python, and losing the shared `data_cache` outweighed
+    whatever numpy-release speedup threading did offer); multiprocessing genuinely parallelizes
+    that CPU-bound loop and measured ~2x wall-clock on a real 5-sleeve S&P 100 blend, at the cost
+    of every worker re-fetching its own bulk price data (no cross-process `data_cache` sharing)
+    and the fixed cost of spawning a process per sleeve -- worth it unconditionally in practice,
+    since even a 2-sleeve blend's spawn cost is small next to a real backtest's own runtime.
+
+    Only takes effect when `feed is app.data.default_feed.default_feed` -- a worker process
+    cannot receive an arbitrary caller-supplied feed (a live `DuckDBFeed` holds an unpicklable
+    `duckdb` connection), so it always reconstructs the real default feed itself in-process
+    instead; any other feed (e.g. tests' `FakeFeed`) silently falls back to the sequential path
+    below rather than raising, so callers don't need to special-case tests."""
     from app.data.default_feed import default_feed as _default_feed
 
     if data_cache is None:
         data_cache = {}
 
-    if parallel and len(sleeves) > 1 and feed is _default_feed:
+    if len(sleeves) > 1 and feed is _default_feed:
         return _compute_sleeve_returns_parallel(
             sleeves, benchmark_symbol, start, end, rebalance_frequency, progress_cb, data_cache,
             whole_shares=whole_shares, tax_model=tax_model, sleeve_aums=sleeve_aums,

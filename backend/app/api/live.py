@@ -11,7 +11,7 @@ from __future__ import annotations
 import uuid
 from datetime import date
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Query
 from pydantic import BaseModel
 
 from app.core.blotter_store import BlotterEntry, BlotterTrade, load_blotter, record_entry
@@ -284,7 +284,9 @@ def get_ex_post_performance(benchmark_symbol: str = "SPY") -> ExPostPerformanceR
 
 @router.get("/portfolios/{portfolio_id}/preview", response_model=RebalanceResponse)
 def preview_rebalance(
-    portfolio_id: str, min_cash_pct: float = 0.0, max_gross_leverage: float | None = None
+    portfolio_id: str,
+    min_cash_pct: float = Query(0.0, ge=0.0, lt=1.0),
+    max_gross_leverage: float | None = Query(None, gt=0.0, le=20.0),
 ) -> RebalanceResponse:
     prepared = _prepare_rebalance(portfolio_id, min_cash_pct, max_gross_leverage)
     if isinstance(prepared, RebalanceResponse):
@@ -382,8 +384,8 @@ def _execute_submission(
 @router.post("/portfolios/{portfolio_id}/rebalance", response_model=RebalanceResponse)
 def submit_rebalance(
     portfolio_id: str,
-    min_cash_pct: float = 0.0,
-    max_gross_leverage: float | None = None,
+    min_cash_pct: float = Query(0.0, ge=0.0, lt=1.0),
+    max_gross_leverage: float | None = Query(None, gt=0.0, le=20.0),
     idempotency_key: str | None = None,
 ) -> RebalanceResponse:
     """Submits a rebalance. `idempotency_key` (optional): send the same value when retrying the

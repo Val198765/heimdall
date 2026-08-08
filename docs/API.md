@@ -283,6 +283,23 @@ Lower `risk_aversion` chases expected return more aggressively; higher values pu
 minimum-variance corner. The frontend's risk-profile presets map to: Conservative → 20,
 Moderate → 5, Aggressive → 1.
 
+**`optimize_mode`** — which objective decides sleeve weights (default `"risk_aversion"`):
+- `"risk_aversion"`: maximize `mu·w - risk_aversion * w'Σw` (mean-variance).
+- `"risk_budget"`: maximize expected return subject to forecasted (ex-ante, shrinkage-covariance)
+  tracking error <= `target_tracking_error`.
+- `"volatility_target"`: same mechanics as `risk_budget`, but against the raw sample covariance
+  and an absolute volatility dial (`target_volatility`) instead of a shrinkage-model active-risk
+  budget.
+- `"min_variance"`: ignore expected return, solve for the smallest-variance point fully invested
+  to `max_gross_leverage`.
+- `"custom"`: run a user-supplied `weighting_code` script (see `engine/weighting.py`) — the escape
+  hatch for anything the four presets above can't express.
+- `"treynor_black"`: regress each sleeve's returns on a factor basket (the benchmark as the market
+  factor, plus `factor_proxies`), solve active weights that maximize the resulting factor-adjusted
+  alpha subject to a residual tracking-error budget (`target_tracking_error`), and report a
+  beta-neutralizing core-allocation diagnostic — see `analytics/treynor_black.py`. Replaces
+  Black-Litterman.
+
 **Response**
 ```json
 {

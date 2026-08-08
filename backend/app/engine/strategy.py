@@ -70,6 +70,32 @@ def precompute_members_by_day(
     return by_day
 
 
+def _fast_row_slice(df: pd.DataFrame, n: int) -> pd.DataFrame:
+    """`df.iloc[:n]`, but ~40% faster per call (measured: 11.3us -> 6.7us/call on a 7-column,
+    10,080-row frame) by skipping `.iloc`'s generic-indexer dispatch and `__finalize__`'s
+    metadata-propagation pass, neither of which do anything useful here (these bars frames carry
+    no `.attrs`/custom subclass to propagate). Matters because a wide-universe/whole_shares
+    backtest calls this once per symbol per rebalance day -- e.g. a 40-year daily-rebalance run
+    over 80 symbols is ~800k calls, and profiling showed this construction cost (not the
+    strategy's own math) as the dominant wall-clock cost of that run (~90% in one measured case).
+
+    Uses `DataFrame._mgr`/`_from_mgr` (pandas-internal, not public API) -- confirmed via
+    `pandas.core.generic.NDFrame._slice`'s source that `.iloc[:n]` itself bottoms out in exactly
+    these two calls (plus `_constructor_from_mgr`'s subclass-dispatch checks and
+    `__finalize__`'s `.attrs`-propagation pass, both no-ops for these bars frames -- confirmed
+    behaviorally identical via `.equals()` in `tests/test_strategy.py`). `pyproject.toml` pins
+    `pandas==2.3.3` exactly (not a range), so these calls only change on a deliberate, tested
+    version bump. The `except` below is a narrower safety net than "any pandas upgrade" -- since
+    `.iloc` itself shares `_from_mgr`, a removal would break both paths identically -- but it
+    still catches e.g. a future signature change to this exact call shape that
+    `_constructor_from_mgr`'s wrapper absorbs but this direct call doesn't."""
+    try:
+        sliced_mgr = df._mgr.get_slice(slice(0, n), axis=1)
+        return df._constructor._from_mgr(sliced_mgr, axes=sliced_mgr.axes)
+    except AttributeError:
+        return df.iloc[:n]
+
+
 def slice_bars_up_to(
     bars_by_symbol: dict[str, pd.DataFrame],
     slice_positions: dict[str, "pd.Index | object"],
@@ -78,12 +104,13 @@ def slice_bars_up_to(
 ) -> pd.DataFrame:
     """Equivalent to `bars_by_symbol[symbol].loc[:day]` (all rows up to and including the day
     at `day_index` in the `days` list `slice_positions` was built from) but via a fast
-    positional `.iloc` slice instead of a label-based lookup."""
+    positional slice instead of a label-based lookup -- see `_fast_row_slice` for why this isn't
+    literally `.iloc[:n]` anymore."""
     df = bars_by_symbol[symbol]
     positions = slice_positions.get(symbol)
     if positions is None:
         return df  # already empty -- `.loc[:day]` on an empty index is also just empty
-    return df.iloc[: positions[day_index]]
+    return _fast_row_slice(df, positions[day_index])
 
 
 class LazyBars(Mapping[str, pd.DataFrame]):

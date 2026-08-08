@@ -445,6 +445,49 @@ Sources consulted: [Bloomberg PORT / Aladdin / BarraOne feature comparison](http
 [Michaud resampled efficiency](https://www.ncbi.nlm.nih.gov/pmc/articles/PMC8066266/),
 [stress testing / scenario analysis best practice](https://ryanoconnellfinance.com/stress-testing-scenario-analysis/).
 
+## 19. UX/defaults feedback from a real Docker-stack test run (2026-08-08, not yet actioned)
+
+Raised while testing L/S 12-1 Momentum (S&P 500) against the live Docker stack. Four distinct
+items, captured here for a follow-up pass rather than acted on immediately -- none are urgent
+bugs, all are "worth checking" per the user's own framing.
+
+1. **`whole_shares` should probably default on when the universe is a dynamic index** (Strategy
+   Console / Portfolio Builder / Risk & Optimization's "Index universe" toggle). Rationale not
+   yet fully worked out -- worth a explicit design pass on *why* (real dividend/split accounting?
+   tax-lot tracking reachability? Reg T realism for an index sleeve specifically?) before flipping
+   the default, since `whole_shares=True` has real behavior/cost differences (see
+   `engine/share_accounting.py`) that shouldn't silently change for every index-universe run.
+2. **A "full universe, any stock" mode was requested alongside the above** -- needs
+   clarification against what already exists: `universeMode="symbols"` (Strategy Console/
+   Portfolio Builder/Risk & Optimization) already lets a user type any tickers with no index
+   constraint. If that's not what's meant, the actual ask might be "run against every cached
+   symbol with no explicit list and no index membership filter" -- a different, not-yet-built
+   mode. Confirm which one is wanted before building anything.
+3. **Proactive exposure scale-down instead of reactive margin/cash failures.** Current behavior:
+   `min_cash_pct`/`max_gross_leverage` are enforced via `engine/exposure.py::investable_fraction`
+   at each rebalance (scales target weights down to fit), and *separately*, Reg T mode can hit a
+   maintenance breach mid-run that (without `allow_revolver`) triggers forced liquidation --
+   i.e. the system already does proactively scale at the investable-fraction level, but the
+   liquidation path is still reactive (breach happens, then gets corrected). The ask seems to be:
+   when there's no revolver behind a rebalance, scale down *further upfront* (more conservative
+   than just `max_gross_leverage`) so a breach -- and the resulting forced-liquidation "overtrading"
+   -- is less likely to happen at all. Needs a concrete design: how much of a buffer, and whether
+   this is a new knob or a change to how `min_cash_pct` is interpreted when `allow_revolver=False`.
+4. **`max_gross_leverage` and `allow_revolver` are currently independent knobs, which is
+   confusing.** Answered directly this session, worth designing around: `allow_revolver` only
+   gates what happens when a **Reg T maintenance breach** occurs (revolver draw vs. forced
+   liquidation -- see `analytics/costs.py`'s `allow_revolver` docstring); it does **not** gate
+   `max_gross_leverage` itself, and in **institutional mode** leverage above 1.0x is *always*
+   financed via the modeled revolver-style mechanism regardless of this flag (that flag only
+   exists/matters in Reg T mode). So today, `max_gross_leverage > 1.0` with `allow_revolver=False`
+   under Reg T is a valid combination that will very likely produce forced-liquidation events --
+   the UI doesn't currently warn about this, and arguably should (either a warning when that
+   combination is selected, or coupling the two more explicitly in the Settings/per-run UI).
+5. **General "too many buttons feel redundant" feedback** -- no specifics yet. Worth a dedicated
+   UI audit pass (Strategy Console, Portfolio Builder, Risk & Optimization, Settings) once the
+   above are resolved, since some of the redundancy may resolve itself once #1-#4 land (e.g. a
+   combined "index universe" toggle that also sets whole_shares removes one separate control).
+
 ## 18. Containerized IB Gateway ✅ DONE 2026-08-08 (see docker-compose.yml + README "Live trading in Docker")
 
 The Docker stack now ships its own IB Gateway in paper mode: the `ibgateway` service

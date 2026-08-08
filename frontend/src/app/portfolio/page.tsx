@@ -143,7 +143,6 @@ export default function PortfolioPage() {
   const [sleeves, setSleeves] = useState<Sleeve[]>(DEFAULT_SLEEVES);
   const [benchmark, setBenchmark] = useState("SPY");
   const [compareBenchmarks, setCompareBenchmarks] = useState("");
-  const [parallelSleeves, setParallelSleeves] = useState(false);
   const [wholeShares, setWholeShares] = useState(false);
   const [start, setStart] = useState("2024-08-01");
   const [end, setEnd] = useState("2024-09-15");
@@ -289,7 +288,6 @@ export default function PortfolioPage() {
     start,
     end,
     compare_benchmark_symbols: compareBenchmarks.split(",").map((s) => s.trim()).filter(Boolean),
-    parallel_sleeves: parallelSleeves,
     whole_shares: wholeShares,
   });
 
@@ -533,20 +531,6 @@ export default function PortfolioPage() {
               onChange={(e) => setCompareBenchmarks(e.target.value)}
             />
           </label>
-          <label className="mt-2 flex items-center gap-2 text-[12px] font-medium">
-            <input
-              type="checkbox"
-              checked={parallelSleeves}
-              onChange={(e) => setParallelSleeves(e.target.checked)}
-            />
-            Run sleeves in parallel
-          </label>
-          <p className="mt-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
-            Runs each sleeve&apos;s backtest in its own process instead of one after another — measured ~2x faster
-            on a real 5-sleeve blend, but only worth it with several sleeves and/or slow strategy code, since every
-            process re-fetches its own price data instead of sharing one cached fetch. Off by default.
-          </p>
-
           <label className="mt-2 flex items-center gap-2 text-[12px] font-medium">
             <input
               type="checkbox"

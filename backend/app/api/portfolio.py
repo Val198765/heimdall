@@ -8,7 +8,7 @@ from datetime import date
 
 import pandas as pd
 from fastapi import APIRouter, HTTPException, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.analytics.costs import CostModel, effective_short_borrow_bps
 from app.analytics.ex_post import compute_metrics, net_exposure_scaled_benchmark_return
@@ -77,8 +77,8 @@ class BlendRequest(BaseModel):
     # `engine/exposure.py::scale_to_investable_fraction`, the same formula whole-share accounting
     # and live rebalancing use. Before this, Portfolio Builder had no cash-floor or leverage-cap
     # concept at all -- a real gap surfaced auditing cash/collateral handling (2026-08-01).
-    max_gross_leverage: float | None = None
-    min_cash_pct: float = 0.0
+    max_gross_leverage: float | None = Field(None, gt=0.0, le=20.0)
+    min_cash_pct: float = Field(0.0, ge=0.0, lt=1.0)
     # US federal tax-lot estimation, applied identically to every sleeve then aggregated at the
     # blend level (see `_run_portfolio_backtest_internal`'s tax-summary aggregation) -- same
     # scoping as `api/backtest.py::RunBacktestRequest.tax_model`: only takes effect when

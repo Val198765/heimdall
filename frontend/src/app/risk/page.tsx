@@ -242,7 +242,6 @@ export default function RiskPage() {
   const [weightingLibraryRefreshKey, setWeightingLibraryRefreshKey] = useState(0);
   const [runResampling, setRunResampling] = useState(false);
   const [nResamples, setNResamples] = useState(300);
-  const [parallelSleeves, setParallelSleeves] = useState(false);
   const [wholeShares, setWholeShares] = useState(false);
   const [covarianceModel, setCovarianceModel] = useState<"shrinkage" | "pca_factor">("shrinkage");
   const [running, setRunning] = useState(false);
@@ -314,7 +313,6 @@ export default function RiskPage() {
     weighting_code: optimizeMode === "custom" ? weightingCode : null,
     run_resampling: runResampling,
     n_resamples: nResamples,
-    parallel_sleeves: parallelSleeves,
     covariance_model: covarianceModel,
     whole_shares: wholeShares,
   });
@@ -437,7 +435,6 @@ export default function RiskPage() {
         weighting_code: optimizeMode === "custom" ? weightingCode : null,
         train_window_days: trainWindowDays,
         test_window_days: testWindowDays,
-        parallel_sleeves: parallelSleeves,
       });
       setWalkForwardResult(res);
     } catch (e) {
@@ -1048,20 +1045,6 @@ export default function RiskPage() {
                 systematic factors plus per-sleeve idiosyncratic risk — with only a handful of sleeves there may
                 not be room for a meaningful factor count, in which case this silently falls back to shrinkage
                 (see the model badge in the results below).
-              </p>
-              <label className="mt-3 flex items-center gap-2 text-[12px] font-medium">
-                <input
-                  type="checkbox"
-                  checked={parallelSleeves}
-                  onChange={(e) => setParallelSleeves(e.target.checked)}
-                />
-                Run sleeves in parallel
-              </label>
-              <p className="mt-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
-                Runs each sleeve&apos;s backtest in its own process instead of one after another — measured ~2x
-                faster on a real 5-sleeve blend, but only worth it with several sleeves and/or slow strategy code,
-                since every process re-fetches its own price data instead of sharing one cached fetch. Off by
-                default for that reason.
               </p>
               <label className="mt-3 flex items-center gap-2 text-[12px] font-medium">
                 <input

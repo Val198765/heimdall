@@ -157,6 +157,7 @@ def compute_sleeve_returns(
     whole_shares: bool = False,
     tax_model: TaxModel | None = None,
     sleeve_aums: dict[str, float] | None = None,
+    allow_parallel: bool = True,
 ) -> tuple[dict[str, BacktestResult], pd.Series]:
     """Returns ({sleeve_name: BacktestResult}, benchmark_daily_returns), all aligned to the
     same date index. Each sleeve is run gross of costs — the caller applies the cost model
@@ -202,13 +203,22 @@ def compute_sleeve_returns(
     cannot receive an arbitrary caller-supplied feed (a live `DuckDBFeed` holds an unpicklable
     `duckdb` connection), so it always reconstructs the real default feed itself in-process
     instead; any other feed (e.g. tests' `FakeFeed`) silently falls back to the sequential path
-    below rather than raising, so callers don't need to special-case tests."""
+    below rather than raising, so callers don't need to special-case tests.
+
+    `allow_parallel=False` is a hard override past all of the above -- for a caller running
+    inside a process that also holds a live `ib_async.IB()` connection (`app/live/`), which
+    keeps its own asyncio event loop and open socket alive in the background. `ProcessPoolExecutor`
+    forks on Linux, and forking a process while that connection/event loop is live is a known-
+    dangerous combination (the child inherits a half-copied, unusable version of it) -- confirmed
+    the hard way: `/api/live/portfolios/{id}/preview` raised `SystemExit` from inside a worker
+    process the one time this wasn't set, for a portfolio with 2+ sleeves. `app/live/
+    target_weights.py::compute_live_target_weights` sets this; no other caller should need to."""
     from app.data.default_feed import default_feed as _default_feed
 
     if data_cache is None:
         data_cache = {}
 
-    if len(sleeves) > 1 and feed is _default_feed:
+    if allow_parallel and len(sleeves) > 1 and feed is _default_feed:
         return _compute_sleeve_returns_parallel(
             sleeves, benchmark_symbol, start, end, rebalance_frequency, progress_cb, data_cache,
             whole_shares=whole_shares, tax_model=tax_model, sleeve_aums=sleeve_aums,

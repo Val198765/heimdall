@@ -83,6 +83,35 @@ def test_parallel_falls_back_to_sequential_for_a_single_sleeve(monkeypatch: pyte
     )
 
 
+def test_allow_parallel_false_skips_the_process_pool_path_even_for_multiple_sleeves(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """`allow_parallel=False` (what `app/live/target_weights.py` passes -- see its own test)
+    must prevent the process-pool path outright, not just for a single sleeve -- confirmed here
+    by patching `_compute_sleeve_returns_parallel` itself to raise if ever called, then calling
+    with 2 sleeves against the (patched) default feed, which would otherwise satisfy every other
+    condition for the parallel path."""
+    import app.data.default_feed as default_feed_module
+    import app.engine.sleeves as sleeves_module
+
+    feed = _FakeFeedForSleeves()
+    monkeypatch.setattr(default_feed_module, "default_feed", feed)
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("_compute_sleeve_returns_parallel must not be called when allow_parallel=False")
+
+    monkeypatch.setattr(sleeves_module, "_compute_sleeve_returns_parallel", _boom)
+
+    sleeves = [
+        SleeveSpec(name="A", code=_EQUAL_WEIGHT_CODE, symbols=["AAA", "BBB"]),
+        SleeveSpec(name="B", code=_EQUAL_WEIGHT_CODE, symbols=["AAA", "BBB"]),
+    ]
+    start, end = date(2024, 1, 1), date(2024, 3, 1)
+
+    results, _ = compute_sleeve_returns(sleeves, "AAA", start, end, feed, allow_parallel=False)
+    assert set(results) == {"A", "B"}
+
+
 def _result(long_val: float, short_val: float, n: int = 3, weights_history: pd.DataFrame | None = None) -> BacktestResult:
     dates = pd.date_range("2024-01-01", periods=n, freq="B")
     zeros = pd.Series(0.0, index=dates)

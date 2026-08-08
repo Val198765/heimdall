@@ -17,11 +17,37 @@ explicitly (see `engine/backtest.py`) rather than getting it "for free" from the
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import date
 
 import pandas as pd
 
 from app.core.config import settings
+
+
+class NorgateUnavailableError(RuntimeError):
+    """Raised in place of the `norgatedata` package's own failure mode -- see
+    `_translate_hard_exit`'s docstring for why this exists."""
+
+
+@contextmanager
+def _translate_hard_exit(what: str):
+    """`norgatedata.norgatehelper.get_api_data` (the function underlying every `norgatedata.*`
+    call below) calls `sys.exit()` -- not raises an exception -- when the Norgate Data Updater
+    is unreachable after its retries (default: 10 attempts, up to ~200s worst case). `sys.exit()`
+    raises `SystemExit`, a `BaseException` that bypasses ordinary `except Exception` handling
+    and, uncaught, would propagate as an unhandled fatal error rather than a normal HTTP error
+    response. Confirmed the hard way: a live-preview request whose lookback window fell outside
+    the synced cache fell back to this live path, NDU wasn't reachable from inside the
+    container, and the request died with a bare `SystemExit` traceback instead of a clean error.
+    Converts it to a normal, catchable `NorgateUnavailableError` instead."""
+    try:
+        yield
+    except SystemExit as exc:
+        raise NorgateUnavailableError(
+            f"Norgate Data Updater unreachable while {what} (checked HEIMDALL_NORGATE_API_URL; "
+            "is NDU running and reachable from this process?)"
+        ) from exc
 
 
 def _apply_norgate_api_url_override() -> None:
@@ -77,13 +103,14 @@ class NorgateFeed:
     def get_eod_bars(self, symbol: str, start: date, end: date) -> pd.DataFrame:
         import norgatedata
 
-        prices = norgatedata.price_timeseries(
-            symbol,
-            stock_price_adjustment_setting=norgatedata.StockPriceAdjustmentType.CAPITAL,
-            start_date=start.isoformat(),
-            end_date=end.isoformat(),
-            format="pandas-dataframe",
-        )
+        with _translate_hard_exit(f"fetching prices for {symbol}"):
+            prices = norgatedata.price_timeseries(
+                symbol,
+                stock_price_adjustment_setting=norgatedata.StockPriceAdjustmentType.CAPITAL,
+                start_date=start.isoformat(),
+                end_date=end.isoformat(),
+                format="pandas-dataframe",
+            )
         bars = prices.rename(
             columns={
                 "Open": "open",
@@ -107,9 +134,10 @@ class NorgateFeed:
         universe = self.get_universe_symbols(index_symbol)
         members = []
         for symbol in universe:
-            membership = norgatedata.index_constituent_timeseries(
-                symbol, index_symbol, format="pandas-dataframe"
-            )
+            with _translate_hard_exit(f"fetching {index_symbol} membership for {symbol}"):
+                membership = norgatedata.index_constituent_timeseries(
+                    symbol, index_symbol, format="pandas-dataframe"
+                )
             as_of_ts = pd.Timestamp(as_of)
             if as_of_ts in membership.index and membership.loc[as_of_ts, "Index Constituent"] == 1:
                 members.append(symbol)
@@ -123,4 +151,5 @@ class NorgateFeed:
         always go through the cache."""
         import norgatedata
 
-        return norgatedata.watchlist_symbols(f"{index_symbol} Current & Past")
+        with _translate_hard_exit(f"fetching the {index_symbol} watchlist"):
+            return norgatedata.watchlist_symbols(f"{index_symbol} Current & Past")

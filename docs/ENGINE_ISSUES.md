@@ -145,6 +145,53 @@ Measured on top of the file-consolidation fix above: the same 12-1 Momentum (S&P
 that was at 3.7s after that fix is now **1.2s** -- another ~3x, and **~18-20x faster than the
 original 22-24s** this section started with.
 
+**Poking around further with the (now-fast) real stack surfaced two more things, both about
+strategy code, not the engine:**
+- **`pd.Series.pct_change()`/`.dropna()`/`.std()` chains inside `on_rebalance` are expensive**
+  -- independently re-measured at **289us/call vs. 20us/call** for the numpy equivalent
+  (`np.diff(arr) / arr[:-1]`, `np.std(..., ddof=1)`) on a 500-day window, ~14x, confirmed as
+  the dominant cost (19.4s of 35.6s) profiling a throwaway test sleeve that used this pattern
+  deliberately to check it. This is **not a new finding** -- it's the same ~15-18x cost already
+  documented in [WRITING_STRATEGIES.md](WRITING_STRATEGIES.md) §4, and checking the real saved
+  strategy library confirms the actual shipped strategies already avoid it: both
+  `Low-Volatility Anomaly (S&P 100)` and `L/S Low-Volatility Anomaly (S&P 500)` use the fully
+  numpy-vectorized version that section's own text points to. Recorded here only as
+  confirmation the number still holds and the library is still clean, not as new guidance.
+- **Confirmed, not a regression: always-parallelizing multi-sleeve blends (this session's
+  earlier fix) is still a real win even CPU-bound and even with only 4 cores** (the Docker
+  Desktop VM's actual allocation, confirmed via `os.cpu_count()`). A 3-sleeve blend (one
+  `pct_change`-heavy, one daily-rebalance, one monthly) measured **34.97s sequential vs.
+  22.70s parallel** (~1.5x) against the real S&P 500 universe -- lower than the ~2x ballpark
+  from the original I/O-bound measurement, since real per-worker overhead (fresh Python
+  process, fresh DuckDB connection, independent data fetch) eats into a CPU-bound win more than
+  an I/O-bound one, but still a genuine improvement, not a wash.
+
+**A real (non-performance) bug found and fixed while poking around**: the "always-parallelize
+multi-sleeve" fix above broke live trading. `/api/live/portfolios/{id}/preview` (2+ sleeves)
+started raising a raw `SystemExit` from inside a `ProcessPoolExecutor` worker instead of
+returning a normal error -- root cause: `app/live/`'s persistent `ib_async.IB()` connection
+holds its own asyncio event loop + open socket, and `ProcessPoolExecutor` forks on Linux;
+forking a process while that connection is alive is a known-dangerous combination (the child
+inherits a half-copied, unusable copy of it). Fixed by adding `allow_parallel` to
+`compute_sleeve_returns` (default `True`, preserving the auto-parallelize behavior for
+backtest/portfolio/risk research flows, which don't hold a live connection) and having
+`app/live/target_weights.py::compute_live_target_weights` -- the only caller that runs inside
+the same process as the IBKR connection -- pass `allow_parallel=False` explicitly. See
+`tests/test_sleeves.py::test_allow_parallel_false_skips_the_process_pool_path...` and
+`tests/test_live_target_weights.py::test_compute_live_target_weights_never_allows_sleeve_parallelism`.
+
+Fixing that surfaced a second, independent, pre-existing bug it had been masking:
+`app/data/norgate_feed.py`'s calls into the third-party `norgatedata` package can hit
+`norgatedata.norgatehelper.get_api_data`'s failure path, which calls **`sys.exit()`** (not
+raises an exception) when the Norgate Data Updater is unreachable after its retries -- a
+`SystemExit`/`BaseException` that bypasses ordinary `except Exception` handling everywhere else
+in the app, including `api/live.py::_prepare_rebalance`'s otherwise-careful
+`try/except Exception: return RebalanceResponse(ok=False, error=...)` handling. Fixed with a
+`_translate_hard_exit` context manager around every `norgatedata.*` call in that file, converting
+the raw `SystemExit` into a normal, catchable `NorgateUnavailableError(RuntimeError)` with a
+clear message -- now a live preview against an NDU-unreachable symbol returns a clean
+`{"ok": false, "error": "Norgate Data Updater unreachable while ..."}` instead of a bare 500.
+
 **Also fixed this session** (unrelated to the above, found while chasing the same "why is it
 slow" thread): `reporting/tear_sheet.py::render_excel` now uses `engine="xlsxwriter"` instead of
 `openpyxl`, and bypasses `pandas.DataFrame.to_excel` entirely for the two wide sheets

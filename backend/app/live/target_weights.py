@@ -48,6 +48,11 @@ def compute_live_target_weights(
     sleeve_results, _benchmark_returns = compute_sleeve_returns(
         sleeves, portfolio.benchmark_symbol, start, as_of, feed,
         rebalance_frequency=rebalance_frequency,
+        # This runs inside the same process as the live ib_async.IB() connection (a persistent
+        # asyncio event loop + open socket) -- forking a worker process here (what multi-sleeve
+        # auto-parallelization does) is unsafe alongside that. See compute_sleeve_returns's
+        # `allow_parallel` docstring for the confirmed SystemExit this caused before it was set.
+        allow_parallel=False,
     )
 
     target_weights: dict[str, float] = {}

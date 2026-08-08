@@ -310,26 +310,22 @@ def preview_rebalance(
     )
 
 
-@router.post("/portfolios/{portfolio_id}/rebalance", response_model=RebalanceResponse)
-def submit_rebalance(
+def _execute_submission(
     portfolio_id: str,
-    min_cash_pct: float = 0.0,
-    max_gross_leverage: float | None = None,
+    target_weights: dict[str, float],
+    prices: dict[str, float],
+    min_cash_pct: float,
+    gross_leverage: float,
+    rebalance_frequency: str,
     idempotency_key: str | None = None,
 ) -> RebalanceResponse:
-    """Submits a rebalance. `idempotency_key` (optional): send the same value when retrying the
-    same submission so the blotter records it only once (a retried HTTP request must not
-    double-log)."""
-    prepared = _prepare_rebalance(portfolio_id, min_cash_pct, max_gross_leverage)
-    if isinstance(prepared, RebalanceResponse):
-        return prepared
-    target_weights, prices, gross_leverage, rebalance_frequency = prepared
-
+    """The actual broker-facing submit step, shared by the REST `/rebalance` endpoint and the
+    two-step agent path (`POST /api/agent/confirm`). Computed fresh right before submission
+    (not reused from an earlier preview call) so the cost/exposure figures returned describe
+    what was actually just submitted, against the account's true state at that moment -- not a
+    possibly-stale earlier preview."""
     adapter = IBKRExecutionAdapter()
     try:
-        # Computed fresh right before submission (not reused from an earlier preview call) so
-        # the cost/exposure figures returned describe what was actually just submitted, against
-        # the account's true state at that moment -- not a possibly-stale earlier preview.
         account, _preview_trades, stats = adapter.preview(
             target_weights, prices, min_cash_pct, gross_leverage
         )
@@ -380,6 +376,27 @@ def submit_rebalance(
         account.net_liquidation,
         stats,
         trades,
+    )
+
+
+@router.post("/portfolios/{portfolio_id}/rebalance", response_model=RebalanceResponse)
+def submit_rebalance(
+    portfolio_id: str,
+    min_cash_pct: float = 0.0,
+    max_gross_leverage: float | None = None,
+    idempotency_key: str | None = None,
+) -> RebalanceResponse:
+    """Submits a rebalance. `idempotency_key` (optional): send the same value when retrying the
+    same submission so the blotter records it only once (a retried HTTP request must not
+    double-log)."""
+    prepared = _prepare_rebalance(portfolio_id, min_cash_pct, max_gross_leverage)
+    if isinstance(prepared, RebalanceResponse):
+        return prepared
+    target_weights, prices, gross_leverage, rebalance_frequency = prepared
+
+    return _execute_submission(
+        portfolio_id, target_weights, prices, min_cash_pct, gross_leverage,
+        rebalance_frequency, idempotency_key=idempotency_key,
     )
 
 

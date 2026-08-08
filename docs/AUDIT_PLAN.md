@@ -132,7 +132,7 @@ Engine core is already vectorized (measured 13-23x earlier via `precompute_slice
 | Low-Med | Silent NaN→0 for benchmark comparisons treats missing bars as 0-return days (dilutes stats). | `api/schemas.py:222-226` | Drop NaN days or interpolate; never fabricate 0-return days. |
 | Low-Med | Partial-day bar capture: `--end` defaults to local `date.today()`; intraday sync may persist a partial bar as `manifest["last_date"]`, and auto-sync then skips re-syncing that day (5-day lookback limits damage). | `scripts/sync_norgate_cache.py:237` | Sync against last completed trading day; verify bar completeness. |
 | Low | Path traversal in feed lookups: `PRICES_DIR / f"{symbol}.parquet"` / `MEMBERSHIP_DIR / f"{index_symbol}.parquet"` from user strings (must be a valid parquet; low impact). | `data/cache_feed.py:40, 49`; `data/timeseries_db.py:51` | Reject symbols containing `/`, `\`, `..`, or leading `.`. |
-| Low | `.claude/launch.json` + `.claude/settings.json` are git-tracked (editor config; no secrets found in the repo's env files, but confirm contents). | tracked files | Add `.claude/` to `.gitignore` if it contains machine-local settings. |
+| Low | `.claude/launch.json` + `.claude/settings.json` were git-tracked (editor config; no secrets found). ✅ Resolved 2026-08-08: `.claude/` (and dev-local `reasonix.toml`) added to `.gitignore`; untracking done by the operator (git rm --cached — blocked for agents by the repo's git guardrails). | `.gitignore` | — |
 
 ### 4.2 Secrets / hygiene status (verified)
 
@@ -267,7 +267,7 @@ Path A (recommended): backend-hosted agent endpoint `POST /api/agent/chat` (new 
 
 1. **P1 read-only MVP**: dep + config keys; `app/mcp/{__init__,tools_read,server}.py`; mount; `tests/test_mcp_tools.py` against existing `FakeFeed` fixtures; `docs/MCP.md`. ✅ DONE 2026-08-06
 2. **P2 write tools + client**: `tools_write.py` behind flag + audit log; `HEIMDALL_MCP_CLIENT_SERVERS`; `app/mcp/client.py` with namespaced tools (`ext_news__*`); tests. ✅ **write tools done 2026-08-06** (`tools_write.py` behind `HEIMDALL_MCP_ENABLE_WRITE_TOOLS` + `core/mcp_audit.py` append-only audit log + curated `update_settings` subset + 7 new tests in `tests/test_mcp_tools.py`; the external-client piece — `HEIMDALL_MCP_CLIENT_SERVERS` / `client.py` — was **not** part of the requested scope and remains open).
-3. **P3 live gating + panel**: `tools_live.py` (reads + preview) behind flag; two-step `submit_rebalance` + `core/pending_actions_store.py` wired into `/live` UI; `api/agent.py` + `/assistant` panel; tests + CI lint/typecheck.
+3. **P3 live gating + panel**: ✅ **DONE 2026-08-08** — `tools_live.py` (`preview_rebalance` stages a pending action + `list_pending_actions`) behind `HEIMDALL_MCP_ENABLE_LIVE_TOOLS`; two-step submit via `core/pending_actions_store.py` (TTL + idempotency + atomic claim so confirm executes exactly once) + `api/agent.py` (`GET /agent/pending`, `POST /agent/confirm`, `POST /agent/pending/{id}/cancel`), wired into the `/live` Pending Confirmations panel; plus `POST /agent/chat` (agent loop over the same tool callables, OpenAI-compatible, gated by the same flags) + the `/assistant` page (nav gated on `NEXT_PUBLIC_AGENT_ENABLED`). `cancel_all_orders` stays out of MCP. Tests: `test_pending_actions.py`, `test_api_agent.py`, `test_api_agent_chat.py`, MCP live-tool tests in `test_mcp_tools.py`.
 - **Out of scope**: process isolation (only needed for untrusted users — MCP on a single-operator machine doesn't create them); multi-tenant auth; persistent job queue.
 
 ---
@@ -285,9 +285,11 @@ Path A (recommended): backend-hosted agent endpoint `POST /api/agent/chat` (new 
 >   hardening (path traversal, atomic writes, error leakage, finite-value validation) stays in Phase A.
 > - Phase F below is adjusted accordingly (auth item removed; MCP unchanged).
 
-> **✅ Implementation status (2026-08-06): Phases A-E implemented and verified, plus Phase F
+> **✅ Implementation status (2026-08-08): Phases A-E implemented and verified, plus Phase F
 > #2 (job thread cap), #3 (path-traversal guards), #4 (auto-sync filesystem lock), and #5
-> (MCP Phase 1 read-only server **and Phase 2 write tools**).**
+> (MCP Phase 1 read-only server, **Phase 2 write tools**, and **Phase 3 live gating** — the
+> two-step preview/confirm rebalance path, the pending-actions store, and the /assistant
+> panel).**
 > Backend suite: 421 passed, 0 new
 > lint errors; frontend `eslint .` and `tsc --noEmit` clean. The one pre-existing failure
 > present at the 2026-08-04 close-out
@@ -303,7 +305,7 @@ Ordered by impact × effort, with the user-requested formatting workstream kept 
 3. Stop returning `str(exc)` to clients; map to generic messages + server-side logs (§4.1).
 4. UTC-only day-keys for NAV/auto-sync (`core/nav_history_store.py:41`, `core/auto_sync.py:100`).
 5. `jobs.py` timeout status race fix (separate terminal `timed_out` flag).
-6. Add `.claude/` to `.gitignore` if machine-local; confirm `.claude/*.json` contents are safe.
+6. Add `.claude/` to `.gitignore` if machine-local; confirm `.claude/*.json` contents are safe. ✅ done 2026-08-08 (`.claude/` + dev-local `reasonix.toml` gitignored).
 
 ### Phase B — Report formatting rework (user-requested; implement §5) ✅ DONE 2026-08-04
 1. `render_pdf` → one-page band layout per §5.2 (drop banners, 3-col stat band, side-by-side charts, kill monthly bar chart, cost strip, disclosures→footer+Excel pointer, optional margin/tax band).

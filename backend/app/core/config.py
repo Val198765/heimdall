@@ -35,6 +35,16 @@ class Settings(BaseSettings):
     mcp_enable_write_tools: bool = False
     mcp_enable_live_tools: bool = False
 
+    # In-app agent chat (`POST /api/agent/chat`, docs/AUDIT_PLAN.md §6.4 Path A): the
+    # /assistant panel runs an agent loop against the same tool callables MCP exposes, through
+    # an OpenAI-compatible chat-completions endpoint. Empty `agent_api_key` disables the chat
+    # endpoint (the frontend gate is NEXT_PUBLIC_AGENT_ENABLED; the API independently refuses
+    # without a key). Tool gating is shared with MCP: write/live tools are only reachable when
+    # the corresponding HEIMDALL_MCP_ENABLE_* flags are on.
+    agent_api_key: str = ""
+    agent_base_url: str = "https://api.openai.com/v1"
+    agent_model: str = "gpt-4o-mini"
+
     # Auto-sync loop (app/core/auto_sync.py): spawns the Norgate cache-sync scripts as
     # subprocesses once per day. Default true. In Docker the scripts are shipped in the image
     # and reach the host's Windows-only NDU via HEIMDALL_NORGATE_API_URL, so the container

@@ -44,7 +44,10 @@ const SECTIONS = [
   },
   {
     heading: "Execution",
-    items: [{ href: "/live", label: "Live Trading" }],
+    items: [
+      { href: "/live", label: "Live Trading" },
+      { href: "/assistant", label: "Assistant" },
+    ],
   },
   {
     heading: "System",
@@ -141,22 +144,22 @@ export function NavShell({ children }: { children: React.ReactNode }) {
               {section.items.map((item) => {
                 const active = pathname === item.href;
                 return (
-                  <Link
-                    key={item.href}
-                    href={item.href}
-                    className="block px-3 py-1.5 text-[12.5px] transition-colors"
-                    style={{
-                      color: active ? "var(--text-primary)" : "var(--text-secondary)",
-                      background: active ? "var(--panel-raised)" : "transparent",
-                      borderLeft: active
-                        ? "2px solid var(--series-1)"
-                        : "2px solid transparent",
-                    }}
-                  >
-                    {item.label}
-                  </Link>
-                );
-              })}
+                    <Link
+                      key={item.href}
+                      href={item.href}
+                      className="block px-3 py-1.5 text-[12.5px] transition-colors"
+                      style={{
+                        color: active ? "var(--text-primary)" : "var(--text-secondary)",
+                        background: active ? "var(--panel-raised)" : "transparent",
+                        borderLeft: active
+                          ? "2px solid var(--series-1)"
+                          : "2px solid transparent",
+                      }}
+                    >
+                      {item.label}
+                    </Link>
+                  );
+                })}
             </div>
           ))}
         </nav>

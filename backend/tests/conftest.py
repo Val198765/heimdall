@@ -18,6 +18,21 @@ from fastapi.testclient import TestClient
 
 from app.live.ibkr_client import AccountSnapshot, OrderStatusSnapshot
 from app.live.rebalance import compute_rebalance_stats, generate_trade_list
+from app.core.config import settings
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _pin_mcp_flags_for_hermetic_tests():
+    """The MCP write/live tool flags come from env (`SettingsConfigDict(env_file=".env")`,
+    where an operator may legitimately have HEIMDALL_MCP_ENABLE_* set in backend/.env -- e.g.
+    HEIMDALL_MCP_ENABLE_LIVE_TOOLS=true enables the live tools in the running app). Tests
+    control these flags explicitly per-test (`test_mcp_tools._enable_write_tools` /
+    `_enable_live_tools`), so pin them off for the whole session: a dev's .env must never
+    decide what the suite sees. Each per-test monkeypatch.setattr still saves/restores to
+    these pinned values."""
+    settings.mcp_enable_write_tools = False
+    settings.mcp_enable_live_tools = False
+    yield
 
 
 class FakeFeed:

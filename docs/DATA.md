@@ -144,3 +144,18 @@ freshness and gaps are visible instead of only showing up as a cryptic cache-mis
 Run it with no arguments beyond what you want synced — `--all-equities --all-major-indices`
 for a full refresh of everything this project uses, or `--symbols AAPL MSFT` for a quick
 top-up of a couple of names before a specific backtest.
+
+### Parallelism: the sync is fast now
+
+Every symbol is an independent HTTP pull + its own parquet file, so the sync fetches
+**concurrently through a thread pool** (`--parallel N`, default **8**; `--parallel 1` restores
+the old fully-sequential behavior). The first full sync (`--all-equities`, ~16k live +
+delisted US names) went from ~1 hour+ to a few minutes on a typical machine, and slow/backoff
+symbols (delisted names, NDU retries) overlap instead of blocking the queue. The daily
+auto-sync (HEIMDALL_AUTO_SYNC_ENABLED) and the Settings "Sync now" button both get the
+default parallelism automatically. NDU is a localhost HTTP API and the `norgatedata` client
+is a thread-safe `requests.Session`, so bump `--parallel 16` freely on a beefier machine.
+If a sync process is killed mid-run (container restart, Docker Desktop flap), the progress
+snapshot goes stale after 15 minutes and the status unwedges itself (`core/auto_sync.py`'s
+`is_sync_running`); the next launch resumes incrementally from the manifest — nothing is
+re-downloaded from scratch.

@@ -55,6 +55,16 @@ class EngineSettings(BaseModel):
     tax_wash_sale_enabled: bool = True
     tax_additional_rate: float = 0.0
 
+    # In-app Assistant provider (docs/AUDIT_PLAN.md §6.4 Path A): an OpenAI-compatible
+    # chat-completions endpoint drives the /assistant loop. Empty values fall back to the
+    # HEIMDALL_AGENT_* env vars (app/core/config.py), so these fields are an override layer:
+    # the Settings page / update_settings can point the assistant at any provider (OpenAI,
+    # local ollama at http://localhost:11434/v1, ...) without touching env files. Stored in
+    # the gitignored settings.json like everything else.
+    agent_api_key: str = ""
+    agent_base_url: str = ""
+    agent_model: str = ""
+
 
 def load_settings() -> EngineSettings:
     if not SETTINGS_PATH.exists():

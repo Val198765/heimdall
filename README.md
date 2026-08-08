@@ -40,25 +40,52 @@ npm run dev
 Open `http://localhost:3000`. The frontend expects the backend at `http://localhost:8000/api`
 by default — override with `NEXT_PUBLIC_API_URL` if needed.
 
-**Or run the whole stack in Docker** (backend + frontend; Linux containers, no host venv/node
-needed):
+**Or run the whole stack in Docker** (backend + frontend + the IB Gateway in paper mode; Linux
+containers, no host venv/node/Gateway needed):
 
 ```bash
-docker compose up --build        # backend on :8000, UI on :3000 (both localhost-only)
+cp .env.example .env        # optional: IBKR credentials for the containerized Gateway
+docker compose up --build   # backend on :8000, UI on :3000, Gateway console on :6080
 ```
 
 The compose file mounts `backend/data` as a shared volume, so Norgate cache sync still runs
 **on the host** (Windows/NDU-bound — see below) and the container reads the same files. The
 MCP server runs inside the container too — see [docs/MCP.md](docs/MCP.md#docker) for how a
-local agent registers it.
+local agent registers it. The IB Gateway now runs **inside** the stack (paper mode) — see
+[Live trading in Docker](#live-trading-in-docker) below for how login/2FA works.
 
 Everything above gets you backtesting, strategy building, portfolio construction, and risk/
 optimization. Two pieces are optional and only matter if you need them:
-- **Live paper trading** needs Interactive Brokers TWS/Gateway running locally — see
+- **Live paper trading** needs an Interactive Brokers Gateway — either the one bundled in the
+  Docker stack (see below) or TWS/Gateway running on the host — see
   [backend/README.md](backend/README.md#optional-live-paper-trading-interactive-brokers).
 - **A real historical risk-free rate series** (`scripts/sync_risk_free_rates.py`) is a nice-to-
   have one-time backfill from Norgate (`%3MTCM`); everything falls back to a flat Settings value
   without it.
+
+### Live trading in Docker (login & 2FA)
+
+`docker compose up` starts an `ibgateway` service: IB Gateway (paper) inside a container via
+[IBC](https://github.com/IbcAlpha/IBC) (the standard automation layer). **You don't log into
+the container interactively** — the pieces are:
+
+1. **Credentials** — put `IBKR_USERNAME` / `IBKR_PASSWORD` (your IBKR paper-account login) in
+   the project-root `.env` (copy `.env.example`). IBC submits them automatically at container
+   start, so the Gateway logs itself in.
+2. **The 2FA prompt** — open **http://localhost:6080** (the `novnc` browser console; password
+   = `IBKR_VNC_PASSWORD` from `.env`) and you'll see the Gateway's desktop. When IBKR pushes
+   the two-factor prompt, click Accept there. That's the whole login flow: `.env` creds +
+   one click in the browser console.
+3. **Key store / settings persist** in `data/ibgateway` (mounted, gitignored). If your account
+   uses IBKR's Secure Login System, download the `.jks` from IBKR Client Portal → Settings →
+   Secure Login System and drop it into that folder before first start.
+
+With empty credentials the container still boots — it just sits at the login screen, which you
+can log into manually through the same console. The backend is pre-wired to the container
+Gateway (`HEIMDALL_IBKR_HOST=ibgateway`, port 4004). Host-installed TWS/Gateway remains a
+supported alternative — see [backend/README.md](backend/README.md#optional-live-paper-trading-interactive-brokers).
+Details, port map, and caveats (trusted IPs, read-only 2FA) are in
+[docs/FUTURE_IDEAS.md](docs/FUTURE_IDEAS.md#18-containerized-ib-gateway--done-2026-08-08-see-docker-composeyml--readme-live-trading-in-docker).
 
 ## What's here
 

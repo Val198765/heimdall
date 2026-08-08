@@ -17,10 +17,12 @@ from ib_async.objects import UNSET_DOUBLE
 from app.core.config import settings
 from app.live import client_id_pool
 
-# Ports IBKR reserves for paper accounts (IB Gateway and TWS respectively). Anything else --
-# notably 4001/7496, the live-account ports -- is refused by the paper-only guard in
+# Ports IBKR reserves for paper accounts (IB Gateway and TWS respectively), plus the
+# containerized Gateway's socat-forwarded paper socket (4004 -- ghcr.io/gnzsnz/ib-gateway
+# exposes the paper API on 4004 inside the docker network; see docker-compose.yml). Anything
+# else -- notably 4001/7496, the live-account ports -- is refused by the paper-only guard in
 # app/live/execution.py before an order is ever placed.
-PAPER_PORTS = {4002, 7497}
+PAPER_PORTS = {4002, 7497, 4004}
 
 
 @dataclass

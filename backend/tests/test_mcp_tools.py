@@ -15,7 +15,7 @@ import json
 import pytest
 from mcp.server.fastmcp import FastMCP
 
-from app.core import mcp_audit, settings_store, strategy_store
+from app.core import mcp_audit, pending_actions_store, portfolio_store, settings_store, strategy_store
 from app.core.config import settings
 from app.mcp import tools_read
 from app.mcp.server import build_mcp
@@ -376,6 +376,7 @@ def test_update_settings_exposes_only_curated_fields(monkeypatch):
         "aum", "commission_bps", "slippage_bps", "mer_annual",
         "financing_spread", "collateral_haircut", "short_borrow_bps",
         "margin_mode", "allow_revolver",
+        "agent_base_url", "agent_model",  # Assistant provider (key stays UI/env-only)
     }
 
 
@@ -402,3 +403,145 @@ def test_write_tools_append_to_audit_log(tmp_path, monkeypatch):
     second = json.loads(lines[1])
     assert second["tool"] == "update_settings"
     assert second["args"] == {"aum": 123456.0}
+
+
+def test_update_settings_can_set_agent_provider(tmp_path, monkeypatch):
+    """The Assistant provider base URL + model are part of the curated update_settings
+    subset (the API key deliberately stays UI/env-only)."""
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", tmp_path / "settings.json")
+    mcp = _enable_write_tools(monkeypatch)
+
+    body = _call(mcp, "update_settings", {
+        "agent_base_url": "http://localhost:11434/v1",
+        "agent_model": "llama3.1",
+    })
+    assert body["agent_base_url"] == "http://localhost:11434/v1"
+
+    loaded = settings_store.load_settings()
+    assert loaded.agent_base_url == "http://localhost:11434/v1"
+    assert loaded.agent_model == "llama3.1"
+    # Untouched defaults are preserved.
+    assert loaded.aum == settings_store.EngineSettings().aum
+
+
+# ---------------------------------------------------------------------------
+# Phase 3 -- live tools (gated behind HEIMDALL_MCP_ENABLE_LIVE_TOOLS). The two-step
+# rule: preview_rebalance stages a pending action and NEVER places an order; only the human
+# /api/agent/confirm endpoint can execute it. cancel_all_orders is remove-only + audited.
+# There is deliberately no submit tool.
+# ---------------------------------------------------------------------------
+
+
+def _enable_live_tools(monkeypatch) -> FastMCP:
+    monkeypatch.setattr(settings, "mcp_enable_live_tools", True)
+    return build_mcp()
+
+
+def test_live_tools_registered_when_flag_on(monkeypatch):
+    mcp = _enable_live_tools(monkeypatch)
+    names = {t.name for t in asyncio.run(mcp.list_tools())}
+    # Live reads (Phase 1) + the Phase 3 preview/list/cancel tools.
+    assert {
+        "preview_rebalance", "list_pending_actions", "cancel_all_orders",
+        "get_live_account", "get_live_blotter",
+    } <= names
+    # The two-step rule for placement holds: orders cannot be placed or modified via MCP.
+    assert "submit_rebalance" not in names
+
+
+def test_cancel_all_orders_is_remove_only_and_audited(
+    client, fake_ibkr_adapter, monkeypatch, tmp_path
+):
+    """cancel_all_orders is the panic button: it removes every open order (and is audited)
+    but can never place or modify one -- the submit tool simply doesn't exist."""
+    monkeypatch.setattr(mcp_audit, "MCP_AUDIT_PATH", tmp_path / "mcp_audit.jsonl")
+    mcp = _enable_live_tools(monkeypatch)
+
+    body = _call(mcp, "cancel_all_orders", {})
+    assert body["ok"] is True
+    assert fake_ibkr_adapter.cancel_all_called is True
+
+    lines = (tmp_path / "mcp_audit.jsonl").read_text().strip().splitlines()
+    assert any(
+        json.loads(l)["tool"] == "cancel_all_orders" for l in lines
+    ), "the only broker-touching tool must be audited"
+
+
+def test_preview_rebalance_stages_pending_action_without_submitting(
+    client, fake_ibkr_adapter, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(portfolio_store, "PORTFOLIOS_PATH", tmp_path / "portfolios.json")
+    monkeypatch.setattr(
+        pending_actions_store, "PENDING_ACTIONS_PATH", tmp_path / "pending_actions.json"
+    )
+    portfolio = portfolio_store.create_portfolio(
+        portfolio_store.SavedPortfolio(
+            name="MCP Live Blend",
+            benchmark_symbol="SPY",
+            sleeves=[
+                portfolio_store.SavedPortfolioSleeve(
+                    name="equal_weight", code=EQUAL_WEIGHT_CODE,
+                    symbols=["AAA", "BBB"], weight=1.0,
+                ),
+            ],
+        )
+    )
+
+    mcp = _enable_live_tools(monkeypatch)
+    body = _call(mcp, "preview_rebalance", {"portfolio_id": portfolio.id})
+    assert "error" not in body, body
+    assert body["status"] == "pending"
+    assert body["pending_action_id"]
+    assert body["expires_at"]
+    assert len(body["trades"]) == 2  # AAA + BBB
+    assert body["estimated_cost"] >= 0.0
+    # No order was placed -- the broker adapter was never asked to submit.
+    assert fake_ibkr_adapter.submitted == []
+
+    # The action is durably staged and visible to list_pending_actions.
+    staged = pending_actions_store.get_pending_action(body["pending_action_id"])
+    assert staged is not None and staged.status == "pending"
+    listed = _call(mcp, "list_pending_actions", {})
+    assert [a["id"] for a in listed["pending_actions"]] == [body["pending_action_id"]]
+
+
+def test_preview_rebalance_unknown_portfolio(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        pending_actions_store, "PENDING_ACTIONS_PATH", tmp_path / "pending_actions.json"
+    )
+    mcp = _enable_live_tools(monkeypatch)
+    body = _call(mcp, "preview_rebalance", {"portfolio_id": "nope"})
+    assert "error" in body
+
+
+def test_preview_rebalance_idempotency_key_dedupes(
+    client, fake_ibkr_adapter, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(portfolio_store, "PORTFOLIOS_PATH", tmp_path / "portfolios.json")
+    monkeypatch.setattr(
+        pending_actions_store, "PENDING_ACTIONS_PATH", tmp_path / "pending_actions.json"
+    )
+    portfolio = portfolio_store.create_portfolio(
+        portfolio_store.SavedPortfolio(
+            name="MCP Live Blend",
+            benchmark_symbol="SPY",
+            sleeves=[
+                portfolio_store.SavedPortfolioSleeve(
+                    name="equal_weight", code=EQUAL_WEIGHT_CODE,
+                    symbols=["AAA", "BBB"], weight=1.0,
+                ),
+            ],
+        )
+    )
+
+    mcp = _enable_live_tools(monkeypatch)
+    first = _call(mcp, "preview_rebalance", {
+        "portfolio_id": portfolio.id, "idempotency_key": "k",
+    })
+    second = _call(mcp, "preview_rebalance", {
+        "portfolio_id": portfolio.id, "idempotency_key": "k",
+    })
+    assert first["pending_action_id"] == second["pending_action_id"]
+    staged = pending_actions_store.list_pending_actions()
+    assert len(staged) == 1
+    assert fake_ibkr_adapter.submitted == []

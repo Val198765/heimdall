@@ -3,6 +3,8 @@
 Standing rules that MUST be followed in this workspace, under any circumstances.
 
 These rules are ENFORCED AUTOMATICALLY by the tool gate via `./reasonix.toml` → `[permissions]`
+(`reasonix.toml` is dev-local and gitignored — recreate it in a fresh clone; this file is the
+versioned, human-readable copy of the rules).
 (`ask` = forced approval prompt, `deny` = hard-blocked in every mode). Do not attempt to
 circumvent the gate, and never try to find an unlisted command that achieves a denied effect.
 

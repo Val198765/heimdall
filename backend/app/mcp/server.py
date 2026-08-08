@@ -24,6 +24,7 @@ from starlette.responses import JSONResponse
 
 from app.core.config import settings
 from app.mcp import tools_read
+from app.mcp.tools_live import LIVE_TOOLS
 from app.mcp.tools_read import LIVE_READ_TOOLS, READ_TOOLS
 from app.mcp.tools_write import WRITE_TOOLS
 
@@ -44,6 +45,14 @@ def build_mcp() -> FastMCP:
             " Write tools are enabled (save_strategy/update_strategy/delete_strategy/"
             "update_settings) -- every accepted write is recorded to the MCP audit log."
         )
+    if settings.mcp_enable_live_tools:
+        instructions += (
+            " Live tools are enabled: preview_rebalance stages a live rebalance as a pending"
+            " action that ONLY a human can execute (confirm in the /live UI) -- you can never"
+            " place orders. cancel_all_orders removes ALL outstanding orders (remove-only,"
+            " audited); it can never place or modify an order. The staging-vs-execution split"
+            " is the safety model: no tool places orders, ever."
+        )
     mcp = FastMCP(MCP_SERVER_NAME, instructions=instructions)
 
     for name, fn in READ_TOOLS.items():
@@ -56,8 +65,10 @@ def build_mcp() -> FastMCP:
     if settings.mcp_enable_live_tools:
         for name, fn in LIVE_READ_TOOLS.items():
             mcp.tool(name=name)(fn)
+        for name, fn in LIVE_TOOLS.items():
+            mcp.tool(name=name)(fn)
     else:
-        logger.info("MCP live-read tools disabled (HEIMDALL_MCP_ENABLE_LIVE_TOOLS unset).")
+        logger.info("MCP live tools disabled (HEIMDALL_MCP_ENABLE_LIVE_TOOLS unset).")
 
     _register_resources(mcp)
     _register_prompts(mcp)

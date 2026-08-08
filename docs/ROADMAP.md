@@ -481,6 +481,33 @@ README gained an MCP row and an updated roadmap.
 Backend suite: 480 passing (was 421 at the MCP Phase 1 entry; +59 tests total — Phase 2
 write tools + validation/lock guards). Ruff clean on all touched files.
 
+### MCP Phase 3 live gating + /assistant + containerized IB Gateway — done (2026-08-08)
+- **Two-step live rebalance path** (AUDIT_PLAN §6.1 "Phase 3" / §6.5 P3): `app/mcp/tools_live.py`
+  — `preview_rebalance` (computes the real MOC trade list and **stages a pending action**;
+  no order is ever placed from MCP) + `list_pending_actions`, registered behind
+  `HEIMDALL_MCP_ENABLE_LIVE_TOOLS`. No `submit_rebalance`/`cancel_all_orders` tools exist.
+- **`core/pending_actions_store.py`** — durable JSON store (TTL 24h, idempotency-key dedupe,
+  atomic claim→complete/release transitions: a confirm *claims* the action before submitting,
+  so a retried/racing confirm can never double-place).
+- **`app/api/agent.py`** — the human side: `GET /agent/pending`, `POST /agent/confirm`
+  (recomputes fresh via the shared `api/live._execute_submission`, records the blotter,
+  marks the action confirmed exactly once), `POST /agent/pending/{id}/cancel`; plus
+  `POST /agent/chat` — the in-app agent loop (§6.4 Path A) over the *same* tool callables
+  MCP exposes, via an OpenAI-compatible chat-completions endpoint (`HEIMDALL_AGENT_*`
+  config; empty API key disables it; one run at a time).
+- **Frontend**: `PendingActionsPanel` (Confirm/Dismiss) mounted in `/live` and `/assistant`;
+  new `/assistant` page (`AgentPanel` chat UI with collapsible tool trace), nav link gated on
+  `NEXT_PUBLIC_AGENT_ENABLED` (default off).
+- **Containerized IB Gateway** (FUTURE_IDEAS #18 done): `ibgateway` service
+  (`ghcr.io/gnzsnz/ib-gateway`, IBC auto-login via root-`.env` `IBKR_USERNAME`/`IBKR_PASSWORD`,
+  paper mode, `TWS_ACCEPT_INCOMING`) + `novnc` sidecar (`gotget/novnc`) — browser console at
+  http://localhost:6080 for login/2FA; settings volume `./data/ibgateway` (gitignored);
+  backend wired to `ibgateway:4004`; `4004` added to `PAPER_PORTS`.
+- Tests: `test_pending_actions.py` (8), `test_api_agent.py` (9), `test_api_agent_chat.py` (7),
+  4 new MCP live-tool tests. Backend suite: **515 passing**. Frontend `tsc`/eslint/`next
+  build` clean. Docs: `docs/MCP.md` Phase 3, AUDIT_PLAN §6.5 P3 + status block, README "Live
+  trading in Docker", backend/README, FUTURE_IDEAS #18.
+
 ### Docker compose stack + MCP-in-docker — done (2026-08-06)
 - **`backend/Dockerfile`** (python:3.12-slim, editable install — required because every
   store/feed resolves `data/` from `__file__` — non-root `heimdall` user, `uvicorn` on

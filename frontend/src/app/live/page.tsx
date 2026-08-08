@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { apiGet, apiPost } from "@/lib/api";
 import { StatTile } from "../components/StatTile";
 import { WaterfallChart, type WaterfallItem } from "../components/WaterfallChart";
+import { PendingActionsPanel } from "../components/PendingActionsPanel";
 
 type Position = { symbol: string; quantity: number };
 
@@ -145,6 +146,7 @@ const WINDOW_ORDER = ["1M", "3M", "6M", "1Y"];
 
 const REFRESH_MS = 15_000;
 const CONFIRM_PHRASE = "confirm trades";
+const CANCEL_PHRASE = "cancel orders";
 // NYSE's MOC order cancel/reduce cutoff -- IBKR itself will reject a cancel after the exchange
 // cutoff, so this is a client-side courtesy gate, not the actual enforcement point.
 const CANCEL_CUTOFF_ET = { hour: 15, minute: 45 };
@@ -191,6 +193,8 @@ export default function LiveTradingPage() {
   const [pastCutoff, setPastCutoff] = useState(() => isPastCancelCutoff());
   const [cancelling, setCancelling] = useState(false);
   const [cancelMessage, setCancelMessage] = useState<string | null>(null);
+  const [cancelArmed, setCancelArmed] = useState(false);
+  const [cancelConfirmText, setCancelConfirmText] = useState("");
 
   const [portfolios, setPortfolios] = useState<SavedPortfolio[]>([]);
   const [selectedPortfolioId, setSelectedPortfolioId] = useState("");
@@ -333,6 +337,8 @@ export default function LiveTradingPage() {
     try {
       const res = await apiPost<{ ok: boolean; error: string | null }>("/live/orders/cancel-all", {});
       setCancelMessage(res.ok ? "All open orders cancelled." : res.error);
+      setCancelArmed(false);
+      setCancelConfirmText("");
       refreshOrders();
     } catch (e) {
       setCancelMessage(String(e));
@@ -376,6 +382,11 @@ export default function LiveTradingPage() {
             {account?.account_id && (
               <span className="tabular text-[11px]" style={{ color: "var(--text-muted)" }}>
                 {account.account_id}
+              </span>
+            )}
+            {orders.length > 0 && (
+              <span className="tabular text-[11px]" style={{ color: "var(--status-warning)" }}>
+                · {orders.length} open order{orders.length === 1 ? "" : "s"}
               </span>
             )}
           </div>
@@ -443,6 +454,105 @@ export default function LiveTradingPage() {
               )}
             </div>
           </>
+        )}
+      </div>
+
+      <div className="panel mb-4 p-4">
+        <div className="mb-2 flex items-center justify-between">
+          <div className="panel-label">
+            Outstanding Orders{orders.length > 0 ? ` (${orders.length})` : ""}
+          </div>
+          <div className="flex items-center gap-3">
+            {cancelMessage && (
+              <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>{cancelMessage}</span>
+            )}
+            {cancelArmed ? (
+              <>
+                <input
+                  className="input"
+                  style={{ width: 240 }}
+                  placeholder={`type "${CANCEL_PHRASE}" to confirm`}
+                  value={cancelConfirmText}
+                  onChange={(e) => setCancelConfirmText(e.target.value)}
+                />
+                <button
+                  onClick={runCancelAll}
+                  disabled={cancelConfirmText.trim().toLowerCase() !== CANCEL_PHRASE || cancelling}
+                  className="text-[11px] font-medium"
+                  style={{ color: "var(--status-critical)" }}
+                >
+                  {cancelling ? "Cancelling…" : "Confirm Cancel"}
+                </button>
+                <button
+                  onClick={() => {
+                    setCancelArmed(false);
+                    setCancelConfirmText("");
+                  }}
+                  className="text-[11px]"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  Back
+                </button>
+              </>
+            ) : (
+              <button
+                onClick={() => setCancelArmed(true)}
+                disabled={orders.length === 0 || pastCutoff || cancelling}
+                className="text-[11px] font-medium"
+                style={{ color: pastCutoff ? "var(--text-muted)" : "var(--status-critical)" }}
+                title={pastCutoff ? "Past NYSE's ~15:45 ET MOC cancel cutoff" : "Cancel every open order on the account"}
+              >
+                {pastCutoff ? "Cancel All (past cutoff)" : "Cancel All Orders"}
+              </button>
+            )}
+            <button onClick={refreshOrders} className="text-[11px]" style={{ color: "var(--series-1)" }}>
+              Refresh
+            </button>
+          </div>
+        </div>
+        {orders.length === 0 ? (
+          <p className="text-[12px]" style={{ color: "var(--text-muted)" }}>No open orders.</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-[12px]">
+              <thead>
+                <tr className="tabular text-left" style={{ color: "var(--text-muted)" }}>
+                  <th className="pb-1 font-normal">Order ID</th>
+                  <th className="pb-1 font-normal">Symbol</th>
+                  <th className="pb-1 font-normal">Action</th>
+                  <th className="pb-1 font-normal">Type</th>
+                  <th className="pb-1 font-normal text-right">Qty</th>
+                  <th className="pb-1 font-normal text-right">Filled</th>
+                  <th className="pb-1 font-normal text-right">Remaining</th>
+                  <th className="pb-1 font-normal">Status</th>
+                  <th className="pb-1 font-normal text-right">Avg Fill</th>
+                  <th className="pb-1 font-normal text-right">Market Value</th>
+                  <th className="pb-1 font-normal text-right">Est. Cost</th>
+                </tr>
+              </thead>
+              <tbody className="tabular">
+                {orders.map((o) => (
+                  <tr key={o.order_id} className="border-t" style={{ borderColor: "var(--gridline)" }}>
+                    <td className="py-1">{o.order_id}</td>
+                    <td className="py-1">{o.symbol}</td>
+                    <td className="py-1" style={{ color: o.action === "BUY" ? "var(--status-good)" : "var(--status-critical)" }}>
+                      {o.action}
+                    </td>
+                    <td className="py-1">{o.order_type}</td>
+                    <td className="py-1 text-right">{o.quantity}</td>
+                    <td className="py-1 text-right">{o.filled}</td>
+                    <td className="py-1 text-right">{o.remaining}</td>
+                    <td className="py-1">{o.status}</td>
+                    <td className="py-1 text-right">{o.avg_fill_price ? o.avg_fill_price.toFixed(2) : "—"}</td>
+                    <td className="py-1 text-right">{money(o.market_value)}</td>
+                    <td className="py-1 text-right" style={{ color: "var(--status-critical)" }}>
+                      {moneyPrecise(o.estimated_cost)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </div>
 
@@ -802,73 +912,6 @@ export default function LiveTradingPage() {
         )}
       </div>
 
-      <div className="panel p-4">
-        <div className="mb-2 flex items-center justify-between">
-          <div className="panel-label">Outstanding Orders</div>
-          <div className="flex items-center gap-3">
-            {cancelMessage && (
-              <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>{cancelMessage}</span>
-            )}
-            <button
-              onClick={runCancelAll}
-              disabled={orders.length === 0 || pastCutoff || cancelling}
-              className="text-[11px] font-medium"
-              style={{ color: pastCutoff ? "var(--text-muted)" : "var(--status-critical)" }}
-              title={pastCutoff ? "Past NYSE's ~15:45 ET MOC cancel cutoff" : "Cancel every open order on the account"}
-            >
-              {cancelling ? "Cancelling…" : pastCutoff ? "Cancel All (past cutoff)" : "Cancel All Orders"}
-            </button>
-            <button onClick={refreshOrders} className="text-[11px]" style={{ color: "var(--series-1)" }}>
-              Refresh
-            </button>
-          </div>
-        </div>
-        {orders.length === 0 ? (
-          <p className="text-[12px]" style={{ color: "var(--text-muted)" }}>No open orders.</p>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-[12px]">
-              <thead>
-                <tr className="tabular text-left" style={{ color: "var(--text-muted)" }}>
-                  <th className="pb-1 font-normal">Order ID</th>
-                  <th className="pb-1 font-normal">Symbol</th>
-                  <th className="pb-1 font-normal">Action</th>
-                  <th className="pb-1 font-normal">Type</th>
-                  <th className="pb-1 font-normal text-right">Qty</th>
-                  <th className="pb-1 font-normal text-right">Filled</th>
-                  <th className="pb-1 font-normal text-right">Remaining</th>
-                  <th className="pb-1 font-normal">Status</th>
-                  <th className="pb-1 font-normal text-right">Avg Fill</th>
-                  <th className="pb-1 font-normal text-right">Market Value</th>
-                  <th className="pb-1 font-normal text-right">Est. Cost</th>
-                </tr>
-              </thead>
-              <tbody className="tabular">
-                {orders.map((o) => (
-                  <tr key={o.order_id} className="border-t" style={{ borderColor: "var(--gridline)" }}>
-                    <td className="py-1">{o.order_id}</td>
-                    <td className="py-1">{o.symbol}</td>
-                    <td className="py-1" style={{ color: o.action === "BUY" ? "var(--status-good)" : "var(--status-critical)" }}>
-                      {o.action}
-                    </td>
-                    <td className="py-1">{o.order_type}</td>
-                    <td className="py-1 text-right">{o.quantity}</td>
-                    <td className="py-1 text-right">{o.filled}</td>
-                    <td className="py-1 text-right">{o.remaining}</td>
-                    <td className="py-1">{o.status}</td>
-                    <td className="py-1 text-right">{o.avg_fill_price ? o.avg_fill_price.toFixed(2) : "—"}</td>
-                    <td className="py-1 text-right">{money(o.market_value)}</td>
-                    <td className="py-1 text-right" style={{ color: "var(--status-critical)" }}>
-                      {moneyPrecise(o.estimated_cost)}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
-
       <div className="panel mt-4 p-4">
         <div className="mb-2 flex items-center justify-between">
           <div className="panel-label">Trade Blotter (audit trail)</div>
@@ -924,6 +967,8 @@ export default function LiveTradingPage() {
           </div>
         )}
       </div>
+
+      <PendingActionsPanel />
     </div>
   );
 }

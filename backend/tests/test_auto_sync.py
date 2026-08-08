@@ -1,6 +1,6 @@
 import asyncio
 import json
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
@@ -105,12 +105,39 @@ def test_sync_lock_creates_parent_dirs(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_is_sync_running_tracks_start_and_finish():
+def test_is_sync_running_tracks_start_and_finish(tmp_path, monkeypatch):
+    progress = tmp_path / ".sync_progress.json"
+    progress.write_text(json.dumps({
+        "status": "running", "updated_at": datetime.now(timezone.utc).isoformat(),
+    }))
+    monkeypatch.setattr(auto_sync, "SYNC_PROGRESS_PATH", progress)
+
     assert auto_sync.is_sync_running() is False
     auto_sync.status.last_sync_started_at = datetime.now(timezone.utc)
     auto_sync.status.last_sync_finished_at = None
     assert auto_sync.is_sync_running() is True
     auto_sync.status.last_sync_finished_at = datetime.now(timezone.utc)
+    assert auto_sync.is_sync_running() is False
+
+
+def test_is_sync_running_stale_snapshot_means_dead_run(tmp_path, monkeypatch):
+    """A run that started but whose progress snapshot hasn't been touched in >15min is dead
+    (process killed -- container restart, Docker Desktop flap). It must not stay 'running' and
+    wedge the UI / manual trigger forever."""
+    progress = tmp_path / ".sync_progress.json"
+    stale = (datetime.now(timezone.utc) - timedelta(minutes=16)).isoformat()
+    progress.write_text(json.dumps({"status": "running", "updated_at": stale}))
+    monkeypatch.setattr(auto_sync, "SYNC_PROGRESS_PATH", progress)
+    auto_sync.status.last_sync_started_at = datetime.now(timezone.utc)
+    auto_sync.status.last_sync_finished_at = None
+    assert auto_sync.is_sync_running() is False
+
+
+def test_is_sync_running_missing_snapshot_means_dead_run(tmp_path, monkeypatch):
+    """Started but no snapshot at all: the subprocess died before its first progress write."""
+    monkeypatch.setattr(auto_sync, "SYNC_PROGRESS_PATH", tmp_path / ".sync_progress.json")
+    auto_sync.status.last_sync_started_at = datetime.now(timezone.utc)
+    auto_sync.status.last_sync_finished_at = None
     assert auto_sync.is_sync_running() is False
 
 
@@ -125,9 +152,10 @@ def test_read_sync_progress_returns_snapshot_while_running(tmp_path, monkeypatch
     auto_sync.status.last_sync_started_at = datetime.now(timezone.utc)
     auto_sync.status.last_sync_finished_at = None
     progress = tmp_path / ".sync_progress.json"
-    progress.write_text(json.dumps(
-        {"status": "running", "phase": "prices", "done": 100, "total": 1000, "current": "AAPL"}
-    ))
+    progress.write_text(json.dumps({
+        "status": "running", "phase": "prices", "done": 100, "total": 1000,
+        "current": "AAPL", "updated_at": datetime.now(timezone.utc).isoformat(),
+    }))
     monkeypatch.setattr(auto_sync, "SYNC_PROGRESS_PATH", progress)
     snapshot = auto_sync.read_sync_progress()
     assert snapshot["phase"] == "prices"

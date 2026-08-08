@@ -1,4 +1,4 @@
-# Heimdall -- full stack in Docker (backend + frontend).
+# Heimdall -- full stack in Docker (backend + frontend + containerized IB Gateway).
 #
 #   docker compose up --build        # backend on http://localhost:8000/api, UI on :3000
 #
@@ -6,9 +6,13 @@
 #   - Norgate Data Updater (Windows-only app): the container reaches it over HTTP via
 #     HEIMDALL_NORGATE_API_URL (below) and auto-syncs the shared Parquet cache itself; a
 #     host-side `scripts/sync_norgate_cache.py` run remains a supported alternative.
-#   - IBKR Gateway/TWS for live trading: the backend reaches the host's Gateway via
-#     HEIMDALL_IBKR_HOST=host.docker.internal (set below, verified live). A fully
-#     containerized Gateway is queued as a follow-up — see docs/FUTURE_IDEAS.md #18.
+#
+# The IB Gateway now runs IN the stack (ibgateway service, paper mode). It logs in
+# automatically with the credentials in the project-root .env (IBKR_USERNAME/IBKR_PASSWORD);
+# the noVNC service (novnc) gives you a browser console at http://localhost:6080 to see the
+# Gateway GUI and accept IBKR's 2FA prompt. The backend reaches it at `ibgateway:4004`
+# (HEIMDALL_IBKR_HOST/PORT below). A host-installed Gateway is still supported -- point
+# HEIMDALL_IBKR_HOST at it and use its paper port 4002 (see backend/.env.example).
 #
 # MCP server inside Docker -- two ways:
 #   stdio: docker compose exec -T backend python -m app.mcp
@@ -33,7 +37,7 @@ services:
         required: false
     extra_hosts:
       # host.docker.internal is built into Docker Desktop; mapping it to the host gateway
-      # makes NDU/IBKR host access work on plain Docker Engine (Linux) too.
+      # makes NDU host access work on plain Docker Engine (Linux) too.
       - "host.docker.internal:host-gateway"
     environment:
       # Auto-sync ON: the container refreshes the shared Parquet cache itself, once per day,
@@ -41,12 +45,13 @@ services:
       # image. The cross-process sync lock (core/auto_sync.py) makes a concurrent host-side
       # sync safe; host-side sync keeps working as an alternative.
       HEIMDALL_AUTO_SYNC_ENABLED: "true"
-      # Reach the host's IB Gateway/TWS: Docker Desktop exposes the host as
-      # host.docker.internal. Overrides the backend's 127.0.0.1 default, which inside a
-      # container is the container's OWN loopback and can never reach the host. The port
-      # defaults to 4002 (Gateway paper) via the PAPER_PORTS guard in app/live/ibkr_client.py.
-      HEIMDALL_IBKR_HOST: host.docker.internal
-      HEIMDALL_IBKR_PORT: "4002"
+      # Reach the containerized IB Gateway (paper) over the compose network: service name
+      # `ibgateway`, port 4004 -- the image exposes its paper API there via socat (the
+      # Gateway's own paper port is 4002, but the image forwards it as 4004; 4004 is in the
+      # PAPER_PORTS guard in app/live/ibkr_client.py). A host-installed Gateway remains
+      # supported: set HEIMDALL_IBKR_HOST=host.docker.internal + HEIMDALL_IBKR_PORT=4002.
+      HEIMDALL_IBKR_HOST: ibgateway
+      HEIMDALL_IBKR_PORT: "4004"
       # Reach the host's Norgate Data Updater (Windows-only app; this container is Linux).
       # NDU is a plain HTTP API on :38889 and the `norgatedata` base URL is overridable
       # (app/data/norgate_feed.py), so the NDU status indicator goes green, the live fallback
@@ -60,6 +65,9 @@ services:
       # backend/data must be writable by uid 1000 (Docker Desktop virtualizes ownership on
       # Windows/macOS).
       - ./backend/data:/app/data
+    depends_on:
+      ibgateway:
+        condition: service_started
     healthcheck:
       test:
         - CMD
@@ -84,3 +92,62 @@ services:
     depends_on:
       backend:
         condition: service_healthy
+
+  # Containerized IB Gateway (paper) -- ghcr.io/gnzsnz/ib-gateway, an IBC (IBCAlpha)-based
+  # image with IB Gateway 10.x + Xvfb + x11vnc. Login story (docs/README "Live trading in
+  # Docker"): IBC submits TWS_USERID/TWS_PASSWORD at startup; 2FA is accepted by a human in
+  # the noVNC browser console (http://localhost:6080); the mounted settings volume holds
+  # jts.ini + the account's key store so a restart doesn't re-login from scratch. Values
+  # come from the project-root .env (see .env.example) -- never committed, never baked at
+  # build time. If IBKR_USERNAME/IBKR_PASSWORD are unset, IBC sits at the login screen and
+  # you log in manually through the noVNC console.
+  ibgateway:
+    image: ghcr.io/gnzsnz/ib-gateway:stable
+    restart: unless-stopped
+    environment:
+      TWS_USERID: "${IBKR_USERNAME:-}"
+      TWS_PASSWORD: "${IBKR_PASSWORD:-}"
+      TRADING_MODE: paper
+      # Accept the backend's API connections without the "allow incoming connections" popup.
+      TWS_ACCEPT_INCOMING: "yes"
+      # Full trading on paper (no READ_ONLY_API restriction).
+      READ_ONLY_API: "no"
+      # Required for the x11vnc console; the browser's noVNC client will ask for it. Unset =
+      # VNC is disabled entirely (the image disables x11vnc without a password).
+      VNC_SERVER_PASSWORD: "${IBKR_VNC_PASSWORD:-}"
+      # Persist jts.ini + the key store in the mounted volume.
+      TWS_SETTINGS_PATH: /home/ibgateway/tws_settings
+      # If the 2FA prompt times out, restart and retry the login instead of exiting.
+      TWOFA_TIMEOUT_ACTION: restart
+    ports:
+      # Paper API on the host loopback 4002 (the same convention as a host-installed
+      # Gateway) -> the image's socat-forwarded paper socket 4004. BOTH loopbacks published
+      # (IPv6-loopback lesson: browsers resolve localhost to ::1 first).
+      # NOTE: this host mapping collides with a HOST-installed Gateway listening on 4002 --
+      # if you use the host-Gateway alternative (backend/.env.example), stop the host Gateway
+      # or remove these two lines (the backend reaches the container at ibgateway:4004 over
+      # the compose network regardless).
+      - "127.0.0.1:4002:4004"
+      - "[::1]:4002:4004"
+      # Raw VNC (native VNC client option) on host 5901 -> x11vnc 5900.
+      - "127.0.0.1:5901:5900"
+      - "[::1]:5901:5900"
+    volumes:
+      # JTS settings dir (jts.ini, key store) -- treat this folder like a credential; it is
+      # gitignored (root data/ rule in .gitignore). UID 1000 (ibgateway) must be able to
+      # write it (Docker Desktop virtualizes ownership on Windows/macOS).
+      - ./data/ibgateway:/home/ibgateway/tws_settings
+
+  # noVNC browser console for the Gateway GUI: open http://localhost:6080/vnc.html, enter
+  # the IBKR_VNC_PASSWORD, and you see the Gateway's desktop -- where IBKR's 2FA prompt
+  # appears (IBC auto-logs-in with the .env credentials first). gotget/novnc bundles the
+  # noVNC client + websockify; `--vnc HOST:PORT` is its documented command form (it proxies
+  # to the ibgateway service's x11vnc on 5900).
+  novnc:
+    image: gotget/novnc:latest
+    command: ["--vnc", "ibgateway:5900"]
+    ports:
+      - "127.0.0.1:6080:6080"
+      - "[::1]:6080:6080"
+    depends_on:
+      - ibgateway

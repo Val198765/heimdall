@@ -1,10 +1,11 @@
 # MCP Server — Model Context Protocol access to Heimdall
 
-Heimdall ships a **read-only MCP server** (Phase 1 of the design in
+Heimdall ships an **MCP server** (per the design in
 [AUDIT_PLAN.md §6](AUDIT_PLAN.md#6-mcp-capability-scoping-design-for-later-implementation)):
 a local coding assistant or agent can list your saved strategies, check data coverage, run
-backtests/optimizations, and pull tear sheets — through the exact same handlers the web UI
-uses, with the same job/poll pattern and the same single-operator trust model.
+backtests/optimizations, pull tear sheets, and -- opt-in -- stage live paper rebalances for
+human approval, through the exact same handlers the web UI uses, with the same job/poll
+pattern and the same single-operator trust model.
 
 ## Status
 
@@ -14,8 +15,15 @@ uses, with the same job/poll pattern and the same single-operator trust model.
   (default **off**), every accepted mutation recorded to an append-only audit log
   (`backend/data/mcp_audit.jsonl`). `update_settings` exposes a curated subset of engine
   settings only (see below).
-- Phase 3 (live gating) — **not implemented**, gated behind `HEIMDALL_MCP_ENABLE_LIVE_TOOLS`
-  (the live *reads* ship; the two-step rebalance *submit* path does not).
+- **Phase 3 (live gating) — implemented 2026-08-08.** Behind `HEIMDALL_MCP_ENABLE_LIVE_TOOLS`
+  (default **off**): the live *reads* plus `preview_rebalance` / `list_pending_actions`, and
+  `cancel_all_orders` (added 2026-08-08 at the operator's request — **remove-only**: it can
+  never place or modify an order, is the panic button for a bad staged submission, and is
+  recorded in the MCP audit log). `preview_rebalance` computes a real trade list and
+  **stages it as a pending action** — it never places an order. Only a human click in the
+  web UI (`POST /api/agent/confirm`, the "Pending Confirmations" panel in the `/live` and
+  `/assistant` pages) executes a staged action, recomputed fresh at confirm time. There is
+  deliberately **no** `submit_rebalance` tool.
 
 ## Quick start (stdio — the default transport)
 
@@ -35,9 +43,10 @@ concurrent execution (`HEIMDALL_MAX_CONCURRENT_JOBS`, default 2).
 
 ### Connecting Claude Code
 
-This repo's `.claude/launch.json` already declares the server (name `heimdall-mcp`,
+If this checkout has `.claude/launch.json` (it is dev-local config, gitignored — see the
+repo's `.gitignore`), it already declares the server (name `heimdall-mcp`,
 `backend/.venv/Scripts/python.exe -m app.mcp`, `cwd: backend`), so Claude Code can launch it
-from the project's launch configurations. You can also register it directly:
+from the project's launch configurations. In a fresh clone, register it directly:
 
 ```bash
 claude mcp add --transport stdio heimdall -- \
@@ -51,9 +60,9 @@ surface as `mcp__heimdall__run_backtest` etc.; the `summarize-strategy` prompt s
 
 ### Connecting Reasonix (this workspace)
 
-`reasonix.toml` declares the same server as a `[[plugins]]` entry (`heimdall`), so Reasonix
-connects automatically at session start (config precedence: `reasonix.toml` overrides
-`.mcp.json`). Tools surface as `mcp__heimdall__<tool>`; `/mcp` lists connection status. The
+`reasonix.toml` (dev-local, gitignored — recreate it in a fresh clone) declares the same
+server as a `[[plugins]]` entry (`heimdall`), so Reasonix connects automatically at session
+start (config precedence: `reasonix.toml` overrides `.mcp.json`). Tools surface as `mcp__heimdall__<tool>`; `/mcp` lists connection status. The
 backend and frontend dev servers are plain bash launches and need no config:
 
 ```bash
@@ -118,6 +127,27 @@ Live reads (`get_live_account`, `get_live_ex_ante_risk`, `get_live_ex_post_perfo
 `get_live_blotter`) are implemented but **off by default** — enable with
 `HEIMDALL_MCP_ENABLE_LIVE_TOOLS=true` in `backend/.env`.
 
+## Live tools (Phase 3 — off by default, staging only)
+
+Enabled with `HEIMDALL_MCP_ENABLE_LIVE_TOOLS=true`. The two-step rule: an agent can
+*stage* a live rebalance, but **only a human can execute it** (docs/AUDIT_PLAN.md §6.1
+"Phase 3" — the failure mode being prevented is a paper order storm, not a live-port
+reach; the `PaperGuardError` port guard protects against misconfiguration, this handoff
+protects against an LLM deciding to rebalance).
+
+| Tool | What it does |
+|---|---|
+| `preview_rebalance(portfolio_id, min_cash_pct, max_gross_leverage, idempotency_key)` | Computes the exact MOC trade list + estimated cost against the account's current holdings and **writes a pending action** (`core/pending_actions_store.py`). Returns `{pending_action_id, status: "pending", expires_at, trades, estimated_cost, ...}`. **No order is placed.** A human must confirm in the `/live` or `/assistant` UI (`POST /api/agent/confirm`) for anything to reach the broker; the submission is recomputed fresh at confirm time. `idempotency_key` dedupes repeated calls |
+| `list_pending_actions()` | Every staged action awaiting human confirmation, newest first — read-only, no tool can execute or cancel these |
+| `cancel_all_orders()` | Cancel EVERY open order on the account — **remove-only** (can never place or modify an order), works on orders from other clients too, recorded in the MCP audit log. Best-effort before the exchange's MOC cancel cutoff (~15:45-15:50 ET); after that IBKR rejects cancels |
+
+There is deliberately **no** `submit_rebalance` tool — placement is human-only. The only
+broker-touching tool, `cancel_all_orders`, is remove-only and audited (see the table above).
+The human side lives in `app/api/agent.py`: `GET /api/agent/pending`, `POST
+/api/agent/confirm` (race-safe: the action is atomically *claimed* before submission, so a
+retried confirm can never double-place), `POST /api/agent/pending/{id}/cancel`. Pending
+actions expire after 24h (the confirm endpoint refuses expired ones; re-run the preview).
+
 ## Write tools (Phase 2 — off by default)
 
 Enabled with `HEIMDALL_MCP_ENABLE_WRITE_TOOLS=true`. Every **accepted** mutation appends one
@@ -137,7 +167,7 @@ never-mutated record of what an agent changed and when.
 |---|---|---|
 | `HEIMDALL_MCP_ENABLE` | `false` | Mount the HTTP transport on the FastAPI app |
 | `HEIMDALL_MCP_TOKEN` | *(empty)* | Bearer token for HTTP; empty = stdio-only |
-| `HEIMDALL_MCP_ENABLE_LIVE_TOOLS` | `false` | Register the live-read tools |
+| `HEIMDALL_MCP_ENABLE_LIVE_TOOLS` | `false` | Register the live-read tools AND the Phase 3 staging tools (`preview_rebalance`, `list_pending_actions`) |
 | `HEIMDALL_MCP_ENABLE_WRITE_TOOLS` | `false` | Register the Phase 2 write tools (save/update/delete strategies, update_settings) + audit log |
 | `HEIMDALL_MAX_CONCURRENT_JOBS` | `2` | Global cap on concurrent background jobs |
 
@@ -157,8 +187,12 @@ never-mutated record of what an agent changed and when.
   `HEIMDALL_MCP_ENABLE_WRITE_TOOLS` and every accepted mutation goes to the append-only
   `data/mcp_audit.jsonl`; `update_settings` exposes a curated field subset, and Reg-T/tax
   defaults are deliberately not reachable through MCP.
-- Phase 3 (live gating) will add `tools_live.py` behind the flags above, with two-step
-  confirmation for anything that places orders (see §6.3 of the audit plan).
+- Phase 3 (live gating) is **done 2026-08-08**: `tools_live.py` behind the flags above
+  (`preview_rebalance` stages a pending action; no submit/cancel tools exist), the durable
+  `core/pending_actions_store.py` (TTL, idempotency, atomic claim so confirm executes exactly
+  once), `app/api/agent.py` (`/agent/pending`, `/agent/confirm`, `/agent/pending/{id}/cancel`,
+  plus the `/agent/chat` loop for the /assistant panel), the Pending Confirmations panel in
+  `/live` and `/assistant`, and tests.
 
 ## Docker
 

@@ -128,11 +128,14 @@ def update_settings(
     short_borrow_bps: float | None = None,
     margin_mode: str | None = None,
     allow_revolver: bool | None = None,
+    agent_base_url: str | None = None,
+    agent_model: str | None = None,
 ) -> dict:
     """Update global engine settings defaults **partially** -- only the fields you pass are
     changed, everything else keeps its current value. Exposes the curated operational subset
-    (cost/financing/leverage/risk knobs); Reg-T margin internals and tax defaults stay
-    UI-only. Returns the full updated settings."""
+    (cost/financing/leverage/risk knobs + the Assistant's provider base URL/model); Reg-T
+    margin internals, tax defaults, and the Agent API key stay UI-only. Returns the full
+    updated settings."""
     updates = {k: v for k, v in locals().items() if v is not None}
     current = settings_store.load_settings()
     updated = current.model_copy(update=updates)

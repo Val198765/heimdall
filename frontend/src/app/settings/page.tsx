@@ -20,6 +20,9 @@ type EngineSettings = {
   reg_t_maintenance_margin_long: number;
   reg_t_maintenance_margin_short: number;
   allow_revolver: boolean;
+  agent_api_key: string;
+  agent_base_url: string;
+  agent_model: string;
 };
 
 type DataCoverage = {
@@ -343,6 +346,42 @@ export default function SettingsPage() {
             />
           </Field>
         </div>
+      </div>
+
+      <div className="panel mt-4 grid gap-5 p-5">
+        <div className="panel-label">Assistant (in-app agent)</div>
+        <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+          Drives the /assistant chat loop (docs/AUDIT_PLAN.md §6.4). Any OpenAI-compatible
+          chat-completions endpoint works — OpenAI, or a local server like
+          <code className="tabular"> http://localhost:11434/v1</code> (ollama). The API key is
+          stored in the local gitignored settings file. Empty fields fall back to the
+          HEIMDALL_AGENT_* environment defaults.
+        </p>
+        <Field label="API key">
+          <input
+            type="password"
+            className="input"
+            placeholder="sk-…"
+            value={settings.agent_api_key}
+            onChange={(e) => update("agent_api_key", e.target.value)}
+          />
+        </Field>
+        <Field label="Provider base URL">
+          <input
+            className="input"
+            placeholder="https://api.openai.com/v1"
+            value={settings.agent_base_url}
+            onChange={(e) => update("agent_base_url", e.target.value)}
+          />
+        </Field>
+        <Field label="Model">
+          <input
+            className="input"
+            placeholder="gpt-4o-mini"
+            value={settings.agent_model}
+            onChange={(e) => update("agent_model", e.target.value)}
+          />
+        </Field>
       </div>
 
       <div className="mt-4 flex items-center gap-3">

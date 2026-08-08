@@ -188,10 +188,31 @@ async def run_auto_sync_loop() -> None:
         await asyncio.sleep(CHECK_INTERVAL_SECONDS)
 
 
+# A live sync writes progress snapshots at least every `progress_every` symbols (a minute or
+# two even on slow/backoff symbols, faster with --parallel). If status says "running" but the
+# snapshot is missing or hasn't been touched in this long, the sync process died (container
+# restart, kill, Docker Desktop flap) without writing the finished marker -- treat it as dead
+# so the Settings UI and the manual "Sync now" trigger aren't wedged until the next trading
+# day. A re-launch in that window is harmless anyway: the new run hits the cross-process sync
+# lock and resolves the status via the lock-skip branch.
+STALE_SYNC_PROGRESS_SECONDS = 15 * 60
+
+
 def is_sync_running() -> bool:
     """True while a cache sync is executing (started but not finished). Drives the Settings
     page's progress UI and the 409 guard on the manual trigger."""
-    return status.last_sync_started_at is not None and status.last_sync_finished_at is None
+    if status.last_sync_started_at is None or status.last_sync_finished_at is not None:
+        return False
+    try:
+        if SYNC_PROGRESS_PATH.exists():
+            snapshot = json.loads(SYNC_PROGRESS_PATH.read_text())
+            updated = snapshot.get("updated_at")
+            if updated:
+                age = (datetime.now(timezone.utc) - datetime.fromisoformat(updated)).total_seconds()
+                return age <= STALE_SYNC_PROGRESS_SECONDS
+    except Exception:  # noqa: BLE001 - status is best-effort, never break the UI over it
+        pass
+    return False
 
 
 # Progress snapshot written by scripts/sync_norgate_cache.py into the shared cache dir while

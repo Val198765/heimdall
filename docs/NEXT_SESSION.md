@@ -1,27 +1,27 @@
-# Next Session — Handoff (written 2026-08-06)
+# Next Session — Handoff (written 2026-08-06, updated 2026-08-08)
 
 Work items queued for the next session, with the details needed to pick up cold. Everything
-below is verified current as of commit `665aebb` on `dev`.
+below is verified current as of the 2026-08-08 session.
 
 ## Current state (so you don't re-audit)
 
-- **Backend suite: 480 passing, 0 failing** (`cd backend && .venv/Scripts/python -m pytest -q`).
-  (421 baseline + 7 MCP Phase 2 write-tool tests + 52 validation/lock tests this session.)
+- **Backend suite: 515 passing, 0 failing** (`cd backend && .venv/Scripts/python -m pytest -q`).
+  (480 at the 08-06 close + 8 pending-actions store + 9 agent API + 7 agent chat + 4 MCP
+  live-tool tests this session.)
 - **Lint/typecheck clean:** `cd backend && .venv/Scripts/python -m ruff check .` (repo-wide
   baseline = 5 pre-existing errors, all in files untouched by recent work: `app/analytics/
   crowding.py` unused import, `app/engine/backtest.py:145,147` lambdas, `app/engine/
   margin_ledger.py:115` ambiguous `l`, `tests/test_costs.py:77` unused var); `cd frontend &&
-  npx eslint .` and `npx tsc --noEmit` both exit 0.
+  npx eslint .` and `npx tsc --noEmit` both exit 0; `npm run build` clean.
 - **GitHub Actions** `.github/workflows/tests.yml` runs backend pytest on `windows-latest`
-  and frontend eslint+tsc. Frontend job was failing on 4 lint errors; fixed 2026-08-06
-  (see commit `363418d`). Backend job runs the full suite (~75s).
+  and frontend eslint+tsc+build.
 - **Audit status:** Phases A–E done; Phase F #2 (job thread cap), #3 (path-traversal
-  guards), #4 (auto-sync lock), and #5 (MCP Phase 1 read-only + Phase 2 write tools) done.
-  Phase F #2's rate limiting is **deferred by operator decision**. See `docs/AUDIT_PLAN.md`
-  — the status block at §7 and the Phase E/F entries are the current source of truth.
-- **Docs are current as of today:** `docs/MCP.md` (17 read tools + 4 write tools),
-  `docs/ROADMAP.md` (three dated entries today), `docs/ARCHITECTURE.md` (trust model + MCP),
-  `README.md`, `docs/NEXT_SESSION.md` (this file).
+  guards), #4 (auto-sync lock), and #5 (MCP Phase 1 read-only + Phase 2 write tools + Phase 3
+  live gating) done. See `docs/AUDIT_PLAN.md` — the status block at §7 and the Phase E/F
+  entries are the current source of truth.
+- **Docs are current as of today:** `docs/MCP.md` (Phases 1-3), `docs/ROADMAP.md` (dated
+  entry 2026-08-08), `docs/ARCHITECTURE.md`, `README.md` (incl. "Live trading in Docker"),
+  `backend/README.md`, `docs/NEXT_SESSION.md` (this file).
 
 ## How the MCP server works (context for Phase 2/3)
 
@@ -61,31 +61,19 @@ Phase F #5, README, ROADMAP. **Gotcha that bit this session:** FastMCP's tool-si
 introspection crashes on string annotations — `tools_write.py` deliberately has **no**
 `from __future__ import annotations` (tools_read.py never had it).
 
-### 2. MCP Phase 3 — live gating (next MCP work; after docker/security)
+### 2. MCP Phase 3 — live gating ✅ DONE 2026-08-08
 
-Per `docs/AUDIT_PLAN.md` §6.1 "Phase 3" and §6.5 item 3.
-
-**Goal:** live/paper account reads + safe two-step rebalance submission.
-
-**Details:**
-- `tools_live.py` gated on `settings.mcp_enable_live_tools` (default `False`, defined).
-  Note: the four read-only live tools (`get_live_account`, `get_live_ex_ante_risk`,
-  `get_live_ex_post_performance`, `get_live_blotter`) already exist in `tools_read.py` and
-  are registered when the flag is on — Phase 3's new work is the *submit* path, not the reads.
-- **`submit_rebalance` must be two-step, never a plain tool** (audit §6.1/§6.3):
-  1. `preview_rebalance(portfolio_id)` → computes trades + estimated cost, returns
-     `{pending_confirmation, trades, estimated_cost}` and writes to a new
-     `core/pending_actions_store.py` (append-only, idempotency key).
-  2. Only a human click in the `/live` UI executes it — a new `api/agent.py` endpoint
-     (`POST /api/agent/confirm`) that the frontend `/assistant` panel calls.
-- `cancel_all_orders` stays out of MCP entirely (panic button).
-- The `PaperGuardError` port guard (`live/execution.py:48,133`) protects against
-  misconfiguration, NOT against an LLM deciding to rebalance — the two-step confirmation is
-  the real control. Failure mode being prevented: a paper order storm.
-- Tests: extend `tests/test_mcp_tools.py` + `tests/test_api_live.py` with
-  `FakeIBKRExecutionAdapter` (already in conftest). Verify preview writes the pending store
-  and confirm executes exactly once (idempotency key).
-- Update `docs/MCP.md`, `docs/AUDIT_PLAN.md`, README.
+Shipped this session: `app/mcp/tools_live.py` (`preview_rebalance` stages a pending action —
+no order is ever placed from MCP — + `list_pending_actions`, behind
+`HEIMDALL_MCP_ENABLE_LIVE_TOOLS`); `core/pending_actions_store.py` (TTL, idempotency-key
+dedupe, atomic claim→complete/release so a confirm executes exactly once); `app/api/agent.py`
+(`GET /agent/pending`, `POST /agent/confirm` — recomputes fresh via the shared
+`api/live._execute_submission`, `POST /agent/pending/{id}/cancel`); Pending Confirmations
+panel in `/live` + `/assistant`; `POST /agent/chat` (in-app agent loop over the same tool
+callables, OpenAI-compatible, `HEIMDALL_AGENT_*` config, one run at a time) + the
+`/assistant` page (nav gated on `NEXT_PUBLIC_AGENT_ENABLED`). `cancel_all_orders` stays out
+of MCP entirely. Tests: `test_pending_actions.py` (8), `test_api_agent.py` (9),
+`test_api_agent_chat.py` (7), 4 MCP live-tool tests in `test_mcp_tools.py` (22 total).
 
 ### 3. Phase F security items ✅ DONE 2026-08-06 (rate limiting deliberately deferred)
 - **Path-traversal guards** (Phase F #3): `app/data/symbol_validation.py`
@@ -149,21 +137,24 @@ Backtest verified end-to-end through the stack: `/api/backtest/run/start` → po
 ## Verification checklist for the end of next session
 
 ```bash
-cd backend && .venv/Scripts/python -m pytest -q          # expect 482 + new tests, 0 failed
+cd backend && .venv/Scripts/python -m pytest -q          # expect 515+ new tests, 0 failed
 cd backend && .venv/Scripts/python -m ruff check .       # expect ≤5 pre-existing errors, 0 new
-cd frontend && npx eslint . && npx tsc --noEmit           # expect exit 0
+cd frontend && npx eslint . && npx tsc --noEmit && npm run build   # expect exit 0
 ```
 
 Then: update `docs/AUDIT_PLAN.md` (implementation status block + dated phase entries),
 `docs/ROADMAP.md` (dated entry), and commit + push (git ops require explicit user approval
-per `reasonix.toml` / `.claude/settings.json`).
+per the repo's git guardrails).
 
 ## Open follow-ups (verified this session, queued)
 
-- **Containerized IB Gateway** — deferred by operator choice (2026-08-06). Current setup:
-  backend reaches the host's Gateway via `HEIMDALL_IBKR_HOST: host.docker.internal` +
-  `HEIMDALL_IBKR_PORT: 4002` (docker-compose.yml; **verified live** — `/api/live/account`
-  returns `connected:true`, paper account DUK083063, KO position). Full recipe + login
-  story (IBC + JKS + noVNC, trusted-IPs caveat) in `docs/FUTURE_IDEAS.md` #18.
-- **MCP Phase 3 — live gating** (two-step preview/confirm + `/assistant` panel) — still the
-  biggest remaining feature; see Work queue item 2 above.
+- **Containerized IB Gateway ✅ DONE 2026-08-08** — `ibgateway` service
+  (`ghcr.io/gnzsnz/ib-gateway`, IBC auto-login via root-`.env` `IBKR_USERNAME`/
+  `IBKR_PASSWORD`, paper mode) + `novnc` sidecar (browser console at http://localhost:6080
+  for login/2FA); backend wired to `ibgateway:4004`; `4004` in `PAPER_PORTS`; settings
+  volume `./data/ibgateway` (gitignored). Login story in README "Live trading in Docker" +
+  FUTURE_IDEAS #18. Host-Gateway path (`host.docker.internal:4002`) remains supported by
+  overriding `HEIMDALL_IBKR_HOST`/`PORT`.
+- **MCP Phase 3 — live gating ✅ DONE 2026-08-08** — see Work queue item 2 above. The only
+  remaining MCP-scope item is the optional external MCP *client* (Phase 2's
+  `HEIMDALL_MCP_CLIENT_SERVERS` / `client.py`), which was never part of the requested scope.

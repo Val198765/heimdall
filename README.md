@@ -253,6 +253,31 @@ localhost-only), plus:
   purely statistical decomposition proves insufficient in practice (see
   [docs/FUTURE_IDEAS.md](docs/FUTURE_IDEAS.md) #5).
 
+## Disclaimer
+
+This software is provided **as-is**, with no warranty of any kind, and no guarantee of
+fitness for any purpose — see the Apache 2.0 license's warranty and liability terms below,
+which govern in full. It is a research/engineering tool, not a broker, advisor, or regulated
+financial product. Nothing in this repository — code, documentation, sample strategies,
+backtest output, or Live Trading functionality — constitutes investment, tax, legal, or other
+professional advice in any jurisdiction, and none of it should be relied on to make a real
+financial decision. Backtested and simulated results do not represent actual trading and have
+material limitations; past performance (real or simulated) is not indicative of future
+results. Live Trading only ever connects to Interactive Brokers **paper-trading** ports (see
+`app/live/ibkr_client.py`'s `PAPER_PORTS` guard) — using it against real capital is outside
+its designed and tested scope and is done entirely at your own risk. The authors and
+contributors accept no liability for any loss, financial or otherwise, arising from the use
+of this software.
+
+**Norgate Data** is an independent, third-party data vendor and is used here only because it
+was the author's personal pick for a survivorship-bias-free EOD data source — this project is
+not sponsored by, affiliated with, or endorsed by Norgate Investor Services Pty Ltd. "Norgate
+Data" and "Norgate" are trademarks of their respective owner, referenced here solely to
+describe interoperability. No Norgate data is bundled with or redistributed by this
+repository (see [Data & the Norgate cache](#data--the-norgate-cache)) — a subscription and
+the Norgate Data Updater are required to pull real data yourself, subject to Norgate's own
+terms of service.
+
 ## License
 
 Apache 2.0 — see [LICENSE](LICENSE). Note that a [Norgate Data](https://norgatedata.com/)

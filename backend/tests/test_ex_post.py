@@ -14,12 +14,16 @@ from app.analytics.ex_post import (
     information_ratio,
     jensens_alpha_beta,
     kurtosis,
+    m2_measure,
+    max_drawdown_duration_days,
+    net_exposure_scaled_benchmark_return,
     omega_ratio,
     r_squared,
     sharpe_ratio,
     skewness,
     sortino_ratio,
     tracking_error,
+    treynor_ratio,
     ulcer_index,
 )
 
@@ -41,6 +45,38 @@ def test_tracking_error_positive_when_returns_diverge():
     portfolio = pd.Series([0.02, -0.01, 0.01, 0.0, 0.015], index=idx)
     benchmark = pd.Series([0.01, -0.02, 0.005, 0.0, 0.01], index=idx)
     assert tracking_error(portfolio, benchmark) > 0
+
+
+def test_net_exposure_scaled_benchmark_return_is_zero_at_zero_net_exposure():
+    idx = pd.date_range("2024-01-01", periods=5)
+    benchmark = pd.Series([0.01, -0.02, 0.005, 0.0, 0.01], index=idx)
+    net_exposure = pd.Series([0.0, 0.0, 0.0, 0.0, 0.0], index=idx)
+    scaled = net_exposure_scaled_benchmark_return(net_exposure, benchmark)
+    assert (scaled == 0).all()
+
+
+def test_net_exposure_scaled_benchmark_return_matches_full_benchmark_at_unit_exposure():
+    idx = pd.date_range("2024-01-01", periods=5)
+    benchmark = pd.Series([0.01, -0.02, 0.005, 0.0, 0.01], index=idx)
+    net_exposure = pd.Series([1.0] * 5, index=idx)
+    scaled = net_exposure_scaled_benchmark_return(net_exposure, benchmark)
+    pd.testing.assert_series_equal(scaled, benchmark, check_names=False)
+
+
+def test_net_exposure_scaled_benchmark_return_scales_proportionally():
+    idx = pd.date_range("2024-01-01", periods=3)
+    benchmark = pd.Series([0.02, -0.04, 0.01], index=idx)
+    net_exposure = pd.Series([0.1, -0.2, 0.0], index=idx)
+    scaled = net_exposure_scaled_benchmark_return(net_exposure, benchmark)
+    np.testing.assert_allclose(scaled.to_numpy(), [0.002, 0.008, 0.0])
+
+
+def test_net_exposure_scaled_benchmark_return_fills_missing_exposure_days_with_zero():
+    idx = pd.date_range("2024-01-01", periods=3)
+    benchmark = pd.Series([0.02, -0.04, 0.01], index=idx)
+    net_exposure = pd.Series([0.5], index=idx[:1])
+    scaled = net_exposure_scaled_benchmark_return(net_exposure, benchmark)
+    np.testing.assert_allclose(scaled.to_numpy(), [0.01, 0.0, 0.0])
 
 
 def test_sharpe_ratio_nan_when_no_variance():
@@ -144,9 +180,47 @@ def test_compute_metrics_includes_new_keys():
         "sortino", "calmar", "omega", "skewness", "kurtosis",
         "historical_var_95", "historical_cvar_95", "jensens_alpha", "beta",
         "up_capture", "down_capture", "appraisal_ratio", "correlation", "r_squared",
-        "ulcer_index",
+        "ulcer_index", "treynor_ratio", "m2_absolute", "m2_alpha", "max_drawdown_duration_days",
     ]:
         assert key in metrics
+
+
+def test_treynor_ratio_of_benchmark_against_itself_equals_excess_return():
+    idx = pd.date_range("2024-01-01", periods=10)
+    returns = pd.Series([0.01, -0.02, 0.005, 0.0, 0.01, 0.02, -0.01, 0.015, 0.0, -0.005], index=idx)
+    # beta == 1 against itself, so Treynor collapses to (ann. return - rf) / 1.
+    tr = treynor_ratio(returns, returns, risk_free=0.0)
+    assert tr == pytest.approx(returns.mean() * 252)
+
+
+def test_treynor_ratio_is_nan_when_beta_is_zero():
+    idx = pd.date_range("2024-01-01", periods=5)
+    portfolio = pd.Series([0.01, -0.02, 0.005, 0.0, 0.01], index=idx)
+    benchmark = pd.Series([0.0] * 5, index=idx)  # no variance -> beta undefined (NaN)
+    assert pd.isna(treynor_ratio(portfolio, benchmark))
+
+
+def test_m2_measure_of_benchmark_against_itself_has_zero_alpha():
+    idx = pd.date_range("2024-01-01", periods=10)
+    returns = pd.Series([0.01, -0.02, 0.005, 0.0, 0.01, 0.02, -0.01, 0.015, 0.0, -0.005], index=idx)
+    m2_absolute, m2_alpha = m2_measure(returns, returns, risk_free=0.0)
+    assert m2_alpha == pytest.approx(0.0, abs=1e-9)
+    assert m2_absolute == pytest.approx(returns.mean() * 252)
+
+
+def test_max_drawdown_duration_is_zero_for_monotonically_rising_series():
+    idx = pd.date_range("2024-01-01", periods=5)
+    returns = pd.Series([0.01, 0.01, 0.01, 0.01, 0.01], index=idx)
+    assert max_drawdown_duration_days(returns) == 0
+
+
+def test_max_drawdown_duration_counts_days_until_recovery():
+    idx = pd.date_range("2024-01-01", periods=6)
+    # New peak, then 3 days underwater, then a 4th day that fully recovers past the prior peak.
+    returns = pd.Series([0.10, -0.05, -0.02, -0.01, 0.02, 0.10], index=idx)
+    duration = max_drawdown_duration_days(returns)
+    assert duration > 0
+    assert duration <= 4
 
 
 def test_ulcer_index_is_zero_for_a_monotonically_rising_series():

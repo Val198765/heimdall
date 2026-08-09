@@ -47,9 +47,24 @@ widely-recognized ones spanning large/mid/small cap across both major exchanges:
 Any other watchlist Norgate offers can still be synced on demand:
 `--watchlist "<Index> Current & Past" --index "<Index>"`.
 
-## What's in a cached price file (`backend/data/cache/prices/<SYMBOL>.parquet`)
+## Where prices actually live: one consolidated file, not one per symbol
 
-Indexed by `Date`. Columns, straight from `norgatedata.price_timeseries`:
+`scripts/sync_norgate_cache.py` writes every symbol's price history into a single file,
+`backend/data/cache/prices_all.parquet` (one `symbol` column, all symbols) — not the older
+one-file-per-symbol layout described below, which is now a read fallback only (for a cache
+that hasn't been re-synced since this changed). See
+[ENGINE_ISSUES.md](ENGINE_ISSUES.md) §12 for why: through Docker's Windows↔container bind
+mount, each of the old 16,066 individual file opens cost ~6.5ms (300-800x native), dominating
+real backtest time regardless of query speed. An already-synced cache can be migrated
+immediately with `scripts/migrate_price_cache.py` (no Norgate calls — pure local
+consolidation) instead of waiting for the next sync to touch every symbol. `DuckDBFeed.
+get_eod_bars_bulk` (`app/data/timeseries_db.py`) reads the consolidated file when present,
+falling back to the per-symbol layout otherwise.
+
+## What's in a cached price row (same columns whether read from the consolidated file or the legacy per-symbol layout)
+
+Indexed by `Date` (plus a `symbol` column in the consolidated file). Columns, straight from
+`norgatedata.price_timeseries`:
 
 | Column | Meaning |
 |---|---|
@@ -75,21 +90,18 @@ slices per rebalance day to get point-in-time constituents (see
 
 ## Risk-free rate cache (`backend/data/cache/rates/risk_free_rate_daily.parquet`)
 
-Built by `scripts/sync_risk_free_rates.py`, **not** part of `sync_norgate_cache.py` (this data
-comes from FRED, not Norgate). Splices three FRED series into one daily annual-decimal rate
-back to 1950: `TB3MS` (3-Month T-Bill, monthly, pre-1954-07), `DFF` (Effective Fed Funds Rate,
-daily, 1954-07 onward — primary series throughout the modern era), and `SOFR` (daily, 2018-04+,
-stored alongside as `sofr_pct` for reference, not used in the splice). Columns: `rate_pct`
-(the spliced series, e.g. `3.63` means 3.63%/year), `source` (`"TB3MS"` or `"DFF"` per row),
-`sofr_pct`.
+Built by `scripts/sync_risk_free_rates.py`, **not** part of `sync_norgate_cache.py` (separate
+one-off script, same underlying Norgate connection). Pulls `%3MTCM` (3-Month Treasury Constant
+Maturity rate — the bond-equivalent-yield convention, not `%IRX`'s discount-rate convention)
+and forward-fills it onto every calendar day from its first observation through today. Columns:
+`rate_pct` (e.g. `3.63` means 3.63%/year), `source` (`"%3MTCM"`).
 
-Confirmed live 2026-07-25: 27,965 daily rows, 1950-01-01 through today, clean splice at the
-1954-07-01 boundary, no nulls in `rate_pct`, range 0.04%–22.36% (matches known Fed Funds
-history including the Volcker-era peak). Uses the official FRED API
-(`api.stlouisfed.org/fred/series/observations`) when `HEIMDALL_FRED_API_KEY` is set in
-`backend/.env` (free key: https://fred.stlouisfed.org/docs/api/api_key.html), else falls back
-to FRED's key-less public CSV export endpoint. No scheduled refresh — this was a deliberate
-one-time backfill, not a daily sync; re-run the script manually to bring it forward.
+History depth depends entirely on what the local Norgate Data Updater license provides — a
+fresh/trial NDU install may only cover the last couple of years, not decades back. Unlike the
+old FRED-based version of this script, there's no synthetic pre-series splice; dates outside
+the synced series' coverage fall back to the flat `EngineSettings.risk_free_rate` (see
+`core/risk_free_rates.py::effective_risk_free_rate`). No scheduled refresh — this is a
+deliberate one-time backfill, not a daily sync; re-run the script manually to bring it forward.
 
 `core/risk_free_rates.py::load_daily_risk_free_rate()` returns `None` gracefully when the
 parquet doesn't exist yet, so every caller (`ex_post.py`'s Sharpe/Sortino, and
@@ -147,3 +159,21 @@ freshness and gaps are visible instead of only showing up as a cryptic cache-mis
 Run it with no arguments beyond what you want synced — `--all-equities --all-major-indices`
 for a full refresh of everything this project uses, or `--symbols AAPL MSFT` for a quick
 top-up of a couple of names before a specific backtest.
+
+### Parallelism: the sync is fast now
+
+Every symbol is an independent HTTP pull, so the *fetch* still happens
+**concurrently through a thread pool** (`--parallel N`, default **8**; `--parallel 1` restores
+the old fully-sequential behavior) -- that part hasn't changed. The *write* has: each symbol's
+fetched data is held in memory and the whole consolidated cache is written once at the end of
+the run (see the section above), not once per symbol as it used to be. The first full sync
+(`--all-equities`, ~16k live + delisted US names) went from ~1 hour+ to a few minutes on a
+typical machine, and slow/backoff symbols (delisted names, NDU retries) overlap instead of
+blocking the queue. The daily
+auto-sync (HEIMDALL_AUTO_SYNC_ENABLED) and the Settings "Sync now" button both get the
+default parallelism automatically. NDU is a localhost HTTP API and the `norgatedata` client
+is a thread-safe `requests.Session`, so bump `--parallel 16` freely on a beefier machine.
+If a sync process is killed mid-run (container restart, Docker Desktop flap), the progress
+snapshot goes stale after 15 minutes and the status unwedges itself (`core/auto_sync.py`'s
+`is_sync_running`); the next launch resumes incrementally from the manifest — nothing is
+re-downloaded from scratch.

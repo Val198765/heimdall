@@ -1,6 +1,6 @@
 import pandas as pd
 
-from app.analytics.attribution import brinson_fachler, brinson_fachler_over_time
+from app.analytics.attribution import brinson_fachler, brinson_fachler_over_time, sector_exposure_over_time
 
 SECTOR_MAP = {"AAPL": "Technology", "MSFT": "Technology", "XOM": "Energy", "CVX": "Energy"}
 
@@ -68,3 +68,22 @@ def test_brinson_fachler_over_time_sums_per_period_effects():
     for sector in totals:
         expected = day_1.get(sector, {}).get("total", 0.0) + day_2.get(sector, {}).get("total", 0.0)
         assert abs(totals[sector]["total"] - expected) < 1e-9
+
+
+def test_sector_exposure_over_time_reports_per_day_sector_weights():
+    dates = pd.date_range("2024-01-01", periods=2, freq="B")
+    weights_history = pd.DataFrame(
+        {"AAPL": [0.6, 0.2], "XOM": [0.4, 0.8]}, index=dates
+    )
+
+    exposure = sector_exposure_over_time(weights_history, SECTOR_MAP)
+
+    day_1, day_2 = str(dates[0].date()), str(dates[1].date())
+    assert exposure[day_1]["Technology"] == 0.6
+    assert exposure[day_1]["Energy"] == 0.4
+    assert exposure[day_2]["Technology"] == 0.2
+    assert exposure[day_2]["Energy"] == 0.8
+
+
+def test_sector_exposure_over_time_empty_history():
+    assert sector_exposure_over_time(pd.DataFrame(), SECTOR_MAP) == {}

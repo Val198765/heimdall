@@ -2,7 +2,13 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from app.analytics.optimizer import min_variance_weights, resampled_frontier, risk_budgeted_weights
+from app.analytics.optimizer import (
+    efficient_frontier,
+    mean_variance_weights,
+    min_variance_weights,
+    resampled_frontier,
+    risk_budgeted_weights,
+)
 
 
 def test_min_variance_weights_prefers_the_lower_variance_asset():
@@ -96,3 +102,33 @@ def test_resampled_frontier_is_reproducible_with_seed():
     mean_b, _ = resampled_frontier(returns_frame, bounds, 1.0, 5.0, n_resamples=30, seed=42)
 
     pd.testing.assert_series_equal(mean_a, mean_b)
+
+
+def test_mean_variance_weights_full_investment_sums_to_leverage_target():
+    mu = pd.Series({"A": 0.10, "B": 0.05})
+    cov = pd.DataFrame({"A": [0.04, 0.0], "B": [0.0, 0.01]}, index=["A", "B"])
+    bounds = {"A": (0.0, 1.0), "B": (0.0, 1.0)}
+
+    weights = mean_variance_weights(mu, cov, bounds, max_gross_leverage=1.0, risk_aversion=5.0, full_investment=True)
+
+    assert weights.sum() == pytest.approx(1.0, abs=1e-6)
+
+
+def test_efficient_frontier_is_not_a_straight_line_through_the_origin():
+    # ENGINE_ISSUES.md §6: sweeping risk_aversion under the old inequality-only leverage
+    # constraint just traces a ray from the origin (constant return/volatility ratio) for any
+    # two sleeves, correlated or not. Pinning full investment should break that degeneracy.
+    mu = pd.Series({"A": 0.12, "B": 0.06})
+    cov = pd.DataFrame({"A": [0.05, -0.01], "B": [-0.01, 0.02]}, index=["A", "B"])
+    bounds = {"A": (0.0, 1.0), "B": (0.0, 1.0)}
+
+    points = efficient_frontier(mu, cov, bounds, max_gross_leverage=1.0, n_points=12)
+
+    ratios = [
+        p["expected_return_annualized"] / p["volatility_annualized"]
+        for p in points
+        if p["volatility_annualized"] > 1e-9
+    ]
+    assert len(set(round(r, 6) for r in ratios)) > 1, "frontier is still a constant-ratio ray"
+    for p in points:
+        assert sum(p["weights"].values()) == pytest.approx(1.0, abs=1e-6)

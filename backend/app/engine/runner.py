@@ -21,7 +21,12 @@ import numpy as np
 import pandas as pd
 
 from app.data.feed import DataFeed, get_constituents_frame, get_eod_bars_bulk
-from app.engine.strategy import LazyBars, MarketSnapshot, precompute_slice_positions
+from app.engine.strategy import (
+    LazyBars,
+    MarketSnapshot,
+    precompute_members_by_day,
+    precompute_slice_positions,
+)
 
 
 @dataclass
@@ -76,13 +81,17 @@ class CodeStrategy:
 
 
 _VALID_REBALANCE_FREQUENCIES = {"daily", "weekly", "monthly"}
+_VALID_MARGIN_MODES = {"institutional", "reg_t"}
 
 
-def compile_on_rebalance(code: str) -> tuple[Any, int, str | None]:
+def compile_on_rebalance(
+    code: str, param_overrides: dict[str, Any] | None = None
+) -> tuple[Any, int, str | None, dict[str, list] | None, str | None]:
     """Compiles `code` (must define `on_rebalance(snapshot) -> dict[str, float]`) with the
-    trimmed builtins namespace, and returns `(on_rebalance, warmup_days, rebalance_frequency)`.
-    Shared by the strategy console, single-strategy backtests, and multi-strategy portfolio
-    blends.
+    trimmed builtins namespace, and returns
+    `(on_rebalance, warmup_days, rebalance_frequency, param_grid, recommended_margin_mode)`.
+    Shared by the strategy console, single-strategy backtests, multi-strategy portfolio blends,
+    and per-strategy-parameter Walk-Forward.
 
     `warmup_days` comes from an optional module-level `WARMUP_DAYS = <int>` the strategy code
     itself can declare (calendar days) -- e.g. a 12-1 momentum signal needing ~273 trading days
@@ -100,7 +109,29 @@ def compile_on_rebalance(code: str) -> tuple[Any, int, str | None]:
     travels with it instead of depending on whatever the engine-wide `Settings.rebalance_frequency`
     happens to be set to. Returns `None` when absent/invalid so callers can fall back to their
     own default (e.g. the global setting) -- this only overrides when the strategy explicitly
-    opts in."""
+    opts in.
+
+    `param_grid` comes from an optional module-level `PARAM_GRID = {"NAME": [v1, v2, ...], ...}`
+    a strategy can declare alongside a `PARAMS = {"NAME": <default>, ...}` dict it reads its
+    tunable constants from (e.g. `PARAMS["FAST"]` instead of a hardcoded local `FAST = 12`) --
+    see `analytics/param_walk_forward.py`, which searches this grid per training window instead
+    of trusting a single hand-picked value for the whole backtest. `None` when the code declares
+    no `PARAM_GRID` (or it isn't a dict) -- a strategy that doesn't opt into this is unaffected.
+
+    `param_overrides` (optional): a `{"NAME": value}` mapping to force onto the strategy's own
+    `PARAMS` dict *after* the code runs, so `on_rebalance` (which must read `PARAMS[...]` at
+    call time, not capture a local constant once) sees the override on every subsequent call
+    without needing to recompile -- this is how `param_walk_forward` evaluates one specific grid
+    combination without rewriting the code string per combination.
+
+    `recommended_margin_mode` comes from an optional module-level
+    `RECOMMENDED_MARGIN_MODE = "institutional" | "reg_t"` the strategy code can declare -- e.g. a
+    genuine dollar-neutral long/short book should declare `"reg_t"` since its short leg has a
+    real Reg T/FINRA 4210 margin story worth modeling, while a long-only strategy has no short
+    collateral to speak of and is fine under the default `"institutional"` cost convention.
+    Purely informational for callers to display/hint with (mirrors `REBALANCE_FREQUENCY`) --
+    it never silently overrides an explicit `cost_model.margin_mode` a caller/request already
+    set. Returns `None` when absent/invalid so callers fall back to their own default."""
 
     # `np` is available alongside `pd` so a strategy's per-symbol scoring can use bounded raw
     # numpy instead of chained pandas methods (`.tail().pct_change().dropna().std()` etc), each
@@ -125,7 +156,20 @@ def compile_on_rebalance(code: str) -> tuple[Any, int, str | None]:
     if rebalance_frequency not in _VALID_REBALANCE_FREQUENCIES:
         rebalance_frequency = None
 
-    return on_rebalance, warmup_days, rebalance_frequency
+    param_grid = namespace.get("PARAM_GRID")
+    if not isinstance(param_grid, dict) or not param_grid:
+        param_grid = None
+
+    if param_overrides:
+        params = namespace.get("PARAMS")
+        if isinstance(params, dict):
+            params.update(param_overrides)
+
+    recommended_margin_mode = namespace.get("RECOMMENDED_MARGIN_MODE")
+    if recommended_margin_mode not in _VALID_MARGIN_MODES:
+        recommended_margin_mode = None
+
+    return on_rebalance, warmup_days, rebalance_frequency, param_grid, recommended_margin_mode
 
 
 def run_strategy_code(
@@ -161,7 +205,9 @@ def run_strategy_code(
         raise StrategyRunError("Provide exactly one of `symbols` or `universe_index`.")
 
     start_time = time.perf_counter()
-    on_rebalance, code_warmup_days, _code_rebalance_frequency = compile_on_rebalance(code)
+    on_rebalance, code_warmup_days, _code_rebalance_frequency, _param_grid, _code_margin_mode = (
+        compile_on_rebalance(code)
+    )
     effective_lookback_days = max(lookback_days, code_warmup_days)
     roster = feed.get_universe_symbols(universe_index) if universe_index else symbols
     fetch_start = start - timedelta(days=effective_lookback_days) if effective_lookback_days > 0 else start
@@ -183,17 +229,22 @@ def run_strategy_code(
     # ~80% of total time on an S&P 500 run). See `precompute_slice_positions`.
     slice_positions = precompute_slice_positions(bars_by_symbol, trading_days)
 
+    # Point-in-time constituents for every trading day, computed once as a numpy bool scan over
+    # the membership matrix instead of one `.loc[day]` + `row.items()` pass (O(days x symbols)
+    # pandas row-object churn) per day -- same precompute discipline as `slice_positions`.
+    members_by_day = (
+        precompute_members_by_day(membership_frame, trading_days)
+        if membership_frame is not None
+        else None
+    )
+
     results: list[dict[str, Any]] = []
     prev_weights: dict[str, float] = {}
     for i, as_of in enumerate(trading_days):
         as_of_date = as_of.date() if hasattr(as_of, "date") else as_of
         if universe_index:
-            if membership_frame is not None:
-                current_members = (
-                    [s for s, v in membership_frame.loc[as_of].items() if v == 1]
-                    if as_of in membership_frame.index
-                    else []
-                )
+            if members_by_day is not None:
+                current_members = members_by_day[as_of]
             else:
                 current_members = feed.get_index_constituents(universe_index, as_of_date)
             current_members = [s for s in current_members if s in bars_by_symbol]

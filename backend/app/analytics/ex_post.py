@@ -32,6 +32,48 @@ def hit_rate(portfolio_returns: pd.Series, benchmark_returns: pd.Series) -> floa
     return float((active > 0).mean())
 
 
+def net_exposure_scaled_benchmark_return(
+    net_exposure: pd.Series, benchmark_returns: pd.Series
+) -> pd.Series:
+    """Day-by-day benchmark return scaled by the portfolio's own net (long-minus-short) exposure
+    that day -- the natural benchmark for a strategy whose market exposure isn't a fixed 1.0x
+    (a dollar-neutral L/S sleeve chief among them), instead of comparing against either the full
+    benchmark (overstates what a low-net-exposure book is actually exposed to) or a flat 0% cash
+    benchmark (ignores that net exposure is rarely *exactly* zero -- collateral requirements and
+    ordinary rebalance-to-rebalance drift mean it's usually a small, non-zero number, long or
+    short, not literally cash).
+
+    This is a time-varying-beta approximation: each dollar of net exposure is assumed to move
+    1-for-1 with the benchmark (beta = 1 per unit of net exposure), which is simpler than
+    `treynor_black.py`'s regression-estimated beta (no minimum return history needed to fit
+    anything) and reflects the fund's own actual, observable daily exposure rather than one
+    number averaged over the whole backtest window. Feeding the result into `compute_metrics` in
+    place of the raw benchmark returns gives alpha/beta/active-return figures net of exactly the
+    exposure the book actually carried each day -- a beta close to 1.0 there is a sanity check
+    that the scaling itself is doing what it claims.
+
+    `net_exposure` is expected to be `long_exposure - short_exposure` (both already tracked per
+    day on `BacktestResult`/`blend_sleeves`), reindexed here onto `benchmark_returns`' date
+    index. Note this reflects whatever the engine's own exposure series already models -- in the
+    default continuous-weight engine that's the rebalance-day target held constant until the
+    next rebalance (no organic price drift in between, by that engine's own convention); only
+    `whole_shares=True` accounting captures real intra-period drift in net exposure.
+
+    Caution when net exposure stays persistently small: the resulting series then has very low
+    variance, and any *regression*-based metric fed this series (`jensens_alpha_beta`,
+    `capture_ratios`, `appraisal_ratio`, `treynor_ratio`, `m2_measure`, `correlation_to_benchmark`,
+    `r_squared`) divides by that variance somewhere -- a small denominator can amplify an
+    otherwise-modest relationship into an extreme-looking coefficient (a beta far outside any
+    plausible range) without anything being wrong with the underlying strategy. This is a real,
+    expected property of regressing against a low-variance series, not a bug -- confirmed against
+    a real dollar-neutral L/S sleeve during development (beta ~110, alpha ~440% annualized on an
+    otherwise unremarkable book). `active_return`/`tracking_error`/`information_ratio`/`hit_rate`
+    are plain differences, not regressions, and stay well-behaved at any exposure level including
+    exactly zero -- prefer those four when net exposure is small."""
+    aligned_net_exposure = net_exposure.reindex(benchmark_returns.index).fillna(0.0)
+    return aligned_net_exposure * benchmark_returns
+
+
 def max_drawdown(returns: pd.Series) -> float:
     cumulative = (1 + returns).cumprod()
     running_max = cumulative.cummax()
@@ -50,6 +92,12 @@ def sharpe_ratio(
     observations."""
     if isinstance(risk_free, pd.Series):
         daily_rate = risk_free.reindex(returns.index, method="ffill") / periods_per_year
+        if daily_rate.isna().any():
+            # Same leading-window-before-the-rate-series fallback as `_daily_risk_free` -- a
+            # window that predates the synced rates (e.g. this account's cache begins
+            # 2024-07-25) would otherwise get all-NaN excess returns and a silently undefined
+            # Sharpe instead of the closest real rate.
+            daily_rate = daily_rate.fillna(float(risk_free.iloc[0]))
     else:
         daily_rate = risk_free / periods_per_year
     excess = returns - daily_rate
@@ -60,7 +108,21 @@ def sharpe_ratio(
 
 def _daily_risk_free(returns: pd.Series, risk_free: float | pd.Series, periods_per_year: int) -> float | pd.Series:
     if isinstance(risk_free, pd.Series):
-        return risk_free.reindex(returns.index, method="ffill") / periods_per_year
+        daily = risk_free.reindex(returns.index, method="ffill")
+        if daily.isna().any():
+            # The window starts before the synced rate series does (e.g. this account's cache
+            # begins 2024-07-25 -- see DATA.md -- and the backtest is earlier). `ffill` alone
+            # leaves those leading days NaN (and when the whole window precedes the series,
+            # `bfill` can't help either -- there's no later value inside the reindexed range),
+            # and an all-NaN excess series makes every regression-based metric silently
+            # undefined (linregress on NaNs -> NaN beta/alpha) with no signal about why. Fall
+            # back to the earliest available rate for those leading days -- same "graceful
+            # fallback, never silently poison the math" convention the engine's
+            # financing-rate path uses (`base_rate.reindex(...).fillna(cm.financing_base_rate)`
+            # in engine/backtest.py), just proxied by the closest real rate rather than a flat
+            # model default. `ffill` still handles trailing/gap days past the last rate date.
+            daily = daily.fillna(float(risk_free.iloc[0]))
+        return daily / periods_per_year
     return risk_free / periods_per_year
 
 
@@ -234,6 +296,61 @@ def r_squared(portfolio_returns: pd.Series, benchmark_returns: pd.Series) -> flo
     return corr**2
 
 
+def treynor_ratio(
+    returns: pd.Series,
+    benchmark_returns: pd.Series,
+    risk_free: float | pd.Series = 0.0,
+    periods_per_year: int = 252,
+) -> float:
+    """(annualized return - risk-free) / beta -- the CAPM-era sibling of the Sharpe ratio,
+    normalizing excess return by systematic (market) risk alone rather than total volatility.
+    Meaningless (and returns NaN) for a ~market-neutral book whose beta is ~0, same failure mode
+    Sharpe has when volatility is ~0."""
+    _, beta = jensens_alpha_beta(returns, benchmark_returns, risk_free, periods_per_year)
+    if beta != beta or beta == 0:  # NaN or exactly zero
+        return float("nan")
+    daily_rate = _daily_risk_free(returns, risk_free, periods_per_year)
+    rf_annualized = (daily_rate.mean() if isinstance(daily_rate, pd.Series) else daily_rate) * periods_per_year
+    ann_return = returns.mean() * periods_per_year
+    return (ann_return - rf_annualized) / beta
+
+
+def m2_measure(
+    returns: pd.Series,
+    benchmark_returns: pd.Series,
+    risk_free: float | pd.Series = 0.0,
+    periods_per_year: int = 252,
+) -> tuple[float, float]:
+    """Modigliani-Modigliani (M²): rescales the strategy's Sharpe ratio into a return figure
+    directly comparable to the benchmark's own return, by asking "what return would this
+    strategy have earned if leveraged/delevered to the benchmark's own volatility?" Returns
+    `(m2_absolute, m2_alpha)` -- the rescaled return itself, and that return minus the
+    benchmark's actual annualized return (a risk-adjusted excess-return figure, same spirit as
+    Jensen's alpha but derived from Sharpe instead of a CAPM regression)."""
+    daily_rate = _daily_risk_free(returns, risk_free, periods_per_year)
+    rf_annualized = (daily_rate.mean() if isinstance(daily_rate, pd.Series) else daily_rate) * periods_per_year
+    sharpe = sharpe_ratio(returns, risk_free, periods_per_year)
+    benchmark_vol = benchmark_returns.std() * np.sqrt(periods_per_year)
+    m2_absolute = rf_annualized + sharpe * benchmark_vol
+    benchmark_ann_return = benchmark_returns.mean() * periods_per_year
+    return float(m2_absolute), float(m2_absolute - benchmark_ann_return)
+
+
+def max_drawdown_duration_days(returns: pd.Series) -> int:
+    """Longest stretch (in trading days) spent below a prior equity peak before fully
+    recovering -- a different question from `max_drawdown`'s worst single-point depth: a
+    shallow-but-long drawdown can be more painful to sit through than a deep-but-brief one."""
+    if returns.empty:
+        return 0
+    cumulative = (1 + returns).cumprod()
+    running_max = cumulative.cummax()
+    drawdown = cumulative / running_max - 1
+    at_new_peak = drawdown == 0
+    recovery_period_id = at_new_peak.cumsum()
+    duration_within_period = drawdown.groupby(recovery_period_id).cumcount()
+    return int(duration_within_period.max())
+
+
 def safe_float(value: float) -> float | None:
     """NaN doesn't survive JSON — collapse it to None so API responses stay valid JSON."""
     return None if value != value else float(value)  # NaN != NaN
@@ -249,6 +366,7 @@ def compute_metrics(
     `core/risk_free_rates.py::load_daily_risk_free_rate` when available (see `sharpe_ratio`)."""
     alpha, beta = jensens_alpha_beta(portfolio_returns, benchmark_returns, risk_free)
     up_capture, down_capture = capture_ratios(portfolio_returns, benchmark_returns)
+    m2_absolute, m2_alpha = m2_measure(portfolio_returns, benchmark_returns, risk_free)
     return {
         "information_ratio": safe_float(information_ratio(portfolio_returns, benchmark_returns)),
         "tracking_error": safe_float(tracking_error(portfolio_returns, benchmark_returns)),
@@ -257,6 +375,7 @@ def compute_metrics(
         ),
         "hit_rate": safe_float(hit_rate(portfolio_returns, benchmark_returns)),
         "max_drawdown": safe_float(max_drawdown(portfolio_returns)),
+        "max_drawdown_duration_days": max_drawdown_duration_days(portfolio_returns),
         "ulcer_index": safe_float(ulcer_index(portfolio_returns)),
         "sharpe": safe_float(sharpe_ratio(portfolio_returns, risk_free)),
         "benchmark_sharpe": safe_float(sharpe_ratio(benchmark_returns, risk_free)),
@@ -274,4 +393,7 @@ def compute_metrics(
         "appraisal_ratio": safe_float(appraisal_ratio(portfolio_returns, benchmark_returns, risk_free)),
         "correlation": safe_float(correlation_to_benchmark(portfolio_returns, benchmark_returns)),
         "r_squared": safe_float(r_squared(portfolio_returns, benchmark_returns)),
+        "treynor_ratio": safe_float(treynor_ratio(portfolio_returns, benchmark_returns, risk_free)),
+        "m2_absolute": safe_float(m2_absolute),
+        "m2_alpha": safe_float(m2_alpha),
     }

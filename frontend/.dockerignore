@@ -1,0 +1,13 @@
+# Build-context exclusions for frontend/Dockerfile (mirrors .gitignore).
+node_modules/
+.next/
+out/
+next-env.d.ts
+npm-debug.log*
+Dockerfile
+.dockerignore
+# Host env files MUST NOT leak into the image build: `next build` loads .env.local and bakes
+# NEXT_PUBLIC_API_URL into the bundle. The image gets its API URL from the Dockerfile ARG
+# (see frontend/Dockerfile), not from whatever .env.* exists on the build machine.
+.env*
+!.env.example

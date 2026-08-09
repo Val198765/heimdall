@@ -17,6 +17,7 @@ behind its defaults.
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -24,19 +25,49 @@ from datetime import date, timedelta
 
 import pandas as pd
 
-from app.analytics.costs import CostModel
+from app.analytics.costs import CostModel, effective_short_borrow_bps
+from app.analytics.taxes import TaxModel, compute_tax_summary
 from app.core.risk_free_rates import effective_risk_free_rate
 from app.data.feed import DataFeed, get_constituents_frame, get_eod_bars_bulk
 from app.engine.share_accounting import run_share_based
-from app.engine.strategy import LazyBars, MarketSnapshot, Strategy, precompute_slice_positions
+from app.engine.strategy import (
+    LazyBars,
+    MarketSnapshot,
+    Strategy,
+    precompute_members_by_day,
+    precompute_slice_positions,
+)
+from app.engine.tax_lots import TaxLotTracker
+
+
+# Wall-clock ceiling on a single BacktestEngine.run() call -- see run()'s docstring on
+# `max_execution_seconds` for exactly what this does and doesn't protect against.
+DEFAULT_MAX_EXECUTION_SECONDS = 60.0
+
+
+class StrategyExecutionTimeout(RuntimeError):
+    """Raised when a backtest's cumulative strategy-code execution time exceeds
+    `max_execution_seconds` -- see BacktestEngine.run's docstring."""
 
 
 @dataclass
 class Fill:
+    """One executed trade -- only produced in `whole_shares=True` mode (see
+    `engine/share_accounting.py`'s module docstring: the default continuous-weight engine never
+    materializes real share counts, so there is nothing discrete to log a trade against).
+    `commission`/`slippage` are estimated from the run's `CostModel` bps rates applied to this
+    trade's own dollar value -- the same convention the portfolio-level cost totals use, just
+    broken out per trade rather than aggregated; `None` when no cost model was supplied."""
+
     trade_date: date
     symbol: str
-    weight: float
+    side: str  # "Buy" | "Sell"
+    reason: str  # position-effect classification -- see share_accounting._trade_reason
+    quantity: float
     price: float
+    trade_value: float
+    commission: float | None = None
+    slippage: float | None = None
 
 
 @dataclass
@@ -54,6 +85,12 @@ class BacktestResult:
     revolver_draw: pd.Series = field(default_factory=pd.Series)
     turnover: pd.Series = field(default_factory=pd.Series)
     cost_totals: dict | None = None
+    # Populated only in margin_mode="reg_t" -- see engine/margin_ledger.py. `margin_ledger` is a
+    # date-indexed DataFrame (long_mv, short_mv, short_collateral, margin_debit_balance,
+    # revolver_balance, free_cash, interest_accrued, nav); `margin_events` is the day-by-day
+    # margin_call/forced_liquidation/revolver_draw/revolver_paydown log.
+    margin_ledger: pd.DataFrame | None = None
+    margin_events: list = field(default_factory=list)
     # Diagnostics -- see RunDiagnostics in engine/runner.py for the same fields on the
     # code-string entry point (run_strategy_code). Surfaced so a slow or partially-empty run
     # (common with a full-universe daily-rebalance signal like 12-1 momentum) is visible and
@@ -61,15 +98,25 @@ class BacktestResult:
     elapsed_seconds: float = 0.0
     empty_weight_days: int = 0
     effective_lookback_days: int = 0
-
-
-def _members_on(membership_frame: pd.DataFrame, as_of: pd.Timestamp) -> list[str]:
-    """Point-in-time constituents from a pre-loaded date x symbol membership matrix (see
-    `get_constituents_frame`) — avoids re-hitting the feed once per trading day."""
-    if as_of not in membership_frame.index:
-        return []
-    row = membership_frame.loc[as_of]
-    return [symbol for symbol, is_member in row.items() if is_member == 1]
+    # Set only when the leading run of rebalance days at the start of [start, end] came back
+    # empty (a warmup/lookback shortfall right at the window's start) and was trimmed off -- see
+    # `BacktestEngine.run`'s "trim leading warmup" step. `None` means the series starts exactly
+    # at the requested `start`, same as before this existed.
+    first_active_date: date | None = None
+    # Populated only when a TaxModel with enabled=True is supplied (requires whole_shares=True
+    # -- see engine/tax_lots.py and analytics/taxes.py).
+    tax_summary: dict | None = None
+    realized_gains: list = field(default_factory=list)
+    # Per-sleeve wash-sale purchase/short-open stream (`{symbol, date, quantity, id, side}`)
+    # -- exposed so a multi-sleeve caller can re-run wash-sale detection at the fund level
+    # (wash rules are taxpayer-level: a loss in one sleeve + same-symbol repurchase in another
+    # sleeve within 30 days is still a wash; per-sleeve tracking can't see that).
+    tax_purchases: list = field(default_factory=list)
+    # The capital (AUM) this run's whole-share walk was anchored to (`share_aum` param of
+    # `BacktestEngine.run`). Lets a multi-sleeve caller rescale each sleeve's realized-gain
+    # dollars to that sleeve's actual capital slice after the fact (the optimizer solves its
+    # sleeve weights only after the sleeve runs, so it can't pass the right capital up front).
+    share_aum_used: float | None = None
 
 
 def universe_data_key(
@@ -130,6 +177,9 @@ class BacktestEngine:
         data_cache: dict | None = None,
         enforce_membership_eligibility: bool = False,
         progress_cb: Callable[[int, int], None] | None = None,
+        max_execution_seconds: float | None = DEFAULT_MAX_EXECUTION_SECONDS,
+        tax_model: TaxModel | None = None,
+        share_aum: float | None = None,
     ) -> BacktestResult:
         """Runs `strategy` over [start, end], asking it for new weights on each rebalance day
         per `rebalance_frequency` ("daily" | "weekly" | "monthly" -- see
@@ -185,9 +235,27 @@ class BacktestEngine:
         This models a real index fund's constraint after a reconstitution: you can unwind a
         deleted name at your own pace, you just can't add to it or newly buy it once it's out.
         Default `False` reproduces exactly today's behavior (a departed name simply vanishes
-        from the snapshot the same day it leaves, with no such buy/sell asymmetry)."""
+        from the snapshot the same day it leaves, with no such buy/sell asymmetry).
+
+        `max_execution_seconds` (default `DEFAULT_MAX_EXECUTION_SECONDS`, 60s; `None` disables
+        it): a wall-clock deadline checked between rebalance days, raising `StrategyExecutionTimeout`
+        (a `RuntimeError` subclass) if exceeded. This is a real, meaningful safety net against
+        slow/runaway strategy code that keeps returning normally but accumulates too much time
+        across many rebalance days (an accidental O(n^2) loop, a strategy that reads far more
+        history than it needs) -- it stops the *loop*, not a single call. It is NOT a hard kill
+        of a single `on_rebalance` call that itself hangs (an actual infinite loop inside one
+        call never returns control to check the deadline) -- that would need OS-level preemption
+        (a subprocess with a hard timeout/kill, not just a wall-clock check), a bigger
+        architectural change not made here. See `docs/ARCHITECTURE.md`'s trust model section:
+        this remains a trusted-operator research console, not a hard sandbox for untrusted code."""
         if (universe is None) == (universe_index is None):
             raise ValueError("Provide exactly one of `universe` or `universe_index`.")
+        if tax_model is not None and tax_model.enabled and not whole_shares:
+            raise ValueError(
+                "tax-lot tracking requires whole_shares=True -- the default continuous-weight "
+                "engine never materializes real share counts, so there is no cost basis to "
+                "track gains against. See engine/tax_lots.py."
+            )
 
         run_start_time = time.perf_counter()
 
@@ -228,21 +296,28 @@ class BacktestEngine:
 
         # Precompute a wide close-price frame once, so the day-return accrual below is a
         # vectorized pandas op per day instead of a Python-level scalar `.loc` lookup per
-        # symbol per day (O(days x symbols) Python -> O(days) pandas).
-        close_df = pd.DataFrame(
-            {s: df["close"] for s, df in bars_by_symbol.items() if df is not None and not df.empty}
-        ).reindex(trading_days)
-        dividend_df = pd.DataFrame(
-            {
-                s: (df["dividend"] if "dividend" in df.columns else pd.Series(0.0, index=df.index))
-                for s, df in bars_by_symbol.items()
-                if df is not None and not df.empty
-            }
-        ).reindex(trading_days).fillna(0.0)
-        # `close` is CAPITAL-adjusted (splits folded in, dividends NOT reinvested into it — see
-        # app/data/norgate_feed.py) so a plain pct_change would silently drop dividend income.
-        # Total return per day = (price change + any cash dividend paid that day) / prior close.
-        period_returns = (close_df.diff() + dividend_df) / close_df.shift(1)
+        # symbol per day (O(days x symbols) Python -> O(days) pandas). Skipped in
+        # `whole_shares` mode: `run_share_based` walks `bars_by_symbol` itself day by day and
+        # rebuilds its own return series, so building these (O(symbols x days) each) and the
+        # `period_returns` frame below would be pure throwaway work on the full-universe path.
+        if not whole_shares:
+            close_df = pd.DataFrame(
+                {s: df["close"] for s, df in bars_by_symbol.items() if df is not None and not df.empty}
+            ).reindex(trading_days)
+            dividend_df = pd.DataFrame(
+                {
+                    s: (df["dividend"] if "dividend" in df.columns else pd.Series(0.0, index=df.index))
+                    for s, df in bars_by_symbol.items()
+                    if df is not None and not df.empty
+                }
+            ).reindex(trading_days).fillna(0.0)
+            # `close` is CAPITAL-adjusted (splits folded in, dividends NOT reinvested into it — see
+            # app/data/norgate_feed.py) so a plain pct_change would silently drop dividend income.
+            # Total return per day = (price change + any cash dividend paid that day) / prior close.
+            # A zero/absent prior close yields +/-Inf, which (unlike NaN) survives `.fillna(0.0)`
+            # downstream and poisons every metric via cumprod -- treat those days as 0-return days,
+            # the same convention the `fillna(0.0)` on `aligned_returns` uses for missing bars.
+            period_returns = ((close_df.diff() + dividend_df) / close_df.shift(1)).replace([math.inf, -math.inf], 0.0)
 
         # One vectorized searchsorted per symbol instead of one `.loc[:day]` label lookup per
         # symbol per day -- see `precompute_slice_positions` for why this matters at scale.
@@ -264,13 +339,32 @@ class BacktestEngine:
         # vectorized pandas ops over the full weights matrix, instead of a Python dict-diff
         # and dot-product per trading day (see below).
         total_signal_days = len(trading_days) - 2
+        # Point-in-time constituents for every signal day, computed once as a numpy bool scan
+        # over the membership matrix instead of one `.loc[day]` + `row.items()` pass (O(days x
+        # symbols) pandas row-object churn) per rebalance day -- same precompute discipline as
+        # `slice_positions` above.
+        members_by_day = (
+            precompute_members_by_day(membership_frame, list(trading_days[:-2]))
+            if membership_frame is not None
+            else None
+        )
         for i, signal_day in enumerate(trading_days[:-2]):
             if progress_cb is not None:
                 progress_cb(i, total_signal_days)
+            if (
+                max_execution_seconds is not None
+                and time.perf_counter() - run_start_time > max_execution_seconds
+            ):
+                raise StrategyExecutionTimeout(
+                    f"Backtest exceeded the {max_execution_seconds:.0f}s execution time limit "
+                    f"after {i} of {total_signal_days} rebalance days -- likely slow or "
+                    f"runaway strategy code (see BacktestEngine.run's max_execution_seconds "
+                    f"docstring)."
+                )
             if signal_day in rebalance_days:
                 if universe_index is not None:
-                    if membership_frame is not None:
-                        current_members = _members_on(membership_frame, signal_day)
+                    if members_by_day is not None:
+                        current_members = members_by_day[signal_day]
                     else:
                         current_members = self.feed.get_index_constituents(universe_index, signal_day.date())
                     current_members = [s for s in current_members if s in bars_by_symbol]
@@ -289,6 +383,14 @@ class BacktestEngine:
 
                 snapshot = MarketSnapshot(as_of=signal_day.date(), bars=snapshot_bars)
                 weights = strategy.on_rebalance(snapshot)
+                for _sym, _w in weights.items():
+                    if not isinstance(_w, (int, float)) or not math.isfinite(_w):
+                        raise ValueError(
+                            f"Strategy returned a non-finite weight for {_sym} on "
+                            f"{signal_day.date()}: {_w!r}. Weights must be finite numbers "
+                            f"(use 0.0 for 'no position') -- an inf/nan weight would silently "
+                            f"poison the backtest's returns and every metric derived from them."
+                        )
 
                 if enforce_membership_eligibility and universe_index is not None:
                     current_members_set = set(current_members)
@@ -331,6 +433,29 @@ class BacktestEngine:
         signal_days = trading_days[:-2]
         realize_days = trading_days[2:]
 
+        # Trim the leading run of rebalance days where the strategy returned no real weights at
+        # all (a warmup/lookback shortfall right at the start of the window -- e.g. a momentum
+        # signal that needs more history than `lookback_days` pre-rolled). Left untrimmed, that
+        # stretch shows up as a flat, no-position prefix baked into `portfolio_returns`/`series`
+        # and every ex-post metric derived from it (Sharpe etc. diluted by days that were never
+        # really "trading"), instead of the series honestly starting when the strategy actually
+        # went live. Only the *leading* run is trimmed -- an empty dict returned mid-backtest is
+        # a deliberate "go flat" signal (see the fillna(0.0) comment below) and is left as-is.
+        first_active_date: date | None = None
+        trading_days_for_run = trading_days
+        if weights_rows:
+            first_active_signal_day = next((d for d, w in weights_rows.items() if w), None)
+            if first_active_signal_day is not None and first_active_signal_day != signal_days[0]:
+                first_active_date = first_active_signal_day.date()
+                trim_idx = signal_days.index(first_active_signal_day)
+                signal_days = signal_days[trim_idx:]
+                realize_days = realize_days[trim_idx:]
+                weights_df = weights_df.loc[weights_df.index >= first_active_signal_day]
+                # `run_share_based` (whole_shares mode) walks `trading_days` itself day by day --
+                # trim it the same way so its NAV walk starts at the same day, not a flat prefix
+                # of `aum` sitting entirely in cash before the first real rebalance.
+                trading_days_for_run = trading_days[trim_idx:]
+
         if not weights_df.empty:
             # A rebalance day's dict is a *complete* specification -- a symbol it omits is an
             # explicit 0 weight that day, not "same as last time" -- so missing columns must be
@@ -351,42 +476,59 @@ class BacktestEngine:
         long_exposure_by_day = pd.Series(long_exposure_vals.to_numpy(), index=realize_days)
         short_exposure_by_day = pd.Series(short_exposure_vals.to_numpy(), index=realize_days)
 
-        aligned_returns = period_returns.reindex(index=realize_days, columns=weights_full.columns).fillna(0.0)
-        gross_vals = (weights_full.to_numpy() * aligned_returns.to_numpy()).sum(axis=1)
-        gross_returns = pd.Series(gross_vals, index=realize_days)
+        # Only the continuous-weight path consumes `period_returns`; `whole_shares` mode
+        # discards these in favor of `run_share_based`'s own day-by-day NAV walk.
+        if not whole_shares:
+            aligned_returns = period_returns.reindex(index=realize_days, columns=weights_full.columns).fillna(0.0)
+            gross_vals = (weights_full.to_numpy() * aligned_returns.to_numpy()).sum(axis=1)
+            gross_returns = pd.Series(gross_vals, index=realize_days)
 
+        tax_tracker: TaxLotTracker | None = None
+        blotter: list[dict] = []
         if whole_shares:
             execute_day_of = {
-                trading_days[i]: trading_days[i + 1] for i in range(len(trading_days) - 2)
+                trading_days_for_run[i]: trading_days_for_run[i + 1]
+                for i in range(len(trading_days_for_run) - 2)
             }
-            share_aum = cost_model.aum if cost_model is not None else CostModel().aum
-            gross_series, turnover_series, leverage_series = run_share_based(
+            share_aum = (
+                share_aum
+                if share_aum is not None
+                else (cost_model.aum if cost_model is not None else CostModel().aum)
+            )
+            tax_tracker = (
+                TaxLotTracker() if tax_model is not None and tax_model.enabled else None
+            )
+            gross_series, turnover_series, leverage_series, long_exposure_series, short_exposure_series = run_share_based(
                 weights_df,
                 bars_by_symbol,
-                trading_days,
+                trading_days_for_run,
                 execute_day_of,
                 aum=share_aum,
                 min_cash_pct=min_cash_pct,
                 max_gross_leverage=max_gross_leverage,
+                tax_tracker=tax_tracker,
+                blotter=blotter,
             )
-            # `run_share_based` doesn't yet track long/short exposure separately (real
-            # short-share mechanics -- borrowed share counts, buy-to-cover -- are a bigger lift
-            # than this pass covers) -- treat all exposure as long, same as before this feature
-            # existed, rather than silently mis-costing short collateral in whole-share mode.
-            long_exposure_series = leverage_series
-            short_exposure_series = pd.Series(0.0, index=leverage_series.index)
+            weights_history_realized = pd.DataFrame()
         else:
             gross_series = pd.Series(gross_returns).sort_index()
             turnover_series = pd.Series(turnover_by_day).sort_index()
             leverage_series = pd.Series(leverage_by_day).sort_index()
             long_exposure_series = pd.Series(long_exposure_by_day).sort_index()
             short_exposure_series = pd.Series(short_exposure_by_day).sort_index()
+            # Re-indexed onto realize_days (same shift as long/short exposure above) so a
+            # per-security short-borrow rate lines up with the day the cost model actually
+            # charges it against, not the signal day the weight was decided on.
+            weights_history_realized = pd.DataFrame(
+                weights_full.to_numpy(), index=realize_days, columns=weights_full.columns
+            )
 
         benchmark_dividend = (
             benchmark_bars["dividend"] if "dividend" in benchmark_bars.columns else 0.0
         )
         benchmark_returns = (
             ((benchmark_bars["close"].diff() + benchmark_dividend) / benchmark_bars["close"].shift(1))
+            .replace([math.inf, -math.inf], 0.0)  # same 0-return convention as `period_returns`
             .reindex(gross_series.index)
             .sort_index()
         )
@@ -395,9 +537,72 @@ class BacktestEngine:
             elapsed_seconds=time.perf_counter() - run_start_time,
             empty_weight_days=empty_weight_days,
             effective_lookback_days=lookback_days,
+            first_active_date=first_active_date,
         )
 
+        def _tax_kwargs(ending_nav: float) -> dict:
+            """`ending_nav` should be the *net* (post-cost) NAV when a cost model is applied --
+            tax is owed on what the fund actually ended up with, not a gross-of-cost estimate."""
+            if tax_tracker is None:
+                return {}
+            if tax_model.wash_sale_enabled:
+                tax_tracker.apply_wash_sale_rule()
+            # Else: leave every RealizedGain's wash_sale_disallowed/disallowed_amount at their
+            # dataclass defaults (False/0.0) -- gating here, not just in compute_tax_summary's
+            # netting, so a caller who disabled wash-sale checking doesn't see individual trades
+            # in the API/Excel `realized_gains` output flagged disallowed anyway.
+            realized_gains_out = []
+            for rg in tax_tracker.realized:
+                d = dict(rg.__dict__)
+                d["open_date"] = str(pd.Timestamp(d["open_date"]).date())
+                d["close_date"] = str(pd.Timestamp(d["close_date"]).date())
+                realized_gains_out.append(d)
+            tax_purchases_out = [
+                {"symbol": s, "date": str(pd.Timestamp(d).date()), "quantity": q, "id": pid, "side": "long"}
+                for s, d, q, pid in tax_tracker._purchases
+            ] + [
+                {"symbol": s, "date": str(pd.Timestamp(d).date()), "quantity": q, "id": pid, "side": "short"}
+                for s, d, q, pid in tax_tracker._short_opens
+            ]
+            return dict(
+                tax_summary=compute_tax_summary(
+                    tax_tracker.realized, tax_tracker.dividend_income, tax_model, share_aum, ending_nav
+                ),
+                realized_gains=realized_gains_out,
+                tax_purchases=tax_purchases_out,
+            )
+
+        def _fills_out(cm: CostModel | None) -> list[Fill]:
+            """Attaches a per-trade commission/slippage estimate from `cm`'s bps rates -- same
+            convention `analytics/costs.py` uses portfolio-wide (bps of traded dollar value),
+            applied per trade here so the blotter's total reconciles with the reported cost
+            totals. `None` for both when no cost model was supplied (nothing to price against)."""
+            commission_bps = cm.commission_bps if cm is not None else None
+            slippage_bps = cm.slippage_bps if cm is not None else None
+            return [
+                Fill(
+                    trade_date=pd.Timestamp(t["date"]).date(),
+                    symbol=t["symbol"],
+                    side=t["side"],
+                    reason=t["reason"],
+                    quantity=t["quantity"],
+                    price=t["price"],
+                    trade_value=t["trade_value"],
+                    commission=(t["trade_value"] * commission_bps / 10_000) if commission_bps is not None else None,
+                    slippage=(t["trade_value"] * slippage_bps / 10_000) if slippage_bps is not None else None,
+                )
+                for t in blotter
+            ]
+
         if cost_model is None:
+            tax_result_kwargs = {}
+            if tax_tracker is not None:
+                gross_ending_nav = (
+                    float(gross_series.add(1.0).cumprod().iloc[-1] * share_aum)
+                    if not gross_series.empty
+                    else share_aum
+                )
+                tax_result_kwargs = _tax_kwargs(gross_ending_nav)
             return BacktestResult(
                 weights_history=weights_df,
                 portfolio_returns=gross_series,
@@ -406,13 +611,22 @@ class BacktestEngine:
                 leverage_ratio=leverage_series,
                 long_exposure=long_exposure_series,
                 short_exposure=short_exposure_series,
+                fills=_fills_out(None),
                 **diagnostics_kwargs,
+                **tax_result_kwargs,
             )
 
-        net_returns, nav, revolver_draw, cost_totals = apply_cost_model(
+        short_borrow_bps_series = effective_short_borrow_bps(weights_history_realized, cost_model)
+        net_returns, nav, revolver_draw, cost_totals, ledger_extra = apply_cost_model(
             gross_series, turnover_series, leverage_series, cost_model,
             long_exposure=long_exposure_series, short_exposure=short_exposure_series,
+            short_borrow_bps_series=short_borrow_bps_series,
+            min_cash_pct=min_cash_pct,
         )
+        tax_result_kwargs = {}
+        if tax_tracker is not None:
+            net_ending_nav = float(nav.iloc[-1]) if not nav.empty else share_aum
+            tax_result_kwargs = _tax_kwargs(net_ending_nav)
 
         return BacktestResult(
             weights_history=weights_df,
@@ -426,7 +640,11 @@ class BacktestEngine:
             revolver_draw=revolver_draw,
             turnover=turnover_series,
             cost_totals=cost_totals,
+            margin_ledger=ledger_extra.get("ledger"),
+            margin_events=ledger_extra.get("events", []),
+            fills=_fills_out(cost_model),
             **diagnostics_kwargs,
+            **tax_result_kwargs,
         )
 
 
@@ -438,7 +656,9 @@ def apply_cost_model(
     *,
     long_exposure: pd.Series | None = None,
     short_exposure: pd.Series | None = None,
-) -> tuple[pd.Series, pd.Series, pd.Series, dict]:
+    short_borrow_bps_series: pd.Series | None = None,
+    min_cash_pct: float = 0.0,
+) -> tuple[pd.Series, pd.Series, pd.Series, dict, dict]:
     """Walks NAV forward day by day, charging trading costs, financing interest on any
     long exposure bought on margin beyond 1.0x, short-sale collateral financing, a stock-borrow
     fee on short exposure, and a daily MER accrual.
@@ -454,21 +674,78 @@ def apply_cost_model(
     identical to this function's behavior before short-sale collateral existed.
 
     Short-sale collateral mechanics (see the CostModel module docstring for the full research
-    citations): a short position requires posting `collateral_haircut` x its market value as
+    citations): a short position requires posting a collateral ratio x its market value as
     collateral. That's funded first from this fund's own *unencumbered* long exposure (the
     portion actually owned outright, i.e. up to 1.0x NAV — long exposure bought on margin can't
-    also serve as someone else's collateral), itself discounted by the same haircut
+    also serve as someone else's collateral), itself discounted by the same ratio
     symmetrically, and only the residual shortfall draws the revolver at the same financing
     rate as long-side margin — so running short without enough collateral on hand costs exactly
     as much as running long on margin without enough cash. A separate stock-borrow fee
     (`short_borrow_bps`) accrues on short exposure regardless of collateral adequacy — that's
     the lender's fee for the loan of the shares themselves, not a financing cost.
 
-    The financing base rate uses the historical daily FRED series (TB3MS/DFF, see
+    `cm.margin_mode` picks which ratio feeds the short-side collateral requirement and its
+    symmetric long-side discount: "institutional" (default) uses `cm.collateral_haircut` (102%,
+    the stock-loan/repo convention — byte-identical to this function's behavior before `reg_t`
+    mode existed); "reg_t" uses `cm.reg_t_initial_margin_short` (150%, Reg T's short-sale
+    initial margin) instead, which directly fixes the "102% vs 150%" conflation the repo-market
+    number produced. `long_excess`'s *boundary* (the point at which financing starts on the long
+    side) is unchanged either way — it already matches Reg T's 50% initial margin structurally,
+    since a 1.0x-NAV fully-paid book is exactly where Reg T financing starts — but the dollar
+    amount drawn once past that boundary no longer gets the stock-loan-style haircut gross-up in
+    `reg_t` mode (`long_draw_multiplier` = 1.0, a plain dollar-for-dollar debit balance, since
+    Reg T has no such gross-up concept for a margin loan). "reg_t" mode also computes two
+    day-by-day compliance-flag Series (not enforced — see the CostModel module docstring): `reg_t_initial_violation`
+    (`long_exposure` exceeds Reg T's implied 2.0x ceiling, or the short leg's required initial
+    margin exceeds available equity) and `reg_t_maintenance_call` (combined FINRA 4210
+    maintenance requirement across both legs exceeds 1.0x NAV — a simplification: real
+    maintenance calls are computed per-leg against actual mark-to-market equity, not one pooled
+    NAV check). Both surface in the returned `cost_totals` dict as day-counts
+    (`reg_t_initial_violation_days`, `reg_t_maintenance_call_days`) so callers can report "N
+    days this backtest would have breached Reg T" without changing this function's 4-tuple
+    return shape. Always `0` in "institutional" mode, which has no defined regulatory ceiling to
+    violate.
+
+    `short_borrow_bps_series` (optional): a per-day effective borrow rate (bps/year) — see
+    `analytics/costs.py::effective_short_borrow_bps` — overriding the flat `cm.short_borrow_bps`
+    for callers that track per-symbol short exposure and want specific hard-to-borrow names
+    priced individually. `None` (the default) reproduces exactly today's flat-rate behavior.
+
+    The financing base rate uses the historical daily Norgate `%3MTCM` series (see
     `app/core/risk_free_rates.py`) when it's been synced, reindexed/forward-filled onto
     `gross_returns.index` exactly like the Sharpe/Sortino risk-free rate — so leverage drawn
     in, say, 2008's near-zero-rate regime isn't charged the same financing rate as leverage
-    drawn in 2023's 5%+ regime. Falls back to the flat `cm.financing_base_rate` when unsynced."""
+    drawn in 2023's 5%+ regime. Falls back to the flat `cm.financing_base_rate` when unsynced.
+
+    `cm.margin_mode == "reg_t"` dispatches entirely to `engine/margin_ledger.py`'s day-by-day
+    walk instead of the vectorized computation below -- a real persistent revolver balance
+    (drawn/paid down, interest accruing daily) and forced liquidation when the revolver isn't
+    allowed both need day-to-day state, which the vectorized path deliberately doesn't carry
+    (see the comment above `is_reg_t` further down). Returns the same 4 leading values either
+    way, plus a 5th `dict` — `{}` in "institutional" mode, `{"ledger": DataFrame, "events":
+    list[dict]}` in "reg_t" mode — so existing callers that only wanted the first four don't
+    need to change, while `BacktestEngine.run` and the sleeve-blend path can surface the ledger.
+    `min_cash_pct` and `allow_revolver` (the latter read off `cm.allow_revolver`) only matter in
+    "reg_t" mode, where they gate the free-cash floor and the no-revolver forced-liquidation path
+    — see `margin_ledger.compute_margin_ledger`."""
+
+    if cm.margin_mode == "reg_t":
+        from app.engine.margin_ledger import compute_margin_ledger
+
+        reg_t_dates = gross_returns.index
+        reg_t_long_exposure = long_exposure if long_exposure is not None else leverage
+        reg_t_short_exposure = (
+            short_exposure if short_exposure is not None else pd.Series(0.0, index=reg_t_dates)
+        )
+        result = compute_margin_ledger(
+            gross_returns, turnover, reg_t_long_exposure, reg_t_short_exposure,
+            cm, allow_revolver=cm.allow_revolver, min_cash_pct=min_cash_pct,
+            short_borrow_bps_series=short_borrow_bps_series,
+        )
+        return (
+            result.net_returns, result.nav, result.financing_draw, result.cost_totals,
+            {"ledger": result.ledger, "events": result.events},
+        )
 
     dates = gross_returns.index
     if long_exposure is None:
@@ -496,19 +773,46 @@ def apply_cost_model(
     # term is computable as a single vectorized pandas op with no dependency on the prior day's
     # NAV. Only the *dollar* series (revolver_draw, commission, ...) need `prev_nav`, and those
     # are recovered afterward from `nav.shift(1)` once `nav` itself is known via `cumprod`.
+    is_reg_t = cm.margin_mode == "reg_t"
+    collateral_ratio = cm.reg_t_initial_margin_short if is_reg_t else cm.collateral_haircut
+    # A margin debit balance (long exposure bought on margin) is borrowed dollar-for-dollar --
+    # no stock-loan-style gross-up applies to it, unlike short-sale collateral. Institutional
+    # mode's `collateral_haircut` gross-up on the long side is itself a modeling simplification
+    # (see CostModel docstring); `reg_t` mode drops it since Reg T has no such concept.
+    long_draw_multiplier = 1.0 if is_reg_t else cm.collateral_haircut
+
     long_excess = (long_exposure - 1.0).clip(lower=0.0)  # long exposure bought on margin, beyond 1.0x NAV
-    short_required = short_exposure * cm.collateral_haircut  # what the lender requires as collateral
+    short_required = short_exposure * collateral_ratio  # what the lender/Reg T requires as collateral
     owned_long = long_exposure.clip(upper=1.0)  # unencumbered long exposure -- not itself on margin
-    available_collateral = owned_long / cm.collateral_haircut  # symmetric haircut, posted collateral is worth less than face value
+    available_collateral = owned_long / collateral_ratio  # symmetric ratio, posted collateral is worth less than face value
     short_shortfall = (short_required - available_collateral).clip(lower=0.0)
 
-    draw_frac = long_excess * cm.collateral_haircut + short_shortfall  # revolver draw / prev_nav
+    draw_frac = long_excess * long_draw_multiplier + short_shortfall  # revolver draw / prev_nav
     financing_rate = base_rate_daily + cm.financing_spread
+
+    if is_reg_t:
+        # Diagnostic-only compliance flags -- see the docstring above and the CostModel module
+        # docstring. Never blocks a trade or forces a position change.
+        reg_t_initial_violation = (long_exposure > 1.0 / cm.reg_t_initial_margin_long) | (short_shortfall > 0)
+        reg_t_required_maintenance = (
+            long_exposure * cm.reg_t_maintenance_margin_long
+            + short_exposure * cm.reg_t_maintenance_margin_short
+        )
+        reg_t_maintenance_call = reg_t_required_maintenance > 1.0
+        reg_t_initial_violation_days = int(reg_t_initial_violation.sum())
+        reg_t_maintenance_call_days = int(reg_t_maintenance_call.sum())
+    else:
+        reg_t_initial_violation_days = 0
+        reg_t_maintenance_call_days = 0
 
     commission_frac = turnover * (cm.commission_bps / 10_000)
     slippage_frac = turnover * (cm.slippage_bps / 10_000)
     financing_frac = draw_frac * financing_rate / 252
-    short_borrow_frac = short_exposure * (cm.short_borrow_bps / 10_000) / 252
+    if short_borrow_bps_series is not None and not short_borrow_bps_series.empty:
+        borrow_bps = short_borrow_bps_series.reindex(dates).fillna(cm.short_borrow_bps)
+    else:
+        borrow_bps = pd.Series(cm.short_borrow_bps, index=dates)
+    short_borrow_frac = short_exposure * (borrow_bps / 10_000) / 252
     mer_frac = pd.Series(cm.mer_annual / 252, index=dates)
 
     total_cost_frac = commission_frac + slippage_frac + financing_frac + short_borrow_frac + mer_frac
@@ -548,6 +852,8 @@ def apply_cost_model(
         "financing_expense_ratio_annualized": financing_expense_ratio,
         "short_borrow_expense_ratio_annualized": short_borrow_expense_ratio,
         "mer_realized_annualized": mer_realized_annualized,
+        "reg_t_initial_violation_days": reg_t_initial_violation_days,
+        "reg_t_maintenance_call_days": reg_t_maintenance_call_days,
         "total_expense_ratio_annualized": (
             trading_expense_ratio
             + financing_expense_ratio
@@ -556,4 +862,4 @@ def apply_cost_model(
         ),
     }
 
-    return net_returns, nav, revolver_draw, cost_totals
+    return net_returns, nav, revolver_draw, cost_totals, {}

@@ -35,55 +35,51 @@ a request doesn't override it.
 **Schema (`EngineSettings`)**
 ```json
 {
-  "data_source": "norgate",
-  "benchmark_symbol": "SPY",
-  "universe_watchlist": "S&P 500 Current & Past",
   "rebalance_frequency": "daily",
-  "execution_timing": "next_close",
   "max_gross_leverage": 1.0,
   "risk_free_rate": 0.0,
-  "mode": "backtest",
   "aum": 10000000.0,
   "commission_bps": 1.0,
   "slippage_bps": 5.0,
   "mer_annual": 0.01,
-  "financing_base_rate": 0.045,
   "financing_spread": 0.01,
   "collateral_haircut": 1.02
 }
 ```
 
 `GET` returns the current settings (defaults above if never saved). `PUT` accepts the same
-shape and persists it.
+shape and persists it. Universe and benchmark are per-request fields on the endpoints below
+(`universe_index`/`symbols`, `benchmark_symbol`), not global settings — there's no fund-wide
+default for either.
 
 `rebalance_frequency` (`"daily"` | `"weekly"` | `"monthly"`) actually drives how often
 `BacktestEngine.run` asks a strategy for new weights — on off days the prior rebalance's
-weights carry forward unchanged (zero turnover that day). `risk_free_rate` and
-`financing_base_rate` are both flat-rate **fallbacks**: once `scripts/sync_risk_free_rates.py`
-has been run, every Sharpe/Sortino calculation and the cost model's financing charge use the
-actual historical FRED short rate for each date instead — see `GET
-/settings/risk-free-rate-status` below and [ARCHITECTURE.md](ARCHITECTURE.md#cost--financing-model).
+weights carry forward unchanged (zero turnover that day). `risk_free_rate` is a flat-rate
+**fallback** for both Sharpe/Sortino and the cost model's financing charge: once
+`scripts/sync_risk_free_rates.py` has been run, both use the actual historical Norgate
+`%3MTCM` short rate for each date instead — see `GET /settings/risk-free-rate-status` below and
+[ARCHITECTURE.md](ARCHITECTURE.md#cost--financing-model).
 
 ---
 
 ## `GET /settings/risk-free-rate-status`
 
-Whether the historical FRED risk-free-rate series (`scripts/sync_risk_free_rates.py`) has been
-synced, and its date coverage — drives the indicator shown next to the Risk-free rate and
-Financing base rate fields in the Settings page.
+Whether the historical Norgate `%3MTCM` risk-free-rate series (`scripts/sync_risk_free_rates.py`)
+has been synced, and its date coverage — drives the indicator shown next to the Risk-free rate
+field in the Settings page.
 
 **Response**
 ```json
 {
   "synced": true,
-  "start_date": "1950-01-01",
+  "start_date": "2024-07-25",
   "end_date": "2026-07-25",
   "latest_rate_pct": 3.63
 }
 ```
 `synced: false` (with the other fields `null`) means the sync hasn't been run yet — every
-Sharpe/Sortino calculation and financing charge is using the flat `risk_free_rate`/
-`financing_base_rate` Settings values instead.
+Sharpe/Sortino calculation and financing charge is using the flat `risk_free_rate` Settings
+value instead.
 
 ---
 
@@ -168,7 +164,7 @@ full or partial override (`{"commission_bps": 0.0, "mer_annual": 0.02, ...}` —
 shape shown under `/settings` above, all fields optional with the same defaults) to test a
 scenario without changing global settings. `CostModel` also has
 `use_historical_financing_rate` (default `true`) — set it `false` to force the flat
-`financing_base_rate` even when the historical FRED series is synced (this is how
+`financing_base_rate` even when the historical Norgate `%3MTCM` series is synced (this is how
 `ZERO_COST`/no-cost runs stay genuinely zero-cost regardless of sync state).
 
 **Response**
@@ -286,6 +282,23 @@ frontier (the same optimization re-solved across a range of `risk_aversion` valu
 Lower `risk_aversion` chases expected return more aggressively; higher values pull toward the
 minimum-variance corner. The frontend's risk-profile presets map to: Conservative → 20,
 Moderate → 5, Aggressive → 1.
+
+**`optimize_mode`** — which objective decides sleeve weights (default `"risk_aversion"`):
+- `"risk_aversion"`: maximize `mu·w - risk_aversion * w'Σw` (mean-variance).
+- `"risk_budget"`: maximize expected return subject to forecasted (ex-ante, shrinkage-covariance)
+  tracking error <= `target_tracking_error`.
+- `"volatility_target"`: same mechanics as `risk_budget`, but against the raw sample covariance
+  and an absolute volatility dial (`target_volatility`) instead of a shrinkage-model active-risk
+  budget.
+- `"min_variance"`: ignore expected return, solve for the smallest-variance point fully invested
+  to `max_gross_leverage`.
+- `"custom"`: run a user-supplied `weighting_code` script (see `engine/weighting.py`) — the escape
+  hatch for anything the four presets above can't express.
+- `"treynor_black"`: regress each sleeve's returns on a factor basket (the benchmark as the market
+  factor, plus `factor_proxies`), solve active weights that maximize the resulting factor-adjusted
+  alpha subject to a residual tracking-error budget (`target_tracking_error`), and report a
+  beta-neutralizing core-allocation diagnostic — see `analytics/treynor_black.py`. Replaces
+  Black-Litterman.
 
 **Response**
 ```json

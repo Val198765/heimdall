@@ -12,6 +12,246 @@ except where marked "not yet measured."
 
 ---
 
+## 11. Performance at 40-year data scale (2026-08-08)
+
+**Context**: the Norgate cache is currently ~2 years deep; the plan is to grow it to ~40 years.
+Profiled the full pipeline at synthetic 40yr scale (10,080 trading days) crossed with 80- and
+500-symbol universes, real `time.perf_counter`/`cProfile` measurements, not estimates. Phase E's
+prior fixes (`precompute_slice_positions`, the redundant universe re-fetch,
+`brinson_fachler_over_time` vectorization, the shrinkage-covariance einsum rewrite) all still
+hold at this scale -- not re-litigated here.
+
+**Fixed:**
+- **`engine/strategy.py::slice_bars_up_to`** was the dominant cost of a wide-universe
+  `whole_shares=True` run -- a 40yr/80-symbol daily-rebalance-of-everything backtest spent up to
+  ~90% of wall time inside pandas' per-call DataFrame-slice construction (`.iloc[:n]`'s internal
+  `_slice`/`_engine`/`__finalize__` machinery), not the strategy's own math. `_fast_row_slice`
+  (new) bypasses `.iloc`'s generic-indexer dispatch and calls `DataFrame._mgr.get_slice` +
+  `_from_mgr` directly -- confirmed identical output via `.equals()`, measured ~40% faster per
+  call in isolation, ~15% faster end-to-end wall time on the worst-case scenario above (19.4s ->
+  16.4s). Falls back to plain `.iloc` on `AttributeError`. See `tests/test_strategy.py`.
+- **`engine/sleeves.py::compute_sleeve_returns`** now always parallelizes (own OS process per
+  sleeve) for any multi-sleeve blend against the real feed -- previously opt-in only, off by
+  default in Portfolio Builder/Risk & Optimization's UI (the request-level `parallel_sleeves`
+  field/UI toggle are gone; the `parallel` function argument is still accepted for backward
+  compatibility but no longer changes behavior). At 40yr/500-symbol scale a 3-sleeve blend
+  extrapolates to ~48s sequential vs. ~2x faster parallel, and even a 2-sleeve blend's spawn cost
+  is small next to a real backtest's own runtime -- not worth a conditional.
+- **`analytics/attribution.py::sector_exposure_over_time`**'s final reshape used `iterrows()`
+  (builds a full label-indexed `Series` per row just to discard it) -- replaced with
+  `to_dict(orient="index")`. Confirmed identical output, measured ~3.6x faster at 40yr/500-symbol
+  scale (267ms -> 73ms). Minor in absolute terms, cheap and safe to apply.
+
+**Confirmed fine, no action needed:** continuous-weight `BacktestEngine.run` (genuinely
+O(N x M) with a small constant, 500 symbols x 40yr in ~14s), `run_share_based`'s own day-loop,
+`margin_ledger.compute_margin_ledger`, the optimizer/shrinkage-covariance/Michaud-resampling path
+(all operate over sleeve count, not day count), `live/target_weights.py`'s fixed 45-day lookback
+(structurally independent of total cache depth), `reporting/tear_sheet.py::render_pdf` (bounded
+chart/table sizes regardless of series length), `analytics/crowding.py`/`liquidity.py`/
+`stress_testing.py`, `core/jobs.py`'s progress callback, both walk-forward engines (linear in
+window count, no redundant re-fetch found), and API-layer response serialization (Pydantic/JSON
+overhead is single-digit milliseconds even at a 10,080-point series). `data/timeseries_db.py::
+DuckDBFeed`'s bulk scan was also called fine here, based on a synthetic-Parquet benchmark --
+**that call was wrong, see §12: the real bottleneck was never the query, it was the filesystem
+underneath it, which a synthetic same-process benchmark can't reproduce.**
+
+**Fixed since, no longer open:** `reporting/tear_sheet.py::render_excel`'s N x M-cell scaling --
+see §12's "Also fixed" for what shipped (xlsxwriter swap + bypassing `to_excel` for the two wide
+sheets, ~2.6x faster: 140s -> 53s at the worst-case 40yr/500-symbol scale).
+
+---
+
+## 12. The real bottleneck the synthetic benchmarks above never saw: Docker bind-mount + one-file-per-symbol cache (2026-08-08)
+
+**Context**: §11's synthetic-data profiling said the engine and the data-read path were both
+fine. Then a real 12-1 Momentum (S&P 500) backtest, run against the actual Docker Compose stack
+(`docker compose up`) with real cached data (543 symbols, ~2 years, already synced -- not a cold
+cache), took **22-24 seconds** for a run the engine alone should do in under a second. Reproduced
+with `docker compose exec backend python -c "..."` + `cProfile` directly inside the running
+`backend` container, isolating the actual cause:
+
+```
+2811693 function calls (2731494 primitive calls) in 27.545 seconds
+   ncalls  tottime  cumtime  filename:lineno(function)
+        1   22.166   22.471  app/data/timeseries_db.py:48(get_eod_bars_bulk)
+      625    3.692    3.724  {built-in method posix.stat}
+```
+
+**Root cause, confirmed by isolating the two pieces separately:** `backend/data` (the Norgate
+Parquet cache) is a **host bind mount** into the Linux container (`docker-compose.yml`'s comment
+explains why: the cache-sync ETL is Windows-only/NDU-bound and has to run on the host, writing
+into the same directory the container reads). Docker Desktop's Windows<->Linux bind-mount bridge
+has real per-syscall overhead -- measured **`Path.exists()` at 6.5ms/call and `Path.stat()` at
+6.3ms/call** inside the container (a native filesystem does this in low *microseconds*, a
+300-800x difference). The cache itself is **one Parquet file per symbol** (confirmed: 16,066
+files, ~337MB total, ~21KB average file size) -- `get_eod_bars_bulk`'s single DuckDB
+`read_parquet([...paths])` query still has to open every one of those small files individually,
+so its cost is dominated by *file count*, not query complexity or row count. 600 individual
+`.exists()` calls alone cost ~3.9s; the DuckDB scan across those same 600 files cost ~20.4s.
+Neither the row count (543 symbols x ~500 days is tiny) nor DuckDB's own scan logic is the
+problem -- it's hundreds of small cross-VM file opens, each individually slow.
+
+**Why §11 missed this**: that pass benchmarked `DuckDBFeed` against synthetic Parquet files
+written and read in the *same host process* (no Docker, no bind mount) -- a fair test of the
+query/merge logic, but it silently assumed native-filesystem file-open costs, which don't hold
+once the app is actually deployed the way it's actually run (Docker Compose, per README/
+docker-compose.yml). This is now the single largest measured bottleneck in the whole app --
+worse than everything found in §11 combined, and specific to the deployment now in use.
+
+**Fixed (2026-08-08): consolidated the per-symbol Parquet files into one file.**
+`cache_feed.py` adds `PRICES_CONSOLIDATED_PATH` (`prices_all.parquet`, every symbol, one
+`symbol` column, written atomically via temp-file + `os.replace`, same pattern
+`core/atomic_store.py` uses for the JSON stores). `DuckDBFeed.get_eod_bars_bulk` prefers it,
+falling back to the old one-file-per-symbol layout when the consolidated file doesn't exist yet
+(an unmigrated cache still works, just at the old speed). `sync_norgate_cache.py`'s `sync_prices`
+now loads the whole existing consolidated cache into memory once up front (each worker thread
+updates only its own symbol's in-memory entry, so no lock is needed there), and writes the
+complete result back in one batched call at the end -- replacing what used to be ~16,000
+individual small-file reads *and* ~16,000 individual small-file writes with one read and one
+write. A one-time `scripts/migrate_price_cache.py` consolidates an already-synced cache
+immediately (no Norgate calls -- pure local file consolidation) rather than waiting for the next
+scheduled sync to touch every symbol.
+
+Measured on the real cache (16,066 symbols, run inside the actual `backend` container): the
+migration itself took **316s** (304s reading all 16,066 old files once -- the exact bind-mount
+tax this fix exists to stop paying repeatedly -- plus 13s to write the new consolidated file).
+After migrating, the same 12-1 Momentum (S&P 500) backtest that took **22-24s** at the top of
+this section now takes **3.7s end to end** (engine-reported compute time: 2.0s) -- a **~6x**
+real-world improvement, confirmed by re-profiling: `get_eod_bars_bulk` no longer appears in the
+profile's top functions at all; the remaining cost is entirely the strategy's own `.iloc`/column
+access (see §"the L/S 12-1 momentum" discussion below for that separate, smaller finding).
+Covered by `tests/test_cache_feed.py`, `tests/test_timeseries_db.py`,
+`tests/test_sync_norgate_cache.py`.
+
+**Fixed (2026-08-08): moved `/app/data` off the bind mount entirely.** Once the file-count fix
+above was in, the user pointed out the sharper version of the same idea: sync happens once a
+day but backtests run hundreds of times, so the bridge should only ever be crossed for the
+sync, not for every read. `docker-compose.yml`'s `backend` service now mounts a **native Docker
+volume** (`backend_data`) instead of `./backend/data`, for all of `/app/data` -- not just the
+price cache, but settings, saved strategies/portfolios, and the blotter too, none of which ever
+needed host visibility in the first place (they're written by the backend itself, not by the
+NDU-dependent host-side sync). The trade-off: a host-side `scripts/sync_norgate_cache.py` run
+can no longer write into the same place the container reads (a named volume isn't a host
+directory) -- the container's own daily auto-sync (already fetching from NDU over HTTP, not
+filesystem access) covers this, so nothing was lost; run the script inside the container
+instead if a manual sync is ever needed (`docker compose exec backend python
+scripts/sync_norgate_cache.py ...`).
+
+Existing data was migrated with a one-off `docker run` copying the old bind-mounted directory
+into the new volume (verified: settings, strategy/portfolio libraries, MCP audit log, and the
+already-consolidated price cache all present and correct afterward).
+
+Measured on top of the file-consolidation fix above: the same 12-1 Momentum (S&P 500) backtest
+that was at 3.7s after that fix is now **1.2s** -- another ~3x, and **~18-20x faster than the
+original 22-24s** this section started with.
+
+**Poking around further with the (now-fast) real stack surfaced two more things, both about
+strategy code, not the engine:**
+- **`pd.Series.pct_change()`/`.dropna()`/`.std()` chains inside `on_rebalance` are expensive**
+  -- independently re-measured at **289us/call vs. 20us/call** for the numpy equivalent
+  (`np.diff(arr) / arr[:-1]`, `np.std(..., ddof=1)`) on a 500-day window, ~14x, confirmed as
+  the dominant cost (19.4s of 35.6s) profiling a throwaway test sleeve that used this pattern
+  deliberately to check it. This is **not a new finding** -- it's the same ~15-18x cost already
+  documented in [WRITING_STRATEGIES.md](WRITING_STRATEGIES.md) §4, and checking the real saved
+  strategy library confirms the actual shipped strategies already avoid it: both
+  `Low-Volatility Anomaly (S&P 100)` and `L/S Low-Volatility Anomaly (S&P 500)` use the fully
+  numpy-vectorized version that section's own text points to. Recorded here only as
+  confirmation the number still holds and the library is still clean, not as new guidance.
+- **Confirmed, not a regression: always-parallelizing multi-sleeve blends (this session's
+  earlier fix) is still a real win even CPU-bound and even with only 4 cores** (the Docker
+  Desktop VM's actual allocation, confirmed via `os.cpu_count()`). A 3-sleeve blend (one
+  `pct_change`-heavy, one daily-rebalance, one monthly) measured **34.97s sequential vs.
+  22.70s parallel** (~1.5x) against the real S&P 500 universe -- lower than the ~2x ballpark
+  from the original I/O-bound measurement, since real per-worker overhead (fresh Python
+  process, fresh DuckDB connection, independent data fetch) eats into a CPU-bound win more than
+  an I/O-bound one, but still a genuine improvement, not a wash.
+
+**A real (non-performance) bug found and fixed while poking around**: the "always-parallelize
+multi-sleeve" fix above broke live trading. `/api/live/portfolios/{id}/preview` (2+ sleeves)
+started raising a raw `SystemExit` from inside a `ProcessPoolExecutor` worker instead of
+returning a normal error -- root cause: `app/live/`'s persistent `ib_async.IB()` connection
+holds its own asyncio event loop + open socket, and `ProcessPoolExecutor` forks on Linux;
+forking a process while that connection is alive is a known-dangerous combination (the child
+inherits a half-copied, unusable copy of it). Fixed by adding `allow_parallel` to
+`compute_sleeve_returns` (default `True`, preserving the auto-parallelize behavior for
+backtest/portfolio/risk research flows, which don't hold a live connection) and having
+`app/live/target_weights.py::compute_live_target_weights` -- the only caller that runs inside
+the same process as the IBKR connection -- pass `allow_parallel=False` explicitly. See
+`tests/test_sleeves.py::test_allow_parallel_false_skips_the_process_pool_path...` and
+`tests/test_live_target_weights.py::test_compute_live_target_weights_never_allows_sleeve_parallelism`.
+
+Fixing that surfaced a second, independent, pre-existing bug it had been masking:
+`app/data/norgate_feed.py`'s calls into the third-party `norgatedata` package can hit
+`norgatedata.norgatehelper.get_api_data`'s failure path, which calls **`sys.exit()`** (not
+raises an exception) when the Norgate Data Updater is unreachable after its retries -- a
+`SystemExit`/`BaseException` that bypasses ordinary `except Exception` handling everywhere else
+in the app, including `api/live.py::_prepare_rebalance`'s otherwise-careful
+`try/except Exception: return RebalanceResponse(ok=False, error=...)` handling. Fixed with a
+`_translate_hard_exit` context manager around every `norgatedata.*` call in that file, converting
+the raw `SystemExit` into a normal, catchable `NorgateUnavailableError(RuntimeError)` with a
+clear message -- now a live preview against an NDU-unreachable symbol returns a clean
+`{"ok": false, "error": "Norgate Data Updater unreachable while ..."}` instead of a bare 500.
+
+**Also fixed this session** (unrelated to the above, found while chasing the same "why is it
+slow" thread): `reporting/tear_sheet.py::render_excel` now uses `engine="xlsxwriter"` instead of
+`openpyxl`, and bypasses `pandas.DataFrame.to_excel` entirely for the two wide sheets
+(`Historical_Asset_Weights`, `Daily_Return_Contributions`) in favor of direct
+`worksheet.write_column` calls -- `to_excel` goes through pandas' own per-cell Python dispatch
+layer regardless of which engine is underneath it, so swapping the engine alone only captured
+part of the win. Measured **140s -> 53s (2.6x)** at the worst-case 40yr/500-symbol synthetic
+scale from §11; confirmed byte-for-byte equivalent formatting (header styling, freeze panes,
+number formats, conditional formatting, embedded chart, autofilters) via
+`tests/test_reporting_tear_sheet.py` + `tests/test_api_margin_reports.py`, both passing.
+
+---
+
+## 10. Tax-lot tracking: open gaps found while walking through real L/S and beta-fund runs (2026-08-02)
+
+**Context**: US federal tax-lot cost-basis tracking (`engine/tax_lots.py`, `analytics/taxes.py`)
+shipped this session, wired into `BacktestEngine.run`/`/backtest/run` behind `whole_shares=True`.
+Verified end to end against two real runs on cached Dow/SPY data (an L/S 20-1 Momentum sleeve and
+a 70% SPY / 30% momentum-tilt blend) plus an independent audit agent -- all tax arithmetic
+(cost basis, gain, wash-sale disallowance, short/long-term netting, tax owed) checked out exactly
+by hand. Four gaps (A-D below) were originally found and left open; all four are now closed --
+see each entry for what changed and where the regression coverage lives.
+
+**Gap A (fixed 2026-08-03, see `engine/share_accounting.py`'s module docstring): `whole_shares=True`
+mode now splits long/short properly.** `run_share_based` returns `long_exposure`/`short_exposure`
+as separate series (split by the sign of each day's share count) instead of one combined
+`leverage` figure with `short_exposure` hard-coded to 0 -- `engine/backtest.py` consumes both
+directly. Confirmed via a dollar-neutral L/S run with `whole_shares=True` +
+`tax_model.enabled=True`: `total_short_borrow` and margin-ledger `short_mv` are both real nonzero
+figures, not the `$0.00` this gap originally described. Locked in by
+`test_run_backtest_whole_shares_tax_mode_still_prices_the_short_leg` in
+`tests/test_api_backtest.py`.
+
+**Gap B (fixed): `TaxLotTracker` now lot-tracks short positions too.** `engine/tax_lots.py`'s
+module docstring states it explicitly ("Short positions ARE lot-tracked on the short side... all
+short-sale gains are short-term by law"), with `ShortLot`/`short_lots`/`_short_opens` doing the
+FIFO cover-side accounting. A short's realized P&L reaches `realized_gains`/`tax_summary` same as
+the long leg's -- see `tests/test_tax_lots.py`, and the same regression test as Gap A above
+(`realized_short_term_gain != 0.0` on a dollar-neutral L/S run).
+
+**Gap C (fixed): tax-lot tracking is reachable from Portfolio Builder and Risk & Optimization,
+not just single-strategy `/backtest/run`.** `BlendRequest` (`api/portfolio.py`) and
+`OptimizeRequest`/`WalkForwardRequest` (`api/risk.py`) both carry a `tax_model` field, threaded
+through `engine/sleeves.py`'s `compute_sleeve_returns`/`_run_one_sleeve_in_process` down to each
+sleeve's own `BacktestEngine.run` call, then aggregated at the blend level. A
+`/portfolio/backtest/report/pdf` or `/risk/optimize/report/pdf` export populates
+`TearSheetData.tax_summary` the same way `/backtest/run`'s report does.
+
+**Gap D (fixed): the Settings page now has a Tax Modeling panel** (enable toggle, short/long-term
+rate, dividend rate, additional state/local/NIIT rate, wash-sale toggle) that persists to
+`EngineSettings.tax_*` via the existing `/api/settings` round-trip. Since every endpoint above
+falls back to `default_tax_model(settings)` whenever a request omits `tax_model` and
+`whole_shares=True`, turning this on once in Settings makes tax modeling apply automatically to
+any whole-share run across Strategy Console, Portfolio Builder, and Risk & Optimization -- no
+per-page `tax_model` control needed. `BacktestResultPanel.tsx` also renders a Tax Summary block
+(short/long-term gain, dividend income, wash-sale disallowance, tax owed, after-tax NAV/return)
+whenever a result carries one.
+
+---
+
 ## 0. Already fixed this session
 
 - **Backtest progress bar**: `POST /backtest/run/start` + `GET /backtest/run/{job_id}` (backend
@@ -106,41 +346,26 @@ the rest (**~2.8s, consistent across runs**) was `brinson_fachler_over_time`'s o
 loop, a *second*, separate O(days) Python loop this codebase's other performance work never
 touched -- see below.
 
-**New finding, not yet fixed: `analytics/attribution.py::brinson_fachler_over_time` is its own
-O(days x sectors) Python loop.** `brinson_fachler_over_time` (`backend/app/analytics/attribution.py:84-118`)
-iterates `for day in common_days` (216 in the reproduction case), and for each day
-`brinson_fachler` does a `for sector in sectors` loop (~10 GICS sectors) with **four** separate
-`.loc[members]` fancy-index operations per sector (`backend/app/analytics/attribution.py:51-60`)
--- each a boolean/label selection over up to ~500 symbols. That's ~216 x 10 x 4 = 8,640 fancy-index
-calls, measured at **~2.8s** standalone, consistent across cold/warm runs (unlike the I/O-bound
-redundant fetch, this is pure CPU/pandas-overhead, so caching doesn't help it). This is the same
-shape of problem `precompute_slice_positions`/`LazyBars` were built to fix in the main engine
-loop (see ROADMAP.md section C/D) -- just never applied to the attribution path, which was added
-later. **Not fixed this pass** -- attribution math is easy to get subtly wrong by hand-vectorizing
-under time pressure, so this is flagged with real numbers for a dedicated pass rather than rushed.
-Sketch of a fix: group symbols by sector once (not per day), and replace the per-sector `.loc`
-sums with a `groupby(sector).sum()` on the full `weights_history`/`benchmark_weights_history`/
-`returns_frame` DataFrames per day, or better, vectorize across days too via a
-sector-membership indicator matrix and matrix multiplication instead of a Python day loop at all.
+**Fixed: `analytics/attribution.py::brinson_fachler_over_time` was its own O(days x sectors) Python
+loop.** `brinson_fachler_over_time` used to iterate `for day in common_days` (216 in the
+reproduction case), and for each day `brinson_fachler` did a `for sector in sectors` loop (~10
+GICS sectors) with **four** separate `.loc[members]` fancy-index operations per sector -- each a
+boolean/label selection over up to ~500 symbols. That's ~216 x 10 x 4 = 8,640 fancy-index calls,
+measured at **~2.8s** standalone, consistent across cold/warm runs (unlike the I/O-bound redundant
+fetch, this was pure CPU/pandas-overhead, so caching didn't help it). Fixed (see ROADMAP.md) by
+reindexing `weights_history`/`benchmark_weights_history`/`returns_frame` to the full symbol set
+once and grouping columns by sector (`groupby` on the transposed frame) -- every day's per-sector
+weights/returns now come from a handful of matrix operations instead of a Python day loop, tested
+to numerically match the old per-day summed output.
 
-**Also noticed in passing, unrelated to performance**: the `"Unclassified"` sector bucket in the
-attribution output above has `selection: -2594385059703064.5` / `interaction:
-2594385059703064.5` (magnitude ~2.6 quadrillion, canceling out in `total`) -- almost certainly a
-near-zero-denominator division blowing up in `brinson_fachler`'s `rp_s`/`rb_s` calculation
-(`backend/app/analytics/attribution.py:55-56`, dividing by `wp_s`/`wb_s` with no floor) for
-whatever residual sliver of weight lands in "Unclassified" some day. A correctness bug, not a
-performance one -- flagged here since it was found during this audit, not filed as its own item
-since it wasn't the ask, but worth a follow-up before this attribution output is trusted for
-anything real.
-
-**Smaller finding**: `/backtest/run`'s `series` list comprehension does
-`gross_cum.loc[d]`/`net_cum.loc[d]`/`benchmark_cum.loc[d]` -- three label-based lookups per day
-(`backend/app/api/backtest.py`) -- the same anti-pattern `precompute_slice_positions`
-was written to eliminate inside the engine itself (see `engine/strategy.py`'s docstring: "profiling
-showed it as the dominant cost... at scale"). Cheap at 216 days (not measurable above noise
-here), but would show up on a multi-year daily backtest. Same fix pattern as before: zip the
-three series' `.to_numpy()` arrays with the shared date index instead of three per-day `.loc`
-calls.
+**Fixed: the `"Unclassified"` sector bucket could show `selection: -2594385059703064.5` /
+`interaction: 2594385059703064.5`** (magnitude ~2.6 quadrillion, canceling out in `total`) -- a
+near-zero-denominator division blowing up in `brinson_fachler`'s (and the vectorized
+`brinson_fachler_over_time`'s) `rp_s`/`rb_s` calculation, dividing by `wp_s`/`wb_s` with only an
+exact-zero guard, for whatever residual sliver of weight lands in "Unclassified" some day. Fixed
+with a `_MIN_SECTOR_WEIGHT = 1e-8` floor: a sector weight below that magnitude is now treated as
+zero (return contribution 0) instead of divided into, in both the single-period and vectorized
+paths. Covered by `test_attribution.py`.
 
 **Smaller finding**: `/backtest/run`'s `series` list comprehension does
 `gross_cum.loc[d]`/`net_cum.loc[d]`/`benchmark_cum.loc[d]` -- three label-based lookups per day
@@ -170,15 +395,21 @@ sleeve's engine.run() no longer blocks the others from starting. True parallelis
 multiprocessing (process-per-sleeve), which adds serialization overhead for the returned
 DataFrames/Series -- worth prototyping before committing, not a slam-dunk win.
 
-**Bigger, more actionable gap**: unlike `/backtest/run` (now job-polling + progress bar, §0),
-`/portfolio/backtest` and `/risk/optimize` are both still fully synchronous, single-request
-endpoints with **zero progress feedback** -- and per the measurement above, a multi-sleeve blend
-is often *slower* than a single strategy backtest (it's the sum of every sleeve's cost). This is
-very likely what "still pretty slow" refers to now that the Strategy Console has a progress bar.
-**Fix direction**: apply the exact same job/poll pattern (`backend/app/core/jobs.py` already
-built, engine-agnostic) to `POST /portfolio/backtest` and `POST /risk/optimize`, with the
-progress callback reporting "sleeve i of N" instead of "day i of N" (coarser granularity, but
-still real feedback instead of a spinner with no information).
+**Fixed: `/portfolio/backtest` and `/risk/optimize` were both fully synchronous, single-request
+endpoints with zero progress feedback**, and per the measurement above a multi-sleeve blend is
+often *slower* than a single strategy backtest (it's the sum of every sleeve's cost). Applied the
+same job/poll pattern `/backtest/run` already had (`backend/app/core/jobs.py`, engine-agnostic):
+`compute_sleeve_returns` (`engine/sleeves.py`) now takes an optional `progress_cb(completed,
+total)` called once per sleeve as it finishes; `POST /portfolio/backtest/start` +
+`GET /portfolio/backtest/{job_id}` and `POST /risk/optimize/start` + `GET /risk/optimize/{job_id}`
+wrap the existing sync handlers (kept as-is, now thin wrappers) the same way `/backtest/run/start`
+does. Progress is "sleeve i of N" -- coarser than the per-day granularity `/backtest/run/start`
+reports, since sleeves run sequentially and a single slow sleeve's own per-day loop isn't broken
+down further (that's the parallel-sleeve-execution punch-list item above, still open). The
+optimizer solve / stress tests / Michaud resampling that follow sleeve computation in
+`/risk/optimize` are a tail after the bar hits 100%, same as `/backtest/run/start`'s post-100%
+attribution tail. Both frontend pages (Portfolio Builder, Risk & Optimization) now poll and show a
+progress bar identical in style to the Strategy Console's.
 
 ## 4. Optimization engine diagnostics
 
@@ -191,8 +422,15 @@ still real feedback instead of a spinner with no information).
   This is explicitly documented as off-by-default and "not a heavy background job... for the
   sleeve counts this terminal actually runs with" -- true for a handful of sleeves, but it's
   still synchronous inside the same request that already pays the §3 sequential-sleeve cost, so
-  the two compound. Not yet measured standalone (needs a real multi-sleeve request with
-  `run_resampling=True` timed in isolation) -- flagged for follow-up rather than guessed at.
+  the two compound.
+  **Measured standalone (2026-08-01)**: a real 5-sleeve S&P 100/Dow blend (388 daily
+  observations, the same blend used for §8's threading/multiprocessing measurement) --
+  `resampled_frontier` alone took **~1.46s at the request-default `n_resamples=300`, ~2.41s at
+  `n_resamples=500`** (the count the docstring says it was designed around). Confirms the
+  docstring's claim: genuinely cheap relative to the §3 sequential-sleeve cost it always runs
+  after (~35-40s for the same 5-sleeve blend) -- not worth a background job or further
+  optimization at the sleeve counts this terminal actually runs with. Would need revisiting only
+  if `n_resamples` or the sleeve count grew by an order of magnitude.
 - No redundant re-fetch equivalent to §2's `compute_sector_attribution` finding was found in the
   risk/optimize path -- `compute_benchmark_comparisons` only fetches `compare_benchmark_symbols`
   (typically 0-3 extra symbols), not the full sleeve universes again.
@@ -319,45 +557,214 @@ than a "nice to have" one. Worth sequencing *after* the job/progress-bar pattern
 Portfolio Builder and Risk & Optimization (§3), so this feature can reuse that infrastructure
 instead of needing its own.
 
+## 8. Strategy library performance audit (2026-08-01)
+
+**What**: profiled every non-trivial strategy in `data/strategies.json` with a real
+`BacktestEngine.run` call against cached data (S&P 100 / Dow Jones, 2025-01-01 -> 2026-07-24, the
+same ~370-trading-day window used elsewhere in this doc), to find which strategies are worth the
+same "vectorize across symbols" treatment Low-Volatility Anomaly already got, rather than
+guessing from reading the code alone.
+
+| Strategy | Universe | Rebalance | Wall time |
+|---|---|---|---|
+| 200-day Trend Rotation (Dow) | Dow (~30) | monthly | 0.11s |
+| Dow Momentum (proportional conviction) | Dow (~30) | monthly | 0.06s |
+| 12-1 Momentum (S&P 100) | S&P 100 | monthly | 0.16s |
+| Short-Term Reversal (S&P 100) | S&P 100 | daily | 1.37s |
+| Low-Volatility Anomaly (S&P 100) | S&P 100 | weekly | 0.34s |
+| L/S 12-1 Momentum (S&P 100) | S&P 100 | monthly | 0.34s |
+| **RSI(14) Mean Reversion (S&P 100)** | S&P 100 | **daily** | **11.6s** |
+| MACD(12,26,9) Trend Rotation (S&P 100) | S&P 100 | weekly | 4.3s |
+| L/S 20-1 Momentum (Dow, short lookback) | Dow (~30) | daily | 1.9s |
+
+**Finding: RSI(14) Mean Reversion is by far the most expensive strategy in the library**, at
+roughly 3x MACD and 35x the other S&P 100 strategies, despite already having had the "avoid
+chained pandas, use raw numpy" treatment applied (the ~14x speedup documented in its own
+docstring, from `.diff().dropna()` + `.ewm().mean()` to a raw-numpy Wilder-average loop). Its
+remaining cost is that the Wilder-average recursion still runs as a **Python-level loop per
+symbol** (`wilder_average`, called twice, each a `LOOKBACK_WINDOW`=60-element loop) -- with ~100
+S&P 100 symbols and ~370 *daily* rebalance days, that's tens of millions of Python-level loop
+iterations. MACD has an almost identical shape (a recursive EMA loop, called three times per
+symbol) but costs only ~4.3s because it rebalances *weekly* (~33 times over the window, not
+~370) -- **rebalance frequency, not the per-symbol loop shape, is the dominant multiplier here**,
+which is why RSI and MACD (structurally the same kind of cost) land an order of magnitude apart.
+
+**The fix, shipped same-session (2026-08-01)**: applied exactly the rewrite `Low-Volatility
+Anomaly` already has to both RSI and MACD -- stack every eligible symbol's trailing price window
+into one `(n_symbols, LOOKBACK_WINDOW)` numpy matrix, and run the Wilder/EMA recursion as a loop
+over **time steps** (not symbols), each step operating on the whole symbol vector via a plain
+array op. Verified against real data before replacing: MACD's rewrite produces byte-identical
+weights to the original on every overlapping trading day. RSI's is mathematically identical for
+any symbol with sufficient history; the only observed difference is a documented, minor
+data-sufficiency change -- a symbol is now only scored once it has the *full* `LOOKBACK_WINDOW`
+of history (matching Low-Vol Anomaly's own convention), not the bare `RSI_PERIOD+1` the original
+accepted, which excludes one very-recently-listed name (27 total bars, never reaching the full
+window in this backtest) that used to compete for a bottom-decile slot -- traced to a handful of
+days near the end of the measured window where the decile boundary shifts by one name.
+
+**Measured result, same profiling harness as the table above**: RSI 11.6s -> 5.3s (~2.2x). MACD
+4.3s -> 1.6s (~2.7x). Smaller than the ~14-15x "avoid chained pandas" win these strategies already
+had, or Low-Vol Anomaly's own documented ~15-18x further gain from this exact rewrite -- likely
+because a meaningful fraction of the measured wall-clock time is fixed per-rebalance-day engine
+overhead (snapshot construction, membership lookups) that doesn't shrink no matter how fast the
+strategy's own scoring gets, so the *strategy-code-only* speedup is diluted once folded into a
+full `BacktestEngine.run` measurement. Still a real, reproducible ~2-3x win with the code
+otherwise unchanged in behavior.
+
+**Lower-priority findings, measured but not worth acting on yet**:
+- `200-day Trend Rotation (Dow)` still uses a chained-pandas call (`.tail(200).mean()`) per
+  symbol -- the exact anti-pattern the Strategy Console's own UI tip warns about -- but on a
+  30-symbol universe with monthly rebalancing its absolute cost is already negligible (0.11s
+  over the whole window). Worth fixing for consistency with the rest of the vectorized
+  strategies, not for performance.
+- `10% Vol-Target Overlay (SPY)` has the same chained-pandas shape
+  (`.tail(21).pct_change().dropna().std()`) but runs on exactly one symbol -- effectively zero
+  measurable cost, not worth touching.
+- The 12-1 Momentum family (S&P 100, S&P 500, both L/S variants, the param-tunable version) all
+  share the identical two-bare-`.iloc[]`-read scoring loop -- already about as cheap as a
+  Python-level per-symbol loop gets, and rebalances monthly. `L/S 12-1 Momentum (S&P 500)` (the
+  largest-universe strategy in the library by design, per its own docstring) wasn't re-measured
+  this session -- this environment's local Norgate/DuckDB cache didn't have live-fallback
+  available for a full, fresh S&P 500 run -- but it's architecturally identical code at ~5x the
+  symbol count of the already-cheap S&P 100 version, so no vectorization work is expected to beat
+  RSI/MACD in priority. Worth a quick re-check next session if a full S&P 500 sync is available.
+
 ---
 
 ## Prioritized punch list
 
 Roughly ordered by (impact so far measured) / (effort to fix), not by section order.
-**Done** items are struck through in spirit (kept for context, not deleted) -- three of eight
-landed this session.
+**Done** items are struck through in spirit (kept for context, not deleted). Three of eight
+landed in the 2026-07-29 session; three more (#3/§6, #8's sleeve-parallelization half, #9)
+landed 2026-07-31; #10, #11, #12, and #13 landed 2026-08-01. All items are now closed.
 
 1. ~~**Stop double-fetching price data in `/backtest/run`'s response building**~~ -- **done**
    (§0/§2). Verified byte-identical output, 148 tests still pass.
-2. **Extend the job/progress-bar pattern to `/portfolio/backtest` and `/risk/optimize`** (§3).
-   Reuses `backend/app/core/jobs.py` as-is. Highest-confidence remaining "still feels slow" fix,
-   since multi-sleeve blends are frequently slower than a single strategy backtest and currently
-   give zero feedback -- and per §2's real numbers, even a single `universe_index` backtest has a
-   multi-second tail (attribution) *after* the per-day progress bar hits 100%, which would read
-   as "stuck at 100%" without this.
-3. **Fix the efficient frontier's straight-line-by-construction issue** (§6). Root cause is
-   fully diagnosed and confirmed with two independent test cases; three fix directions sketched,
-   none implemented yet -- needs a product decision on which (a true curve via an equality
-   constraint vs. reframing around `target_volatility` vs. relabeling the current chart honestly)
-   before writing code.
-4. **Vectorize `brinson_fachler_over_time`'s per-day Python loop** (§2, new finding this pass) --
-   measured at a consistent ~2.8s regardless of cache state (it's CPU-bound, not I/O-bound like
-   the fetch that's now fixed). Deliberately not attempted this session -- attribution math is
-   easy to get subtly wrong hand-vectorizing under time pressure; sketch of the fix is in §2.
-5. **Fix the "Unclassified" sector's near-infinite `selection`/`interaction` values** (§2, new
-   finding this pass) -- a correctness bug (division by a near-zero weight with no floor), found
-   incidentally while profiling, not yet fixed.
-6. **Memoize `buildChartSeries`/`navDollarSeries` in `BacktestResultPanel`** (§5). Small,
-   low-risk, eliminates unnecessary chart-series churn on unrelated re-renders.
-7. **Add a "this strategy's per-symbol code will be slow" nudge in the Strategy Console** (§2).
-   Not an engine fix (can't rewrite arbitrary user code), but the 18x-slower chained-pandas-calls
-   finding is concrete enough to turn into actionable UI guidance (e.g. a tip: prefer `.iloc`
-   scalar indexing and raw numpy over chained `.tail()/.pct_change()/.ewm()` inside a per-symbol
-   loop that runs once per rebalance day).
-8. **Prototype parallelizing sleeve execution** (§3) and **measure Michaud resampling's
-   standalone cost** (§4) -- both flagged but not yet measured/prototyped; do after #2 lands,
-   since the job/progress pattern makes both less urgent from a UX standpoint even before any
-   actual speedup.
-9. **Per-strategy-parameter optimization in Walk-Forward** (§7) -- a real feature, not a bugfix;
-   sequence after #2 lands since it needs the same background-job infrastructure and would be the
-   single most compute-intensive thing in this document.
+2. ~~**Extend the job/progress-bar pattern to `/portfolio/backtest` and `/risk/optimize`**~~ --
+   **done** (§3). Reused `backend/app/core/jobs.py` as-is.
+3. ~~**Fix the efficient frontier's straight-line-by-construction issue**~~ (§6) -- **done**
+   (2026-07-31). Went with fix direction #1: `mean_variance_weights` gained a `full_investment`
+   flag (`sum(w) == max_gross_leverage` equality) used only by `efficient_frontier`, breaking the
+   scale-invariance that collapsed the sweep to a ray from the origin. Verified against the same
+   two test cases that diagnosed the bug (default demo sleeves, and the less-correlated Dow
+   L/S-momentum-vs-Low-Vol pair) -- both now trace a non-constant return/volatility ratio. The
+   Risk & Optimization frontier panel is also relabeled ("full-investment sweep") per fix
+   direction #3, since it now solves a genuinely different constraint set than the single
+   allocation solved above it.
+4. ~~**Vectorize `brinson_fachler_over_time`'s per-day Python loop**~~ -- **done** (§2).
+5. ~~**Fix the "Unclassified" sector's near-infinite `selection`/`interaction` values**~~ --
+   **done** (§2), via a `_MIN_SECTOR_WEIGHT` floor.
+6. ~~**Memoize `buildChartSeries`/`navDollarSeries` in `BacktestResultPanel`**~~ -- **done** (§5).
+7. ~~**Add a "this strategy's per-symbol code will be slow" nudge in the Strategy Console**~~ --
+   **done** (§2), a tip below the code editor.
+8. ~~**Prototype parallelizing sleeve execution**~~ (§3) -- **done** (2026-07-31). Measured
+   threading (`ThreadPoolExecutor`, no shared `data_cache`) vs. sequential on a real 5-sleeve
+   S&P 100 blend: threading gave no reliable win (0.95x-1.31x across six repeated runs, i.e.
+   noise, not signal) -- the per-day strategy loop is GIL-bound Python, and losing the shared
+   `data_cache` outweighed whatever numpy-release benefit threading offered. Multiprocessing
+   (`ProcessPoolExecutor`, one process per sleeve, each reconstructing its own feed since a live
+   `DuckDBFeed`'s `duckdb` connection can't cross a process boundary) genuinely parallelizes that
+   CPU-bound loop: ~16s wall-clock vs. ~35-40s sequential on the same 5-sleeve blend (~2.2x),
+   bottlenecked by the single slowest sleeve's own compute time rather than the sum of all five.
+   Shipped as an opt-in `parallel` flag on `compute_sleeve_returns` (default off, same
+   "measure first" posture as Michaud resampling) -- only takes effect for the real
+   `default_feed` singleton and `len(sleeves) > 1`; any other feed (tests' `FakeFeed`) silently
+   stays sequential rather than raising. Wired as `parallel_sleeves` on `/portfolio/backtest`,
+   `/risk/optimize`, and `/risk/walk-forward`, with a matching checkbox in Portfolio Builder and
+   Risk & Optimization.
+9. ~~**Per-strategy-parameter optimization in Walk-Forward**~~ (§7) -- **done** (2026-07-31). A
+   strategy declares `PARAM_GRID = {"NAME": [v1, v2, ...]}` alongside a `PARAMS = {"NAME":
+   default}` dict it reads at call time; `compile_on_rebalance` parses the grid and can force
+   specific values onto a strategy's own `PARAMS` dict in place (no recompile needed) via a new
+   `param_overrides` argument. New `analytics/param_walk_forward.py` reuses the job/progress
+   infrastructure from #2 as sketched, but turned out cheaper than the original sketch assumed:
+   since a strategy's per-day decision never depends on how a walk-forward loop later carves up
+   the date range, one full-span `BacktestEngine.run` per grid combination is enough -- the
+   rolling train/test windows are pure slicing of those already-computed daily series -- so the
+   cost is `len(combinations)` backtest runs, not `len(combinations) * window_count`. New
+   `/backtest/param-walk-forward` (+ job/poll variants) and a Strategy Console panel; a new demo
+   strategy ("12-1 Momentum (S&P 100, param-tunable)") exercises it end-to-end.
+10. ~~**Vectorize RSI(14) Mean Reversion's Wilder-average recursion across symbols**~~ (§8) --
+    **done** (2026-08-01, same session as the audit). 11.6s -> 5.3s (~2.2x). Verified
+    mathematically identical to the original for any symbol with sufficient history; one
+    documented, minor data-sufficiency behavior change (see §8) affects a handful of days near
+    the end of the measured window.
+11. ~~**Same vectorization for MACD(12,26,9) Trend Rotation**~~ (§8) -- **done** (2026-08-01).
+    4.3s -> 1.6s (~2.7x). Verified byte-identical to the original on every overlapping trading
+    day.
+12. ~~**Replace `200-day Trend Rotation`'s `.tail(200).mean()` with raw numpy**~~ (§8) -- **done**
+    (2026-08-01). Same matrix-stacking rewrite as RSI/MACD/Low-Vol Anomaly -- verified
+    byte-identical output on the full 2025-01-01→2026-07-24 window (max abs weight diff: 0.0,
+    same empty-weight-day count). Consistency cleanup as expected, not a performance fix (0.117s
+    -> 0.077s on the 30-symbol Dow universe). One implementation note worth keeping: the sandbox's
+    trimmed builtins breaks the bound `ndarray.mean()` method (`KeyError: '__import__'`,
+    reproduced in isolation) -- the function form `np.mean(arr, axis=1)` works fine, same as
+    `np.diff`/`np.nanstd` already used elsewhere in the vectorized strategies.
+13. ~~**Measure Michaud resampling's standalone cost**~~ (§4) -- **done** (2026-08-01). ~1.46s at
+    the default `n_resamples=300`, ~2.41s at 500, on a real 5-sleeve blend -- genuinely cheap
+    next to the ~35-40s sequential sleeve-computation cost it always runs after. No further
+    action needed at current sleeve/resample counts.
+
+All items in this punch list are now closed as of 2026-08-01.
+
+## 9. Cash, collateral, and financing-fee audit (2026-08-01)
+
+Audited every place `min_cash_pct`/`max_gross_leverage` (cash floor / leverage cap) and the
+collateral/short-borrow cost model are supposed to be enforced, per a direct request to verify
+"cash requirements are always respected" and "collateral rules" are correct. Two real gaps found
+and fixed; collateral haircut math itself checked out numerically.
+
+**Bug found and fixed: `engine/share_accounting.py`'s leverage-cap formula silently capped gross
+exposure at 1.0x whenever `min_cash_pct == 0` (the default), regardless of a higher configured
+`max_gross_leverage`.** The inline formula was `min(max_gross_leverage, max(0.0, 1.0 -
+min_cash_pct))`, which evaluates to `min(max_gross_leverage, 1.0)` when `min_cash_pct == 0` --
+i.e. whole-share mode made it **impossible to ever run a strategy above 1.0x gross exposure**,
+directly contradicting the "2x Leveraged SPY (daily reset)" demo strategy's own code comment
+("Try it with Whole shares + a max gross leverage of 2.0+"). `live/rebalance.py` already had the
+*correct* version of this exact formula (only tightening via `min_cash_pct` when it's actually >
+0), confirming this was a real divergence bug, not an intentional design difference -- two
+independent copies of the same formula drifted apart with nothing to catch it (no test exercised
+`max_gross_leverage` in whole-share mode at all). Fixed by extracting a single shared
+`engine/exposure.py::investable_fraction`/`scale_to_investable_fraction`, used by
+`share_accounting.py`, `live/rebalance.py` (refactored to delegate rather than reimplement), and
+the two new call sites below -- one formula, one place it can go wrong. 8 new tests
+(`test_exposure.py` + a regression test in `test_share_accounting.py` pinning the exact bug).
+
+**Gap found and fixed: Portfolio Builder and Risk & Optimization had no cash-floor mechanism at
+all, and `/risk/optimize`'s `optimize_mode="custom"` had no leverage-cap enforcement either.**
+- `/portfolio/backtest` (`BlendRequest`) had neither a `min_cash_pct` nor a `max_gross_leverage`
+  field -- sleeve capital-allocation weights were used exactly as given, with literally nothing
+  capping total gross exposure. Added both fields (defaults `None`/`0.0` reproduce today's
+  uncapped behavior exactly), enforced by scaling the blended sleeve-weight vector via
+  `scale_to_investable_fraction` before `blend_sleeves` runs.
+- `/risk/optimize` (`OptimizeRequest`) already had `max_gross_leverage` respected internally by
+  the built-in solve modes (`risk_aversion`/`risk_budget`/`volatility_target`/`min_variance`/
+  `treynor_black` all bake it into their own constrained optimization), but had no `min_cash_pct`
+  concept, and `optimize_mode="custom"` receives `max_gross_leverage` as a value its own
+  arbitrary script can simply ignore -- confirmed by a test where a custom script deliberately
+  returns 10x gross exposure with `max_gross_leverage=1.0` set, and nothing stopped it before
+  this fix. Added `min_cash_pct`, and now uniformly re-scales the *final* solved allocation
+  (whichever mode produced it) after the fact -- a no-op for the built-in modes under default
+  settings, the only enforcement `custom` mode gets, and the only place `min_cash_pct` is
+  respected in this endpoint at all. Care was needed to keep `treynor_black_core_weight` and its
+  per-sleeve diagnostics scaled consistently with the final weights (an earlier version of this
+  fix scaled `weights` before recomputing the Treynor-Black diagnostics, which silently drifted
+  the reported core weight out of sync with the actual, now-scaled beta-sleeve weight -- caught
+  by the existing `test_optimize_treynor_black_excludes_beta_sleeve_from_active_solve` test
+  failing, not a manual catch). 5 new tests across `test_api_portfolio.py`/`test_api_risk.py`.
+
+**Verified correct, no bug found**: the collateral-haircut math in
+`engine/backtest.py::apply_cost_model` (short-sale collateral funded first from unencumbered
+long exposure, discounted symmetrically by `collateral_haircut`, only the residual shortfall
+draws the revolver) -- checked numerically against two hand-computed scenarios (a 100%-long/50%-
+short book fully collateralized by owned longs with zero revolver draw; a 50%/50% dollar-neutral
+book requiring a small, exactly-predicted revolver draw for the shortfall) and matched to 1e-9.
+
+**Confirmed, not a bug**: the flat, uniform `short_borrow_bps` rate (no per-security
+differentiation) -- a documented simplification (this codebase has no per-symbol borrow-rate
+data source), not an oversight. See ROADMAP.md for the per-security override feature shipped the
+same session.
+
+295 backend tests passing (was 282 before this audit).
+
+All items in this punch list are now closed as of 2026-08-01.

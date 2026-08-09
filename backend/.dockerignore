@@ -1,0 +1,19 @@
+# Build-context exclusions for backend/Dockerfile. The .gitignore already keeps most of this
+# out of git; docker needs its own copy since the build context is the directory, not git.
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+tests/
+scripts/setup/
+# Runtime state -- the compose file mounts the host's ./backend/data over /app/data at run
+# time, so baking the cache/library JSON into the image would be dead weight. Keep only the
+# shipped demo strategy library so a bare `docker run` has something to show.
+data/*
+!data/strategies.json
+!data/cache/
+data/cache/*
+!data/cache/.gitkeep

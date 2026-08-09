@@ -15,8 +15,21 @@ frontend/out/
 frontend/next-env.d.ts
 npm-debug.log*
 
-# Runtime state
-backend/data/
+# Runtime state -- backend/data/ holds machine-local settings/library JSON files and the
+# Norgate Parquet cache, none of which belong in source control except strategies.json (the
+# shipped demo library) and a .gitkeep so the cache directory exists in a fresh clone.
+backend/data/*
+!backend/data/strategies.json
+!backend/data/cache/
+backend/data/cache/*
+!backend/data/cache/.gitkeep
+
+# Containerized IB Gateway JTS settings (jts.ini, the account key store) -- credential-like
+# host-local state written by the docker-compose ibgateway service (./data/ibgateway).
+/data/
+
+# Downloaded installers -- see scripts/setup/download_*.ps1
+installers/
 
 # Env / secrets
 .env
@@ -28,3 +41,14 @@ backend/data/
 Thumbs.db
 .vscode/
 .idea/
+
+# Dev-tooling config that is for the developer, not the end user (see AGENTS.md guardrails):
+# - .claude/ -- Claude Code launch configs + permission prompts; regenerable convenience.
+# - reasonix.toml -- this workspace's Reasonix tool-gate config; keep it locally so a fresh
+#   dev clone starts with no gate (AGENTS.md carries the human-readable rules).
+# AGENTS.md itself stays tracked on purpose: it is the documented, versioned dev guide.
+.claude/
+reasonix.toml
+
+# Reasonix / session-local editor state (desktop topic metadata) -- not project content
+.reasonix/

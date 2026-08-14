@@ -82,6 +82,21 @@ class IBKRExecutionAdapter:
         with self._client() as client:
             return client.get_open_orders()
 
+    def get_pnl_drivers_today(self) -> tuple[AccountSnapshot, dict[int, float]]:
+        """The account snapshot (for its position list) plus today's real per-position P&L,
+        keyed by conId -- one connection, so the positions and their P&L reflect the same
+        broker round trip rather than two snapshots that could disagree if the book moved
+        between calls."""
+        with self._client() as client:
+            account = client.get_account_snapshot()
+            con_ids = [p.con_id for p in account.position_details]
+            daily_pnl = (
+                client.get_position_daily_pnl(account.account_id, con_ids)
+                if account.account_id
+                else {}
+            )
+            return account, daily_pnl
+
     def cancel_all_orders(self) -> None:
         with self._client() as client:
             client.cancel_all_orders()

@@ -2,7 +2,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.core import nav_history_store, portfolio_store
-from app.live.ibkr_client import AccountSnapshot, OrderStatusSnapshot
+from app.live.ibkr_client import AccountSnapshot, OrderStatusSnapshot, PositionDetail
 from tests.conftest import EQUAL_WEIGHT_CODE, FakeIBKRExecutionAdapter
 
 
@@ -34,14 +34,26 @@ def _create_portfolio() -> str:
 def test_get_account_returns_broker_positions(client: TestClient, fake_ibkr_adapter):
     fake_ibkr_adapter.account_snapshot = AccountSnapshot(
         net_liquidation=50_000.0, total_cash_value=10_000.0, buying_power=40_000.0,
-        positions={"AAA": 25.0}, account_id="DU1234567",
+        positions={"AAA": 25.0},
+        position_details=[
+            PositionDetail(
+                symbol="AAA", quantity=25.0, market_price=10.0, market_value=250.0,
+                average_cost=9.0, unrealized_pnl=25.0, realized_pnl=0.0, con_id=123,
+            )
+        ],
+        account_id="DU1234567",
     )
     resp = client.get("/api/live/account").json()
     assert resp["ok"] is True
     assert resp["connected"] is True
     assert resp["account_id"] == "DU1234567"
     assert resp["net_liquidation"] == 50_000.0
-    assert resp["positions"] == [{"symbol": "AAA", "quantity": 25.0}]
+    assert resp["positions"] == [
+        {
+            "symbol": "AAA", "quantity": 25.0, "market_price": 10.0, "market_value": 250.0,
+            "average_cost": 9.0, "unrealized_pnl": 25.0, "realized_pnl": 0.0,
+        }
+    ]
 
 
 def test_get_account_surfaces_ibkr_real_margin_figures(client: TestClient, fake_ibkr_adapter):

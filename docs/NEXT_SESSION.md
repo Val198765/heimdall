@@ -1,9 +1,24 @@
-# Next Session — Handoff (written 2026-08-08)
+# Next Session — Handoff (written 2026-08-08, updated 2026-08-14)
 
 Work items queued for the next session, with the details needed to pick up cold. Supersedes
 the previous version of this file, which was a completed handoff for the 2026-08-06/08-08
 audit work — everything in it shipped; see `docs/ROADMAP.md` for that history instead of this
 file now.
+
+## 2026-08-14 session
+
+Live account detail (per-position P&L, blotter CSV export), a couple of live-order correctness
+fixes (`BRK.B` symbol qualification, delisted-shell-symbol filtering), an MCP broker-thread fix,
+and a real production bug fix + rebuild: the daily Norgate cache auto-sync was crashing partway
+through every run on a worker-thread/manifest race, which was also silently truncating the
+`/live` NAV performance chart (the benchmark's cached price stopped advancing at the crash
+point). Full writeup: [ROADMAP.md](ROADMAP.md) "Live account detail, P&L drivers, blotter CSV
+export + sync crash fix" and [ENGINE_ISSUES.md §13](ENGINE_ISSUES.md). Backend + frontend
+Docker images rebuilt and a full manual sync run to completion against the live container to
+confirm the fix. **Still open, flagged to the user, deferred at their call**: NAV history is
+only captured on a frontend `/live/account` poll, so a day nobody has the page open gets no
+snapshot at all (or a stale pre-market one) — needs a backend-side scheduled snapshot job, same
+shape as `core/auto_sync.py`, to get a guaranteed EOD mark independent of UI activity.
 
 ## Current state (so you don't re-audit)
 

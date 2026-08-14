@@ -12,6 +12,66 @@ except where marked "not yet measured."
 
 ---
 
+## 13. Production sync crash: manifest dict mutated from worker threads while the main thread `json.dumps`'d it (2026-08-14)
+
+**Context**: user reported the Settings page's daily auto-sync failing and the `/live` NAV chart
+looking flat. The NAV-chart half turned out to be a real but separate data-coverage gap (see
+below); the sync failure was a genuine crash, reproduced against the actual Docker deployment.
+
+**What broke**: `scripts/sync_norgate_cache.py --all-equities ...` (run by `core/auto_sync.py`'s
+daily background loop and by the Settings page's "Sync now" button) died partway through
+(~4,400/16,015 symbols) with:
+
+```
+RuntimeError: dictionary changed size during iteration
+  File "scripts/sync_norgate_cache.py", line 365, in record
+    save_manifest(manifest)
+  File "scripts/sync_norgate_cache.py", line 118, in save_manifest
+    MANIFEST_PATH.write_text(json.dumps(manifest, indent=2, default=str))
+```
+
+**Root cause**: `sync_symbol_price` (called from `work()`, which runs on a `ThreadPoolExecutor`
+worker thread — see §12's parallel-fetch design) wrote directly into
+`manifest["prices"][symbol]` from that worker thread. Meanwhile `record()`, running on the main
+thread inside `sync_prices`'s `as_completed` loop, periodically calls `save_manifest(manifest)`
+for a progress checkpoint, which does `json.dumps(manifest, ...)` — and serializing a dict while
+another thread concurrently inserts keys into it raises exactly this error. §12's own text
+("each worker thread updates only its own symbol's in-memory entry, so no lock is needed there")
+was correct about `updated_by_symbol` but never covered `manifest` — that dict *was* being
+touched from worker threads, just rarely enough (small syncs, or luck) that it hadn't crashed a
+real run until this one. `sync_classifications`, added later in the same file, already documents
+and follows the correct pattern ("results are applied ... in the main thread only — dict
+mutation is not thread-safe to interleave with json dumps") — `sync_prices` predates that lesson
+and didn't get the same treatment.
+
+**Fixed**: `sync_symbol_price` no longer takes or mutates `manifest` — it returns the entry
+(or `None`) instead, and only `record()` (main thread) applies it to `manifest["prices"]`. Same
+fix shape as `sync_classifications` already used. Covered by
+`tests/test_sync_norgate_cache.py::test_sync_prices_parallel_does_not_race_on_manifest`, which
+drives 200 symbols through a real 16-worker thread pool with a thread-checking wrapper (a timing-
+based repro of the original race was tried first and found unreliable — it passed even against
+the buggy code often enough not to trust — so the regression test asserts *which thread* touches
+`manifest` deterministically instead of hoping to win a race).
+
+**Knock-on effect on the "flat" NAV chart**: because the crashed run stopped at ~4,400/16,015
+symbols, `SPY`'s cached price never advanced past its pre-run last-synced date while the account's
+real NAV kept moving — and `live/ex_post_performance.py` can only plot a day where *both* the
+NAV history and the benchmark have a price, so every day after the stale cutoff silently dropped
+out of the series and its metrics. The chart wasn't wrong about volatility, it was missing data
+entirely. Re-running the (now-fixed) sync to completion backfilled `SPY` through the current day
+and the missing dates reappeared in `/api/live/ex-post-performance`'s output immediately, no
+other change needed.
+
+**A related, still-open gap** (not fixed this session): NAV history is only ever captured
+passively, on an `/live/account` poll the frontend happens to trigger (`api/live.py`'s
+`record_snapshot()` call) — there is no backend-side scheduled snapshot job, so a day nobody has
+the `/live` page open gets zero NAV rows, and a day where the only poll happens to land
+pre-market gets that stale pre-open value standing in for the whole session (both observed in
+the real log while diagnosing this). `NavSnapshot.final` exists for exactly this ("the day's
+authoritative value") but nothing ever sets it `True`. Fix sketched but not built: an
+`auto_sync.py`-shaped background loop that snapshots near the close each trading day regardless
+of UI activity. Flagged to the user; deferred at their call, not because it's hard.
+
 ## 11. Performance at 40-year data scale (2026-08-08)
 
 **Context**: the Norgate cache is currently ~2 years deep; the plan is to grow it to ~40 years.

@@ -8,10 +8,12 @@ now* (see `live/rebalance.py`) -- there is no local positions cache to go stale.
 
 from __future__ import annotations
 
+import csv
+import io
 import uuid
 from datetime import date
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Response
 from pydantic import BaseModel
 
 from app.core.blotter_store import BlotterEntry, BlotterTrade, load_blotter, record_entry
@@ -26,6 +28,7 @@ from app.live.costs import estimate_trade_cost
 from app.live.ex_ante_risk import ExAnteRiskMetrics, compute_ex_ante_risk
 from app.live.ex_post_performance import ExPostPerformanceResult, compute_ex_post_performance
 from app.live.execution import IBKRExecutionAdapter, PaperGuardError
+from app.live.pnl_drivers import PnlDriver, PnlDriversResult, compute_yesterday_drivers
 from app.live.rebalance import RebalanceStats, TradeInstruction
 from app.live.target_weights import compute_live_target_weights, latest_close_prices
 
@@ -35,6 +38,11 @@ router = APIRouter(prefix="/live", tags=["live"])
 class PositionOut(BaseModel):
     symbol: str
     quantity: float
+    market_price: float = 0.0
+    market_value: float = 0.0
+    average_cost: float = 0.0
+    unrealized_pnl: float = 0.0
+    realized_pnl: float = 0.0
 
 
 class AccountResponse(BaseModel):
@@ -53,6 +61,14 @@ class AccountResponse(BaseModel):
     available_funds: float = 0.0
     excess_liquidity: float = 0.0
     cushion: float = 0.0
+    # IBKR's own real-time P&L figures (see AccountSnapshot.daily_pnl's docstring) --
+    # daily_pnl is today's move (realized + unrealized), realized_pnl resets each trading day.
+    daily_pnl: float = 0.0
+    unrealized_pnl: float = 0.0
+    realized_pnl: float = 0.0
+    # Best-effort, combined interest+dividend accrual -- see AccountSnapshot.accrued_cash's
+    # docstring for why this isn't a clean "financing cost" figure.
+    accrued_cash: float = 0.0
     positions: list[PositionOut] = []
     error: str | None = None
 
@@ -144,8 +160,48 @@ def get_account() -> AccountResponse:
         available_funds=account.available_funds,
         excess_liquidity=account.excess_liquidity,
         cushion=account.cushion,
-        positions=[PositionOut(symbol=s, quantity=q) for s, q in account.positions.items()],
+        daily_pnl=account.daily_pnl,
+        unrealized_pnl=account.unrealized_pnl,
+        realized_pnl=account.realized_pnl,
+        accrued_cash=account.accrued_cash,
+        positions=[
+            PositionOut(
+                symbol=p.symbol,
+                quantity=p.quantity,
+                market_price=p.market_price,
+                market_value=p.market_value,
+                average_cost=p.average_cost,
+                unrealized_pnl=p.unrealized_pnl,
+                realized_pnl=p.realized_pnl,
+            )
+            for p in account.position_details
+        ],
     )
+
+
+@router.get("/pnl-drivers", response_model=PnlDriversResult)
+def get_pnl_drivers() -> PnlDriversResult:
+    """Per-position breakdown of what drove the account's P&L today (IBKR's own real
+    `reqPnLSingle` figures) and yesterday (an estimate -- see `live/pnl_drivers.py`'s
+    docstring for exactly what it can and can't tell you)."""
+    try:
+        account, daily_pnl_by_conid = IBKRExecutionAdapter().get_pnl_drivers_today()
+    except Exception as exc:  # noqa: BLE001 - surface connection/broker errors to the caller
+        return PnlDriversResult(ok=False, error=safe_error_message(exc, "live"))
+
+    today_rows = sorted(
+        (
+            PnlDriver(symbol=p.symbol, pnl=daily_pnl_by_conid.get(p.con_id, 0.0))
+            for p in account.position_details
+        ),
+        key=lambda r: r.pnl,
+        reverse=True,
+    )
+    result = compute_yesterday_drivers(
+        account.position_details, default_feed, load_blotter(), date.today()
+    )
+    result.today = today_rows
+    return result
 
 
 class CancelAllResponse(BaseModel):
@@ -269,11 +325,23 @@ def get_ex_ante_risk(portfolio_id: str) -> RiskResponse:
 
 
 @router.get("/ex-post-performance", response_model=ExPostPerformanceResult)
-def get_ex_post_performance(benchmark_symbol: str = "SPY") -> ExPostPerformanceResult:
+def get_ex_post_performance(
+    benchmark_symbol: str = "SPY",
+    start_date: date | None = Query(
+        None,
+        description=(
+            "Only include NAV history on/after this date (YYYY-MM-DD) -- narrows the tracking "
+            "window without discarding earlier history from the log. Omit for the full history "
+            "(earliest recorded snapshot, the current default)."
+        ),
+    ),
+) -> ExPostPerformanceResult:
     """Realized account performance since NAV history started being recorded (see
     core/nav_history_store.py) -- what actually happened, not a simulation. Reads only the
     locally logged NAV series plus Norgate benchmark prices; no broker call here either."""
     history = load_nav_history()
+    if start_date is not None:
+        history = [h for h in history if date.fromisoformat(h.date) >= start_date]
     settings = load_settings()
     risk_free = effective_risk_free_rate(settings.risk_free_rate)
     return compute_ex_post_performance(
@@ -360,6 +428,10 @@ def _execute_submission(
                     order_status=conf.get("status"),
                     filled=conf.get("filled"),
                     avg_fill_price=conf.get("avg_fill_price"),
+                    estimated_commission=t.estimated_commission,
+                    estimated_slippage=t.estimated_slippage,
+                    estimated_cost=t.estimated_cost,
+                    commission_source=t.commission_source,
                 )
                 for t, conf in zip(trades, order_confirmations)
             ],
@@ -405,6 +477,11 @@ def submit_rebalance(
 class BlotterResponse(BaseModel):
     ok: bool
     entries: list[BlotterEntry] = []
+    # Sum of every trade's estimated_cost across the WHOLE blotter (not just the returned/limited
+    # page) -- cumulative trading cost to date, so the UI doesn't need to page through history to
+    # total it. Same commission-estimate caveat as BlotterTrade.estimated_cost: sized/gated at
+    # submission time, not a post-fact reconciliation against IBKR's actual charged commission.
+    total_estimated_cost: float = 0.0
     error: str | None = None
 
 
@@ -414,4 +491,44 @@ def get_blotter(limit: int = 100) -> BlotterResponse:
     core/blotter_store.py. No broker call here (reads only the local log), safe to poll freely."""
     entries = load_blotter()
     entries.sort(key=lambda e: e.timestamp, reverse=True)
-    return BlotterResponse(ok=True, entries=entries[:limit])
+    total_estimated_cost = sum(t.estimated_cost for e in entries for t in e.trades)
+    return BlotterResponse(ok=True, entries=entries[:limit], total_estimated_cost=total_estimated_cost)
+
+
+@router.get("/blotter/export")
+def export_blotter() -> Response:
+    """The full trade blotter as a downloadable CSV -- one row per trade (not per submission),
+    so it opens flat in a spreadsheet. This is this app's own durable record; it survives an
+    IB Gateway restart even though the broker-side order/execution history for past sessions
+    doesn't (see `IBKRClient.get_open_orders`'s docstring -- open-order/execution state is only
+    ever what the *current* Gateway session knows)."""
+    entries = load_blotter()
+    entries.sort(key=lambda e: e.timestamp)
+
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(
+        [
+            "submission_timestamp", "submission_id", "portfolio_id", "portfolio_name",
+            "net_liquidation_at_decision", "symbol", "side", "quantity", "price", "market_value",
+            "order_id", "order_status", "filled", "avg_fill_price",
+            "estimated_commission", "estimated_slippage", "estimated_cost", "commission_source",
+        ]
+    )
+    for entry in entries:
+        for t in entry.trades:
+            writer.writerow(
+                [
+                    entry.timestamp, entry.id, entry.portfolio_id, entry.portfolio_name,
+                    entry.net_liquidation, t.symbol, t.side, t.quantity, t.price, t.market_value,
+                    t.order_id, t.order_status, t.filled, t.avg_fill_price,
+                    t.estimated_commission, t.estimated_slippage, t.estimated_cost,
+                    t.commission_source,
+                ]
+            )
+
+    return Response(
+        content=buffer.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=heimdall-trade-blotter.csv"},
+    )

@@ -3,9 +3,12 @@
 import { useEffect, useRef } from "react";
 import {
   createChart,
+  createSeriesMarkers,
   LineSeries,
   type IChartApi,
   type ISeriesApi,
+  type ISeriesMarkersPluginApi,
+  type Time,
   type UTCTimestamp,
 } from "lightweight-charts";
 
@@ -29,15 +32,20 @@ export function PerformanceChart({
   data,
   portfolioLabel = "Portfolio",
   benchmarkLabel = "Benchmark",
+  markerDates = [],
 }: {
   data: PerformancePoint[];
   portfolioLabel?: string;
   benchmarkLabel?: string;
+  /** YYYY-MM-DD dates (e.g. blotter submission days) to flag on the portfolio line -- "a
+   * rebalance happened here", so a move on the chart can be traced back to what caused it. */
+  markerDates?: string[];
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const portfolioSeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
   const benchmarkSeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
+  const markersRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
 
   useEffect(() => {
     if (!containerRef.current) return;
@@ -87,6 +95,7 @@ export function PerformanceChart({
     chartRef.current = chart;
     portfolioSeriesRef.current = portfolioSeries;
     benchmarkSeriesRef.current = benchmarkSeries;
+    markersRef.current = createSeriesMarkers(portfolioSeries, []);
 
     const resizeObserver = new ResizeObserver((entries) => {
       const { width, height } = entries[0].contentRect;
@@ -110,6 +119,22 @@ export function PerformanceChart({
     );
     chartRef.current?.timeScale().fitContent();
   }, [data]);
+
+  useEffect(() => {
+    if (!markersRef.current) return;
+    const markerDateSet = new Set(markerDates);
+    markersRef.current.setMarkers(
+      data
+        .filter((d) => markerDateSet.has(d.date))
+        .map((d) => ({
+          time: toUtc(d.date),
+          position: "belowBar" as const,
+          color: SERIES_2,
+          shape: "arrowUp" as const,
+          text: "Rebalance",
+        }))
+    );
+  }, [data, markerDates]);
 
   return (
     <div>

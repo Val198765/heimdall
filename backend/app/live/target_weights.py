@@ -12,11 +12,22 @@ return series by weight.
 
 from __future__ import annotations
 
+import re
 from datetime import date, timedelta
 
 from app.core.portfolio_store import SavedPortfolio
 from app.data.feed import DataFeed
 from app.engine.sleeves import SleeveSpec, compute_sleeve_returns
+
+# Norgate's point-in-time membership convention appends `-YYYYMM` to a symbol for a delisted,
+# renamed, or gone-private instrument (e.g. "EA-202608") so a *backtest* over `universe_index`
+# can still see and correctly attribute that history. Those shell tickers are never valid,
+# currently-tradable IBKR contracts -- a strategy whose most recent rebalance signal still
+# includes one (typical right before/around a delisting event) must not have it reach the
+# live order pipeline. Confirmed the hard way: `IBKRClient.qualify` silently echoes back an
+# unqualified contract for an unrecognized symbol, which then crashes deep inside `ib_async`
+# (`AttributeError: 'NoneType' object has no attribute 'secIdType'`) instead of a clean error.
+_DELISTED_SHELL_SUFFIX_RE = re.compile(r"-\d{6}$")
 
 # How far back to fetch when looking for each sleeve's most recent rebalance signal. Only the
 # last row of `weights_history` is used, but a sleeve on a monthly `rebalance_frequency` may not
@@ -62,6 +73,8 @@ def compute_live_target_weights(
             continue
         last_signal = weights_history.iloc[-1].dropna()
         for symbol, weight in last_signal.items():
+            if _DELISTED_SHELL_SUFFIX_RE.search(symbol):
+                continue
             target_weights[symbol] = target_weights.get(symbol, 0.0) + sleeve.weight * float(weight)
 
     return target_weights

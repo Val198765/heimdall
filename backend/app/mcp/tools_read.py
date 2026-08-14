@@ -23,6 +23,7 @@ from app.api import (
     universes as universes_api,
 )
 from app.api.backtest import RunBacktestRequest
+from app.mcp._broker_thread import run_broker_call
 from app.api.portfolio import BlendRequest
 from app.api.risk import OptimizeRequest
 from app.api.strategies import RunStrategyRequest
@@ -396,7 +397,7 @@ def get_tear_sheet(
 
 def get_live_account() -> dict:
     """Current live/paper account snapshot (positions, NAV, buying power) -- read-only."""
-    return _dump(live_api.get_account())
+    return _dump(run_broker_call(live_api.get_account))
 
 
 def get_live_ex_ante_risk(portfolio_id: str) -> dict:

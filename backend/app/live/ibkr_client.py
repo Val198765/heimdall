@@ -9,7 +9,7 @@ no combo/options support. Just what a daily MOC rebalance needs.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from ib_async import IB, Order, Stock, Trade
 from ib_async.objects import UNSET_DOUBLE
@@ -23,6 +23,33 @@ from app.live import client_id_pool
 # else -- notably 4001/7496, the live-account ports -- is refused by the paper-only guard in
 # app/live/execution.py before an order is ever placed.
 PAPER_PORTS = {4002, 7497, 4004}
+
+
+def _pnl_value(x: float) -> float:
+    """`PnL.dailyPnL`/`unrealizedPnL`/`realizedPnL` are `UNSET_DOUBLE` (or nan) until IB
+    Gateway delivers the first push update for a `reqPnL` subscription -- treated as 0.0
+    rather than propagating a sentinel/NaN into the API response."""
+    if x is None or x == UNSET_DOUBLE or x != x:  # `x != x` is the NaN check
+        return 0.0
+    return float(x)
+
+
+@dataclass
+class PositionDetail:
+    """Per-position detail from `IB.portfolio()` -- richer than the bare qty in
+    `AccountSnapshot.positions`, which stays qty-only because that's all the rebalance diff
+    (`live/rebalance.py`) needs and existing callers already depend on its type."""
+
+    symbol: str
+    quantity: float
+    market_price: float
+    market_value: float
+    average_cost: float
+    unrealized_pnl: float
+    realized_pnl: float
+    con_id: int = 0  # IBKR's contract id -- the key `reqPnLSingle` needs for a per-position P&L
+    # subscription (see `IBKRClient.get_position_daily_pnl`); symbol alone isn't a stable/unique
+    # key across exchanges the way conId is.
 
 
 @dataclass
@@ -44,6 +71,16 @@ class AccountSnapshot:
     # force-liquidates the account when this hits 0, so this is the single number that answers
     # "how close is this account to a real margin call right now."
     cushion: float = 0.0  # excess_liquidity / net_liquidation, IBKR's own 0-1 health ratio
+    position_details: list[PositionDetail] = field(default_factory=list)
+    daily_pnl: float = 0.0  # today's P&L across the whole account (realized + unrealized change)
+    unrealized_pnl: float = 0.0  # total open-position P&L, marked to the latest price
+    realized_pnl: float = 0.0  # today's realized P&L (IBKR resets this at the start of each day)
+    # IBKR's own accrued-cash figure -- interest and dividend accruals combined into one number
+    # (accountSummary()'s "AccruedCash" tag doesn't separate them out, and the IBKR API has no
+    # other live source for margin interest specifically; a true financing-cost breakdown is a
+    # Flex Query / Activity Statement feature, not available here). Best-effort, not a financing
+    # cost model -- free from this same accountSummary() call, no extra broker round trip.
+    accrued_cash: float = 0.0
 
 
 @dataclass
@@ -109,19 +146,66 @@ class IBKRClient:
             for pos in self.ib.positions()
             if pos.position != 0
         }
+        position_details = [
+            PositionDetail(
+                symbol=item.contract.symbol,
+                quantity=item.position,
+                market_price=item.marketPrice,
+                market_value=item.marketValue,
+                average_cost=item.averageCost,
+                unrealized_pnl=item.unrealizedPNL,
+                realized_pnl=item.realizedPNL,
+                con_id=item.contract.conId,
+            )
+            for item in self.ib.portfolio()
+            if item.position != 0
+        ]
         accounts = self.ib.managedAccounts()
+        account_id = accounts[0] if accounts else ""
+        daily_pnl = unrealized_pnl = realized_pnl = 0.0
+        if account_id:
+            # Account-level P&L is a push subscription, not a request/response call -- request
+            # it, give IB Gateway a moment to deliver the first update, then read and tear it
+            # down. `dailyPnL`/`unrealizedPnL`/`realizedPnL` stay UNSET_DOUBLE (nan) until that
+            # first update arrives, which `_pnl_value` below treats as 0 rather than nan.
+            pnl = self.ib.reqPnL(account_id)
+            self.ib.sleep(1)
+            daily_pnl = _pnl_value(pnl.dailyPnL)
+            unrealized_pnl = _pnl_value(pnl.unrealizedPnL)
+            realized_pnl = _pnl_value(pnl.realizedPnL)
+            self.ib.cancelPnL(account_id)
         return AccountSnapshot(
             net_liquidation=float(values.get("NetLiquidation", 0.0)),
             total_cash_value=float(values.get("TotalCashValue", 0.0)),
             buying_power=float(values.get("BuyingPower", 0.0)),
             positions=positions,
-            account_id=accounts[0] if accounts else "",
+            position_details=position_details,
+            account_id=account_id,
             maint_margin_req=float(values.get("MaintMarginReq", 0.0)),
             init_margin_req=float(values.get("InitMarginReq", 0.0)),
             available_funds=float(values.get("AvailableFunds", 0.0)),
             excess_liquidity=float(values.get("ExcessLiquidity", 0.0)),
             cushion=float(values.get("Cushion", 0.0)),
+            daily_pnl=daily_pnl,
+            unrealized_pnl=unrealized_pnl,
+            realized_pnl=realized_pnl,
+            accrued_cash=float(values.get("AccruedCash", 0.0)),
         )
+
+    def get_position_daily_pnl(self, account_id: str, con_ids: list[int]) -> dict[int, float]:
+        """Today's real per-position P&L, keyed by conId -- IBKR's own `reqPnLSingle`
+        subscription per position (there's no bulk "all positions" variant the way `reqPnL` is
+        account-wide). Like `reqPnL`, this is a live "since this morning" figure with no history
+        of its own -- it answers "what's driving P&L today", not any earlier day (see
+        `live/pnl_drivers.py` for how "yesterday" is approximated instead)."""
+        if not con_ids:
+            return {}
+        subs = {con_id: self.ib.reqPnLSingle(account_id, "", con_id) for con_id in con_ids}
+        self.ib.sleep(1)
+        result = {con_id: _pnl_value(sub.dailyPnL) for con_id, sub in subs.items()}
+        for con_id in con_ids:
+            self.ib.cancelPnLSingle(account_id, "", con_id)
+        return result
 
     def get_open_orders(self) -> list[OrderStatusSnapshot]:
         """All open orders on the account, not just ones this client placed -- includes anything
@@ -145,7 +229,12 @@ class IBKRClient:
         ]
 
     def qualify(self, symbol: str) -> Stock:
-        contract = Stock(symbol, "SMART", "USD")
+        # IBKR's contract API uses a space, not a dot, for a share-class ticker (Berkshire's
+        # "BRK.B" everywhere else in this codebase/Norgate must be requested as "BRK B") --
+        # confirmed the hard way: a dotted symbol qualifies to an empty/unresolved contract
+        # that then crashes deep inside ib_async's order-placement internals rather than
+        # raising a clean "not found" error.
+        contract = Stock(symbol.replace(".", " "), "SMART", "USD")
         [qualified] = self.ib.qualifyContracts(contract)
         return qualified
 

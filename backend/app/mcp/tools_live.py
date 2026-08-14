@@ -17,6 +17,7 @@ from typing import Any
 
 from app.api import live as live_api
 from app.core import mcp_audit, pending_actions_store, portfolio_store
+from app.mcp._broker_thread import run_broker_call
 
 
 def preview_rebalance(
@@ -34,7 +35,9 @@ def preview_rebalance(
     staged action instead of staging a duplicate. The submission itself is recomputed fresh
     at confirm time, so the stored trades are what the human reviews, not necessarily the
     final fill."""
-    response = live_api.preview_rebalance(portfolio_id, min_cash_pct, max_gross_leverage)
+    response = run_broker_call(
+        live_api.preview_rebalance, portfolio_id, min_cash_pct, max_gross_leverage
+    )
     if not response.ok:
         return {"error": response.error or "preview failed."}
 
@@ -99,7 +102,7 @@ def cancel_all_orders() -> dict:
     submission went out wrong. Best-effort before the exchange's MOC cancel cutoff
     (~15:45-15:50 ET): after that IBKR itself rejects cancels, which surfaces as an error
     here. Recorded in the MCP audit log (unlike read tools)."""
-    result = live_api.cancel_all_orders()
+    result = run_broker_call(live_api.cancel_all_orders)
     if result.ok:
         mcp_audit.record_audit("cancel_all_orders", {})
     return result.model_dump(mode="json")

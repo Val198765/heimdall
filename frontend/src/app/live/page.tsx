@@ -1,12 +1,21 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { apiGet, apiPost } from "@/lib/api";
+import { API_BASE, apiGet, apiPost } from "@/lib/api";
 import { StatTile } from "../components/StatTile";
 import { WaterfallChart, type WaterfallItem } from "../components/WaterfallChart";
 import { PendingActionsPanel } from "../components/PendingActionsPanel";
+import { PerformanceChart } from "../components/PerformanceChart";
 
-type Position = { symbol: string; quantity: number };
+type Position = {
+  symbol: string;
+  quantity: number;
+  market_price: number;
+  market_value: number;
+  average_cost: number;
+  unrealized_pnl: number;
+  realized_pnl: number;
+};
 
 type AccountResponse = {
   ok: boolean;
@@ -20,6 +29,10 @@ type AccountResponse = {
   available_funds: number;
   excess_liquidity: number;
   cushion: number;
+  daily_pnl: number;
+  unrealized_pnl: number;
+  realized_pnl: number;
+  accrued_cash: number;
   positions: Position[];
   error: string | null;
 };
@@ -130,7 +143,28 @@ type ExPostPerformanceResponse = {
   error: string | null;
 };
 
-type BlotterTrade = { symbol: string; side: string; quantity: number; price: number; market_value: number };
+type PnlDriver = { symbol: string; pnl: number };
+type PnlDriversResponse = {
+  ok: boolean;
+  today: PnlDriver[];
+  yesterday: PnlDriver[];
+  yesterday_date: string | null;
+  day_before_date: string | null;
+  positions_changed_since: string[];
+  error: string | null;
+};
+
+type BlotterTrade = {
+  symbol: string;
+  side: string;
+  quantity: number;
+  price: number;
+  market_value: number;
+  estimated_commission: number;
+  estimated_slippage: number;
+  estimated_cost: number;
+  commission_source: string;
+};
 type BlotterEntry = {
   id: string;
   timestamp: string;
@@ -140,7 +174,12 @@ type BlotterEntry = {
   trades: BlotterTrade[];
   net_liquidation: number;
 };
-type BlotterResponse = { ok: boolean; entries: BlotterEntry[]; error: string | null };
+type BlotterResponse = {
+  ok: boolean;
+  entries: BlotterEntry[];
+  total_estimated_cost: number;
+  error: string | null;
+};
 
 const WINDOW_ORDER = ["1M", "3M", "6M", "1Y"];
 
@@ -232,7 +271,8 @@ export default function LiveTradingPage() {
         setAccount({
           ok: false, connected: false, account_id: "", net_liquidation: 0, total_cash_value: 0,
           buying_power: 0, maint_margin_req: 0, init_margin_req: 0, available_funds: 0,
-          excess_liquidity: 0, cushion: 0, positions: [], error: String(e),
+          excess_liquidity: 0, cushion: 0, daily_pnl: 0, unrealized_pnl: 0, realized_pnl: 0,
+          accrued_cash: 0, positions: [], error: String(e),
         })
       )
       .finally(() => setAccountLoading(false));
@@ -242,6 +282,21 @@ export default function LiveTradingPage() {
     apiGet<OrdersResponse>("/live/orders")
       .then((res) => setOrders(res.ok ? res.orders : []))
       .catch(() => setOrders([]));
+  }, []);
+
+  const [pnlDrivers, setPnlDrivers] = useState<PnlDriversResponse | null>(null);
+  const [pnlDriversLoading, setPnlDriversLoading] = useState(true);
+
+  const refreshPnlDrivers = useCallback(() => {
+    apiGet<PnlDriversResponse>("/live/pnl-drivers")
+      .then(setPnlDrivers)
+      .catch((e) =>
+        setPnlDrivers({
+          ok: false, today: [], yesterday: [], yesterday_date: null, day_before_date: null,
+          positions_changed_since: [], error: String(e),
+        })
+      )
+      .finally(() => setPnlDriversLoading(false));
   }, []);
 
   const [blotter, setBlotter] = useState<BlotterEntry[]>([]);
@@ -255,11 +310,12 @@ export default function LiveTradingPage() {
   const [performance, setPerformance] = useState<ExPostPerformanceResponse | null>(null);
   const [performanceLoading, setPerformanceLoading] = useState(true);
   const [performanceBenchmark, setPerformanceBenchmark] = useState("SPY");
+  const [performanceStartDate, setPerformanceStartDate] = useState("");
 
-  const refreshPerformance = useCallback((benchmarkSymbol: string) => {
-    apiGet<ExPostPerformanceResponse>(
-      `/live/ex-post-performance?benchmark_symbol=${encodeURIComponent(benchmarkSymbol)}`
-    )
+  const refreshPerformance = useCallback((benchmarkSymbol: string, startDate: string) => {
+    const qs = new URLSearchParams({ benchmark_symbol: benchmarkSymbol });
+    if (startDate) qs.set("start_date", startDate);
+    apiGet<ExPostPerformanceResponse>(`/live/ex-post-performance?${qs.toString()}`)
       .then(setPerformance)
       .catch((e) =>
         setPerformance({ ok: false, tracking_since: null, n_days: 0, series: [], metrics: null, error: String(e) })
@@ -270,8 +326,9 @@ export default function LiveTradingPage() {
   useEffect(() => {
     refreshAccount();
     refreshOrders();
-    refreshPerformance("SPY");
+    refreshPerformance("SPY", "");
     refreshBlotter();
+    refreshPnlDrivers();
     apiGet<SavedPortfolio[]>("/portfolio-library")
       .then(setPortfolios)
       .catch(() => setPortfolios([]));
@@ -285,7 +342,7 @@ export default function LiveTradingPage() {
       clearInterval(dataTimer);
       clearInterval(clockTimer);
     };
-  }, [refreshAccount, refreshOrders, refreshPerformance, refreshBlotter]);
+  }, [refreshAccount, refreshOrders, refreshPerformance, refreshBlotter, refreshPnlDrivers]);
 
   const selectedPortfolio = portfolios.find((p) => p.id === selectedPortfolioId) ?? null;
 
@@ -411,6 +468,24 @@ export default function LiveTradingPage() {
 
             <div className="mt-4 grid grid-cols-3 gap-4 border-t pt-3" style={{ borderColor: "var(--border)" }}>
               <StatTile
+                label="Today's P&L"
+                value={money(account.daily_pnl)}
+                tone={account.daily_pnl > 0 ? "good" : account.daily_pnl < 0 ? "bad" : "neutral"}
+              />
+              <StatTile
+                label="Unrealized P&L"
+                value={money(account.unrealized_pnl)}
+                tone={account.unrealized_pnl > 0 ? "good" : account.unrealized_pnl < 0 ? "bad" : "neutral"}
+              />
+              <StatTile
+                label="Realized P&L (today)"
+                value={money(account.realized_pnl)}
+                tone={account.realized_pnl > 0 ? "good" : account.realized_pnl < 0 ? "bad" : "neutral"}
+              />
+            </div>
+
+            <div className="mt-4 grid grid-cols-3 gap-4 border-t pt-3" style={{ borderColor: "var(--border)" }}>
+              <StatTile
                 label="Excess Liquidity"
                 value={money(account.excess_liquidity)}
                 tone={account.cushion < 0.1 ? "bad" : account.cushion < 0.25 ? "neutral" : "good"}
@@ -440,6 +515,10 @@ export default function LiveTradingPage() {
                     <tr className="tabular text-left" style={{ color: "var(--text-muted)" }}>
                       <th className="pb-1 font-normal">Symbol</th>
                       <th className="pb-1 font-normal text-right">Quantity</th>
+                      <th className="pb-1 font-normal text-right">Avg Cost</th>
+                      <th className="pb-1 font-normal text-right">Market Price</th>
+                      <th className="pb-1 font-normal text-right">Market Value</th>
+                      <th className="pb-1 font-normal text-right">Unrealized P&L</th>
                     </tr>
                   </thead>
                   <tbody className="tabular">
@@ -447,6 +526,22 @@ export default function LiveTradingPage() {
                       <tr key={p.symbol} className="border-t" style={{ borderColor: "var(--gridline)" }}>
                         <td className="py-1">{p.symbol}</td>
                         <td className="py-1 text-right">{p.quantity}</td>
+                        <td className="py-1 text-right">{moneyPrecise(p.average_cost)}</td>
+                        <td className="py-1 text-right">{moneyPrecise(p.market_price)}</td>
+                        <td className="py-1 text-right">{money(p.market_value)}</td>
+                        <td
+                          className="py-1 text-right"
+                          style={{
+                            color:
+                              p.unrealized_pnl > 0
+                                ? "var(--status-good)"
+                                : p.unrealized_pnl < 0
+                                  ? "var(--status-critical)"
+                                  : "var(--text-primary)",
+                          }}
+                        >
+                          {money(p.unrealized_pnl)}
+                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -455,6 +550,95 @@ export default function LiveTradingPage() {
             </div>
           </>
         )}
+      </div>
+
+      <div className="panel mb-4 p-4">
+        <div className="mb-2 flex items-center justify-between">
+          <div className="panel-label">P&L Drivers — What Moved The Book</div>
+          <button
+            onClick={() => {
+              setPnlDriversLoading(true);
+              refreshPnlDrivers();
+            }}
+            disabled={pnlDriversLoading}
+            className="text-[11px]"
+            style={{ color: "var(--series-1)" }}
+          >
+            {pnlDriversLoading ? "Loading…" : "Refresh"}
+          </button>
+        </div>
+
+        {pnlDrivers && !pnlDrivers.ok && (
+          <p className="text-[12px]" style={{ color: "var(--text-muted)" }}>{pnlDrivers.error}</p>
+        )}
+
+        {pnlDrivers?.ok && (
+          <div className="grid grid-cols-2 gap-6">
+            <div>
+              <div className="mb-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                Today (IBKR&apos;s own real-time per-position P&L)
+              </div>
+              {pnlDrivers.today.length === 0 ? (
+                <p className="text-[12px]" style={{ color: "var(--text-muted)" }}>No positions.</p>
+              ) : (
+                <table className="w-full text-[12px]">
+                  <tbody className="tabular">
+                    {pnlDrivers.today.map((d) => (
+                      <tr key={d.symbol} className="border-t" style={{ borderColor: "var(--gridline)" }}>
+                        <td className="py-1">{d.symbol}</td>
+                        <td
+                          className="py-1 text-right"
+                          style={{ color: d.pnl > 0 ? "var(--status-good)" : d.pnl < 0 ? "var(--status-critical)" : "var(--text-primary)" }}
+                        >
+                          {money(d.pnl)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+
+            <div>
+              <div className="mb-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                {pnlDrivers.yesterday_date
+                  ? `Yesterday (${pnlDrivers.yesterday_date}, estimated)`
+                  : "Yesterday (estimated)"}
+              </div>
+              {pnlDrivers.yesterday.length === 0 ? (
+                <p className="text-[12px]" style={{ color: "var(--text-muted)" }}>No positions.</p>
+              ) : (
+                <table className="w-full text-[12px]">
+                  <tbody className="tabular">
+                    {pnlDrivers.yesterday.map((d) => (
+                      <tr key={d.symbol} className="border-t" style={{ borderColor: "var(--gridline)" }}>
+                        <td className="py-1">
+                          {d.symbol}
+                          {pnlDrivers.positions_changed_since.includes(d.symbol) && (
+                            <span title="Position size changed since the day before yesterday — this estimate may not reflect the size actually held." style={{ color: "var(--status-warning)" }}> *</span>
+                          )}
+                        </td>
+                        <td
+                          className="py-1 text-right"
+                          style={{ color: d.pnl > 0 ? "var(--status-good)" : d.pnl < 0 ? "var(--status-critical)" : "var(--text-primary)" }}
+                        >
+                          {money(d.pnl)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </div>
+        )}
+        <p className="mt-3 text-[11px]" style={{ color: "var(--text-muted)" }}>
+          Today is IBKR&apos;s own live per-position P&L. Yesterday is an estimate — today&apos;s
+          position sizes times {pnlDrivers?.day_before_date ?? "the prior session"}&apos;s to{" "}
+          {pnlDrivers?.yesterday_date ?? "yesterday"}&apos;s price move, not a broker figure; a *
+          marks symbols the blotter shows a trade for in that window, where the estimate may not
+          match the size actually held that day.
+        </p>
       </div>
 
       <div className="panel mb-4 p-4">
@@ -562,6 +746,16 @@ export default function LiveTradingPage() {
             Ex-Post Performance vs {performanceBenchmark} (realized — what actually happened)
           </div>
           <div className="flex items-center gap-2">
+            <label className="flex items-center gap-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
+              Since
+              <input
+                className="input"
+                type="date"
+                style={{ width: 130 }}
+                value={performanceStartDate}
+                onChange={(e) => setPerformanceStartDate(e.target.value)}
+              />
+            </label>
             <input
               className="input"
               style={{ width: 90 }}
@@ -571,7 +765,7 @@ export default function LiveTradingPage() {
             <button
               onClick={() => {
                 setPerformanceLoading(true);
-                refreshPerformance(performanceBenchmark);
+                refreshPerformance(performanceBenchmark, performanceStartDate);
               }}
               disabled={performanceLoading}
               className="text-[11px]"
@@ -593,8 +787,19 @@ export default function LiveTradingPage() {
             <p className="mb-3 text-[11px]" style={{ color: "var(--text-muted)" }}>
               Tracking since {performance.tracking_since} ({performance.n_days} day{performance.n_days === 1 ? "" : "s"} of
               NAV history recorded — this account has no history from before tracking began, so longer-window figures will
-              only become meaningful over time).
+              only become meaningful over time). Use &quot;Since&quot; above to narrow the window without losing the
+              underlying history.
             </p>
+            {performance.series.length > 0 && (
+              <div className="mb-4">
+                <PerformanceChart
+                  data={performance.series}
+                  portfolioLabel="Account"
+                  benchmarkLabel={performanceBenchmark}
+                  markerDates={Array.from(new Set(blotter.map((e) => e.timestamp.slice(0, 10))))}
+                />
+              </div>
+            )}
             <div className="grid grid-cols-4 gap-4">
               <StatTile label="Sharpe" value={performance.metrics.sharpe?.toFixed(2) ?? "—"} />
               <StatTile label="Sortino" value={performance.metrics.sortino?.toFixed(2) ?? "—"} />
@@ -915,14 +1120,25 @@ export default function LiveTradingPage() {
       <div className="panel mt-4 p-4">
         <div className="mb-2 flex items-center justify-between">
           <div className="panel-label">Trade Blotter (audit trail)</div>
-          <button onClick={refreshBlotter} className="text-[11px]" style={{ color: "var(--series-1)" }}>
-            Refresh
-          </button>
+          <div className="flex items-center gap-3">
+            <a
+              href={`${API_BASE}/live/blotter/export`}
+              className="text-[11px]"
+              style={{ color: "var(--series-1)" }}
+            >
+              Download CSV
+            </a>
+            <button onClick={refreshBlotter} className="text-[11px]" style={{ color: "var(--series-1)" }}>
+              Refresh
+            </button>
+          </div>
         </div>
         <p className="mb-2 text-[11px]" style={{ color: "var(--text-muted)" }}>
           Every live rebalance actually submitted, most recent first — read-only, durable
-          regardless of what IBKR&apos;s own account history shows. Preview calls never appear
-          here since nothing was placed.
+          regardless of what IBKR&apos;s own account history shows (IB Gateway only retains
+          order/execution history for its current session — restart the Gateway and that side
+          resets, but this log doesn&apos;t). Preview calls never appear here since nothing was
+          placed.
         </p>
         {blotter.length === 0 ? (
           <p className="text-[12px]" style={{ color: "var(--text-muted)" }}>No submissions recorded yet.</p>

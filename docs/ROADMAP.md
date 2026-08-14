@@ -568,4 +568,57 @@ write tools + validation/lock guards). Ruff clean on all touched files.
   Verified browser-equivalent end-to-end: POST `/api/backtest/run/start` → poll
   `/api/backtest/run/{id}` → `ok:true` with full series on real cached data.
 
+### Live account detail, P&L drivers, blotter CSV export + sync crash fix — done (2026-08-14)
+- **Richer `/live/account` response**: `AccountResponse`/`PositionOut` now carry per-position
+  `market_price`/`market_value`/`average_cost`/`unrealized_pnl`/`realized_pnl` (from
+  `IB.portfolio()`, new `PositionDetail` in `ibkr_client.py`) plus account-level
+  `daily_pnl`/`unrealized_pnl`/`realized_pnl` (IBKR's own `reqPnL` push subscription) and
+  `accrued_cash` (`AccountSummary`'s combined interest+dividend accrual) — the `/live` page's
+  positions table and account tiles use these instead of qty-only rows.
+- **`GET /live/pnl-drivers`** (`live/pnl_drivers.py`, new): per-position breakdown of what moved
+  the book — today from IBKR's own real `reqPnLSingle` per position, yesterday reconstructed as
+  today's position size × the prior session's close-to-close move (Norgate, not a broker figure),
+  with `positions_changed_since` flagging held symbols the blotter shows a trade for in that
+  window so the UI can mark those estimates unreliable instead of presenting them as exact.
+- **`GET /live/blotter/export`**: full trade blotter as a downloadable CSV, one row per trade.
+  `BlotterTrade` also gained `estimated_commission`/`estimated_slippage`/`estimated_cost`/
+  `commission_source` (already computed at submission time, just not persisted before), and
+  `GET /live/blotter` now returns `total_estimated_cost` summed across the whole log.
+- **`GET /live/ex-post-performance?start_date=`**: narrows the tracking window without discarding
+  earlier history from the log (`PerformanceChart`'s "Since" control).
+- **`PerformanceChart`**: rebalance-date markers (`createSeriesMarkers`, arrow-up on the
+  portfolio line) so a move on the chart can be traced back to what caused it.
+- **Two live-order correctness fixes**, both confirmed the hard way (crashed deep inside
+  `ib_async` with an unhelpful error rather than failing cleanly):
+  1. `IBKRClient.qualify` now sends a share-class ticker as `"BRK B"` not `"BRK.B"` — IBKR's
+     contract API uses a space, not Norgate's dot convention; the dotted form silently qualified
+     to an unresolved contract that crashed order placement instead of raising.
+  2. `compute_live_target_weights` now drops Norgate's point-in-time delisted-symbol shells
+     (`SYMBOL-YYYYMM`, e.g. `EA-202608`) from a live rebalance signal — valid for a backtest
+     walking historical membership, never a tradable IBKR contract.
+- **MCP broker-call fix** (`app/mcp/_broker_thread.py`, new): MCP tool calls that touch the
+  broker (`preview_rebalance`, `cancel_all_orders`, `get_live_account`) now run on a dedicated
+  `ThreadPoolExecutor` worker instead of the calling thread. The MCP transport (stdio/HTTP)
+  drives tool calls from a thread that already has a running asyncio event loop; `ib_async`'s
+  `IB.connect()` does a nested `run_until_complete` internally, which raises `RuntimeError: This
+  event loop is already running` on that thread specifically (the plain FastAPI REST route was
+  never affected — its sync-route threadpool has no event loop of its own).
+- **`CompositeFeed.get_eod_bars_bulk`** now catches `NorgateUnavailableError` per-symbol on the
+  fallback leg instead of letting one unreachable/delisted straggler abort the whole bulk fetch.
+- **`core/config.py`**: `Settings` now resolves `.env` as an absolute path
+  (`backend/../.env`, i.e. the project root) instead of a `cwd`-relative one — the relative form
+  broke depending on where the process was launched from.
+- **Real production bug found and fixed**: `scripts/sync_norgate_cache.py`'s daily auto-sync was
+  crashing partway through every run (`RuntimeError: dictionary changed size during iteration`)
+  — a worker-thread/main-thread race on the shared manifest dict — which was also the reason the
+  `/live` NAV chart looked flat (the benchmark's cached price silently stopped advancing at the
+  crash point, dropping every later day from the ex-post-performance series). Full root cause,
+  fix, and the still-open NAV-snapshot-coverage gap it surfaced are written up in
+  [ENGINE_ISSUES.md §13](ENGINE_ISSUES.md). New regression test:
+  `tests/test_sync_norgate_cache.py::test_sync_prices_parallel_does_not_race_on_manifest`.
+- Rebuilt and restarted the `backend` Docker image to ship the sync fix, then ran a full manual
+  sync against the live container to confirm: `last_sync_ok: true`, cache current through
+  2026-08-14, `SPY` (and the rest of the manifest) no longer stuck on a stale date, and the NAV
+  chart plotting the account's actual recent move instead of stopping short.
+
 See [FUTURE_IDEAS.md](FUTURE_IDEAS.md) for what's still deferred and why.

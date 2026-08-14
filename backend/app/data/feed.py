@@ -90,14 +90,29 @@ class CompositeFeed:
 
     def get_eod_bars_bulk(self, symbols: list[str], start: date, end: date) -> dict[str, pd.DataFrame]:
         """Bulk path: ask `primary` for everything it has in one shot, then fill in any
-        symbols it came back without (cache miss) one at a time from `fallback`."""
+        symbols it came back without (cache miss) one at a time from `fallback`.
+
+        A single stale/delisted symbol with an empty cached row (common in a point-in-time
+        index roster -- a name that left the index years ago) shouldn't take down a fetch for
+        the other few hundred symbols just because the live fallback happens to be unreachable
+        right now. `NorgateUnavailableError` specifically (not a bare `except Exception`, which
+        would also hide real bugs) is caught per-symbol and left as the empty frame `primary`
+        already returned -- the same "no data for this one" shape callers already handle
+        (`BacktestEngine` simply sees a short/empty history for that symbol and skips it in
+        `on_rebalance`), instead of the whole multi-hundred-name backtest/live-preview erroring
+        out over one straggler."""
+        from app.data.norgate_feed import NorgateUnavailableError
+
         symbols = [validate_symbol(s) for s in symbols]
         primary_bulk = get_eod_bars_bulk(self.primary, symbols, start, end)
         missing = [s for s in symbols if s not in primary_bulk or primary_bulk[s].empty]
         if not missing:
             return primary_bulk
         for s in missing:
-            primary_bulk[s] = self.fallback.get_eod_bars(s, start, end)
+            try:
+                primary_bulk[s] = self.fallback.get_eod_bars(s, start, end)
+            except NorgateUnavailableError:
+                primary_bulk[s] = primary_bulk.get(s, pd.DataFrame())
         return primary_bulk
 
     def get_constituents_frame(self, index_symbol: str) -> pd.DataFrame | None:

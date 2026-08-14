@@ -152,32 +152,35 @@ def sync_symbol_price(
     symbol: str,
     end: date,
     lookback_days: int,
-    manifest: dict,
     force_full: bool,
     existing_by_symbol: dict[str, pd.DataFrame],
-) -> tuple[str, pd.DataFrame | None]:
-    """Returns (status, combined_dataframe_or_None) -- status is one of 'new', 'updated',
-    'up-to-date', 'no-data', 'error'. Does NOT write to disk itself (unlike the old per-symbol
-    version) -- `sync_prices` collects every symbol's result and writes the whole consolidated
-    cache once at the end, see its docstring for why."""
+) -> tuple[str, pd.DataFrame | None, dict | None]:
+    """Returns (status, combined_dataframe_or_None, manifest_entry_or_None) -- status is one of
+    'new', 'updated', 'up-to-date', 'no-data', 'error'. Does NOT write to disk itself (unlike the
+    old per-symbol version) -- `sync_prices` collects every symbol's result and writes the whole
+    consolidated cache once at the end, see its docstring for why. Does NOT mutate `manifest`
+    either, for the same reason `sync_classifications` doesn't: this runs on a worker thread
+    (see `sync_prices`'s ThreadPoolExecutor), and mutating a shared dict from multiple threads
+    while the main thread concurrently `json.dumps`s it for a progress checkpoint (`record` ->
+    `save_manifest`) raises "dictionary changed size during iteration". The caller applies the
+    returned entry to `manifest` from the main thread instead."""
     existing = None if force_full else _load_existing_price(symbol, existing_by_symbol)
 
     if existing is not None and not existing.empty:
         cached_last = existing.index.max().date()
         start = (pd.Timestamp(cached_last) - pd.Timedelta(days=lookback_days)).date()
         if start > end:
-            return "up-to-date", existing
+            return "up-to-date", existing, None
     else:
         start = date.fromisoformat(DEFAULT_START)
 
     try:
         fresh = feed.get_eod_bars(symbol, start, end)
     except Exception as exc:  # noqa: BLE001 - record and move on, one bad symbol shouldn't abort the run
-        manifest["prices"].setdefault(symbol, {})["last_error"] = str(exc)
-        return "error", None
+        return "error", None, {"last_error": str(exc)}
 
     if fresh.empty and existing is None:
-        return "no-data", None
+        return "no-data", None, None
 
     if existing is not None and not fresh.empty:
         combined = pd.concat([existing, fresh])
@@ -185,13 +188,13 @@ def sync_symbol_price(
     else:
         combined = fresh if existing is None else existing
 
-    manifest["prices"][symbol] = {
+    manifest_entry = {
         "first_date": str(combined.index.min().date()),
         "last_date": str(combined.index.max().date()),
         "rows": int(len(combined)),
         "synced_at": datetime.now(timezone.utc).isoformat(),
     }
-    return ("new" if existing is None else "updated"), combined
+    return ("new" if existing is None else "updated"), combined, manifest_entry
 
 
 def sync_membership_incremental(
@@ -350,15 +353,22 @@ def sync_prices(
     # final write never drops a symbol this run didn't touch.
     updated_by_symbol: dict[str, pd.DataFrame] = dict(existing_by_symbol)
 
-    def work(symbol: str) -> tuple[str, str, pd.DataFrame | None]:
-        status, combined = sync_symbol_price(
-            feed, symbol, end, lookback_days, manifest, force_full, existing_by_symbol
+    def work(symbol: str) -> tuple[str, str, pd.DataFrame | None, dict | None]:
+        status, combined, manifest_entry = sync_symbol_price(
+            feed, symbol, end, lookback_days, force_full, existing_by_symbol
         )
-        return symbol, status, combined
+        return symbol, status, combined, manifest_entry
 
-    def record(i: int, symbol: str, status: str, combined: pd.DataFrame | None) -> None:
+    def record(
+        i: int, symbol: str, status: str, combined: pd.DataFrame | None, manifest_entry: dict | None
+    ) -> None:
         if combined is not None:
             updated_by_symbol[symbol] = combined
+        if manifest_entry is not None:
+            if status == "error":
+                manifest["prices"].setdefault(symbol, {})["last_error"] = manifest_entry["last_error"]
+            else:
+                manifest["prices"][symbol] = manifest_entry
         counts[status] = counts.get(status, 0) + 1
         if progress_every and i % progress_every == 0:
             print(f"  ...{i}/{len(symbols)} ({counts})")
@@ -369,12 +379,12 @@ def sync_prices(
         with ThreadPoolExecutor(max_workers=parallel) as pool:
             futures = {pool.submit(work, s): s for s in symbols}
             for i, future in enumerate(as_completed(futures), start=1):
-                symbol, status, combined = future.result()
-                record(i, symbol, status, combined)
+                symbol, status, combined, manifest_entry = future.result()
+                record(i, symbol, status, combined, manifest_entry)
     else:
         for i, symbol in enumerate(symbols, start=1):
-            _, status, combined = work(symbol)
-            record(i, symbol, status, combined)
+            _, status, combined, manifest_entry = work(symbol)
+            record(i, symbol, status, combined, manifest_entry)
 
     print(f"  writing consolidated cache ({len(updated_by_symbol)} symbols)...")
     write_prices_consolidated(updated_by_symbol)

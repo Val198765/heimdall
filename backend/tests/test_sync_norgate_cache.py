@@ -4,7 +4,9 @@ package (backend/scripts has no __init__.py, matching how it's run: `python
 scripts/sync_norgate_cache.py`), so imported via an explicit sys.path insert, same as the
 script itself is invoked outside the `app` package."""
 
+import random
 import sys
+import time
 from datetime import date
 from pathlib import Path
 
@@ -136,8 +138,47 @@ def test_sync_symbol_price_error_does_not_lose_existing_data():
             raise RuntimeError("simulated Norgate error")
 
     existing = {"AAA": _bars(5, "2024-01-01", 1)}
-    status, combined = sync_mod.sync_symbol_price(
-        ErrorFeed(), "AAA", date(2024, 6, 1), 5, {"prices": {}}, False, existing
+    status, combined, manifest_entry = sync_mod.sync_symbol_price(
+        ErrorFeed(), "AAA", date(2024, 6, 1), 5, False, existing
     )
     assert status == "error"
     assert combined is None  # caller keeps the previous value; nothing is lost
+    assert manifest_entry == {"last_error": "simulated Norgate error"}
+
+
+class SlowFakeNorgateFeed:
+    """Like FakeNorgateFeed but sleeps a random tiny amount per call -- widens the window for
+    worker threads to interleave, so a regression here (manifest mutated off the main thread
+    again) reliably reproduces the "dictionary changed size during iteration" crash instead of
+    only failing intermittently."""
+
+    def __init__(self, frames: dict[str, pd.DataFrame]):
+        self.frames = frames
+
+    def get_eod_bars(self, symbol: str, start: date, end: date) -> pd.DataFrame:
+        time.sleep(random.uniform(0, 0.005))
+        df = self.frames.get(symbol, pd.DataFrame())
+        return df.loc[str(start) : str(end)] if not df.empty else df
+
+
+def test_sync_prices_parallel_does_not_race_on_manifest(monkeypatch):
+    """Regression test for the bug fixed alongside this test: sync_symbol_price used to write
+    manifest["prices"][symbol] directly from worker threads while the main thread concurrently
+    ran json.dumps(manifest) inside save_manifest's periodic progress checkpoint (record() ->
+    save_manifest()), which raises "RuntimeError: dictionary changed size during iteration" under
+    real load (crashed a real sync at ~4,400/16,015 symbols in production). sync_symbol_price now
+    returns its manifest entry instead of mutating manifest itself, so only the main thread
+    (record(), in sync_prices's as_completed loop) ever touches it -- this drives many symbols
+    through a real thread pool with frequent save_manifest checkpoints to prove that holds."""
+    symbols = [f"SYM{i}" for i in range(200)]
+    feed = SlowFakeNorgateFeed({s: _bars(5, "2024-01-01", i) for i, s in enumerate(symbols)})
+    monkeypatch.setattr(sync_mod, "NorgateFeed", lambda: feed)
+    manifest = {"prices": {}}
+
+    sync_mod.sync_prices(
+        symbols, date(2024, 12, 31), lookback_days=5, force_full=False,
+        manifest=manifest, progress_every=5, parallel=16,
+    )
+
+    assert set(manifest["prices"]) == set(symbols)
+    assert all(entry["rows"] == 5 for entry in manifest["prices"].values())

@@ -45,6 +45,13 @@ class BlotterTrade(BaseModel):
     order_status: str | None = None
     filled: float | None = None
     avg_fill_price: float | None = None
+    # Cost decomposition at submission time (see `live/rebalance.py`'s TradeInstruction) -- the
+    # estimate used to size/gate the order, not a post-fact reconciliation against the actual
+    # fill (IBKR's own commission report isn't pulled back into the blotter).
+    estimated_commission: float = 0.0
+    estimated_slippage: float = 0.0
+    estimated_cost: float = 0.0
+    commission_source: str = ""
 
 
 class BlotterEntry(BaseModel):

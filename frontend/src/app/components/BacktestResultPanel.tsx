@@ -584,8 +584,8 @@ export function BacktestResultPanel({
             <span style={{ color: emptyDayShare > 0.2 ? "var(--status-critical)" : "var(--text-muted)" }}>
               · {diag.empty_weight_days} of {result.series.length} rebalance days returned empty
               weights (insufficient history that day — often means the window starts before
-              enough cached price history exists for the signal&apos;s lookback; see Settings &gt;
-              Data Cache Coverage for the earliest cached bar)
+              enough live Norgate price history exists for the signal&apos;s lookback; try an earlier
+              start date or a larger WARMUP_DAYS / lookback)
             </span>
           )}
         </div>
@@ -756,7 +756,7 @@ export function BacktestResultPanel({
           </div>
           <p className="mt-2 text-[11px]" style={{ color: "var(--text-muted)" }}>
             Requires an index universe (not a fixed symbol list) and a synced GICS classification
-            cache (<code className="tabular">scripts/sync_norgate_cache.py --sync-classifications</code>).
+            live Norgate classification lookup when available.
             Benchmark weights are equal-weighted across the index&apos;s point-in-time constituents —
             Norgate&apos;s membership data doesn&apos;t disclose actual cap weights.
           </p>

@@ -65,6 +65,7 @@ export function NavShell({ children }: { children: React.ReactNode }) {
   // Guarded for static prerendering: client components are also rendered on the server
   // (`next build` prerenders /_not-found and the shell), where `window` does not exist.
   const [nduStarting, setNduStarting] = useState(false);
+  const [nduMessage, setNduMessage] = useState<string | null>(null);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(() => {
     // Default OFF: the auto-refresh polls /data-status and /live/account every 20s, which is
     // chatty for the IBKR client --
@@ -94,11 +95,16 @@ export function NavShell({ children }: { children: React.ReactNode }) {
 
   const startNdu = useCallback(async () => {
     setNduStarting(true);
+    setNduMessage(null);
     try {
-      await apiPost<{ ok: boolean }>("/data-status/ndu/start", {});
+      const res = await apiPost<{ ok: boolean; connected: boolean; message: string }>(
+        "/data-status/ndu/start",
+        {},
+      );
+      if (!res.ok) setNduMessage(res.message);
       await refreshConnections();
-    } catch {
-      // Ignore -- the status dot will stay red and the button can be retried.
+    } catch (e) {
+      setNduMessage(`Backend error: ${String(e)} — is the API running on :8010?`);
     } finally {
       setNduStarting(false);
     }
@@ -191,6 +197,11 @@ export function NavShell({ children }: { children: React.ReactNode }) {
               >
                 {nduStarting ? "Starting NDU…" : "Start NDU"}
               </button>
+            )}
+            {nduMessage && (
+              <span className="max-w-72 truncate text-[10.5px]" style={{ color: "var(--status-critical)" }} title={nduMessage}>
+                {nduMessage}
+              </span>
             )}
             <StatusDot label="IB GATEWAY" ok={conn.ibkr} detail={conn.ibkr ? conn.ibkrAccountId : null} />
             <button

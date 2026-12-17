@@ -91,6 +91,9 @@ export default function SettingsPage() {
   const [nduStarting, setNduStarting] = useState(false);
   const [policyRateText, setPolicyRateText] = useState("");
   const [fxSymbolsText, setFxSymbolsText] = useState("");
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
+  const [nduMessage, setNduMessage] = useState<string | null>(null);
 
   const refreshNdu = () => {
     apiGet<NduStatus>("/data-status/ndu").then(setNdu).catch(() => setNdu(null));
@@ -102,12 +105,26 @@ export default function SettingsPage() {
         setSettings(s);
         setPolicyRateText(formatSymbolMap(s.policy_rate_symbols ?? {}));
         setFxSymbolsText(formatSymbolMap(s.fx_symbols ?? {}));
+        setLoadError(null);
       })
-      .catch(() => setStatus("error"));
+      .catch((e) => {
+        setLoadError(String(e));
+        setStatus("error");
+      });
     apiGet<NduStatus>("/data-status/ndu").then(setNdu).catch(() => setNdu(null));
-  }, []);
+  }, [reloadKey]);
 
   if (!settings) {
+    if (loadError) {
+      return (
+        <div className="panel p-4 text-[12px]" style={{ color: "var(--status-critical)" }}>
+          <div>Could not load settings from the backend: {loadError}</div>
+          <button className="btn-primary mt-3" onClick={() => setReloadKey((k) => k + 1)}>
+            Retry
+          </button>
+        </div>
+      );
+    }
     return <p style={{ color: "var(--text-muted)" }}>Loading settings…</p>;
   }
 
@@ -136,9 +153,13 @@ export default function SettingsPage() {
 
   const startNdu = async () => {
     setNduStarting(true);
+    setNduMessage(null);
     try {
-      await apiPost("/data-status/ndu/start", {});
+      const res = await apiPost<{ ok: boolean; message: string }>("/data-status/ndu/start", {});
+      setNduMessage(res.ok ? null : res.message);
       refreshNdu();
+    } catch (e) {
+      setNduMessage(`Backend error: ${String(e)}`);
     } finally {
       setNduStarting(false);
     }
@@ -183,7 +204,10 @@ export default function SettingsPage() {
               )}
             </div>
           </div>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {nduMessage && (
+              <span className="text-[11px]" style={{ color: "var(--status-critical)" }}>{nduMessage}</span>
+            )}
             <button className="rounded px-2 py-1 text-[11px]" style={{ background: "var(--panel-raised)" }} onClick={refreshNdu}>
               Refresh
             </button>

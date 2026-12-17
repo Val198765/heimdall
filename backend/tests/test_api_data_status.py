@@ -1,6 +1,5 @@
 from fastapi.testclient import TestClient
 
-from app.core import auto_sync  # noqa: F401 (module kept for reference)
 from app.data import norgate_feed
 
 

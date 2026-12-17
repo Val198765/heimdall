@@ -28,9 +28,9 @@ exposing a local HTTP API on `localhost:38889/api/v1/`.
   endpoint. "Bulk" means issuing concurrent per-symbol requests into memory via a bounded
   thread pool (`NorgateLiveSource.load_bars_bulk`, default 8 workers). The NDU is a localhost
   service, so concurrency is cheap; the result is discarded at the end of the run.
-- **No persistent market-data cache**: the new path (`app/data/norgate_live_source.py`) never
-  writes prices/membership/metadata to disk. The legacy Parquet cache and auto-sync are for
-  the old research engine only and are disabled by default (`HEIMDALL_AUTO_SYNC_ENABLED=false`).
+- **No local market-data store**: `app/data/norgate_live_source.py` and
+  `app/data/norgate_live_feed.py` never write prices/membership/metadata to disk. There is no
+  Parquet/DuckDB cache or auto-sync in the application; the old cache data was removed.
 - **Raw vs adjusted prices**: `price_timeseries` accepts `StockPriceAdjustmentType.NONE`
   (raw/unadjusted), `CAPITAL` (splits/capital reconstructions only), `CAPITALSPECIAL`, and
   `TOTALRETURN`. Raw columns include Open/High/Low/Close/Volume/Turnover, plus `Unadjusted

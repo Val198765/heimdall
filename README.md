@@ -247,13 +247,11 @@ npx tsc --noEmit                             # typecheck
 
 See [docs/ROADMAP.md](docs/ROADMAP.md) for the full history of what's shipped and
 [docs/ENGINE_ISSUES.md](docs/ENGINE_ISSUES.md) / [docs/FUTURE_IDEAS.md](docs/FUTURE_IDEAS.md) for
-open work. As of 2026-08-08, the audit's Phase E performance pass is done (see
-[docs/AUDIT_PLAN.md](docs/AUDIT_PLAN.md)), the MCP server ships with all three phases —
-read-only tools, write tools (`HEIMDALL_MCP_ENABLE_WRITE_TOOLS`, append-only audit log), and
-live gating (`HEIMDALL_MCP_ENABLE_LIVE_TOOLS`, two-step rebalance confirmation) — with a global
-background-job concurrency cap, and the Phase F path-traversal guards + auto-sync filesystem
-lock are closed. What remains open: rate limiting (Phase F — deliberately deferred while
-localhost-only), plus:
+open work. The MCP server ships with read/write/live-gating phases and the legacy audit/performance work
+is documented in [docs/ROADMAP.md](docs/ROADMAP.md). Current priorities are a hard-sandboxed
+strategy execution worker, IBKR broker-vs-ledger reconciliation, and further accounting
+realism (short equity collateral/margin, fuller corporate actions). Local market data caching
+has been removed from the application.
 
 - **Full process isolation for strategy code** — the execution-timeout work above bounds *slow*
   code (a wall-clock deadline between rebalance days, plus a background-job runtime limit), but
@@ -261,9 +259,7 @@ localhost-only), plus:
   loop). That needs subprocess-based execution with a real OS-level kill signal — a bigger
   architectural change, only worth it if this is ever exposed beyond a single trusted operator
   (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#strategy-code-execution-trust-model)).
-- **A GICS fundamental factor model** as a v2 beyond the PCA statistical factor model, if PCA's
-  purely statistical decomposition proves insufficient in practice (see
-  [docs/FUTURE_IDEAS.md](docs/FUTURE_IDEAS.md) #5).
+
 
 ## Disclaimer
 

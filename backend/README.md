@@ -14,9 +14,11 @@ python -m venv .venv
 
 Interactive API docs: `http://localhost:8000/docs`.
 
-Real Norgate data (rather than the local Parquet cache) requires the
-[Norgate Data Updater](https://norgatedata.com/) running locally — Windows only. Everything
-else (the API server, the engine, the cache) runs anywhere Python 3.12 runs.
+Real Norgate data requires the [Norgate Data Updater](https://norgatedata.com/) running
+locally — Windows only. Everything else (the API server, the engine, accounting, tests) runs
+anywhere Python 3.12 runs, including the Linux Docker containers (they reach the host NDU at
+`host.docker.internal:38889`). Market data is fetched per run into memory; there is no
+persistent local market-data database or cache.
 
 ## Optional: live paper trading (Interactive Brokers)
 
@@ -56,8 +58,9 @@ ports (`4001`/`7496`) even if misconfigured.
 
 ```
 app/
-  data/       # DataFeed protocol + adapters (see docs/ARCHITECTURE.md for the acquisition/
-              #   consumption split): NorgateFeed, DuckDBFeed, CompositeFeed
+  data/       # Live per-run Norgate source (norgate_live_source.py) + legacy DataFeed adapters
+  accounting/ # Ledger double-entry engine, simulator (shorts, 102% collateral, parked cash,
+              #   futures rolls), execution, run_store (persisted runs), reporting/exporters
   engine/     # Strategy protocol, BacktestEngine (timing + cost/NAV walk), strategy code
               #   runner, sleeves.py (multi-sleeve blending)
   analytics/  # ex_post (realized metrics), ex_ante (Ledoit-Wolf shrinkage covariance +
@@ -72,8 +75,6 @@ app/
   core/       # App config, engine settings persistence, strategy/portfolio library
               #   persistence, trade blotter store
 scripts/
-  sync_norgate_cache.py         # ETL: Norgate -> Parquet cache (run on Windows, once per close)
-  sync_risk_free_rates.py       # ETL: Norgate %3MTCM -> risk-free rate Parquet cache (one-time backfill)
   test_norgate_pull.py          # manual smoke test: pull real EOD bars
   test_norgate_constituents.py  # manual smoke test: pull real index membership
 tests/        # pytest suite — all synthetic data, no live Norgate connection required
@@ -86,9 +87,8 @@ tests/        # pytest suite — all synthetic data, no live Norgate connection 
 .venv/Scripts/python -m ruff check .
 ```
 
-The test suite never touches live Norgate or the Parquet cache — every test constructs a
-`FakeFeed` with deterministic synthetic data, so it runs identically on any machine,
-including CI without a Norgate license.
+The test suite never touches live Norgate or the network — every test constructs synthetic
+data/fake feeds, so it runs identically on any machine, including CI without a Norgate license.
 
 To manually verify against **real** Norgate data (requires NDU running):
 
@@ -97,35 +97,18 @@ To manually verify against **real** Norgate data (requires NDU running):
 .venv/Scripts/python scripts/test_norgate_constituents.py
 ```
 
-## Syncing the Norgate cache
+## Market data & persistence
 
-```bash
-.venv/Scripts/python scripts/sync_norgate_cache.py \
-  --symbols SPY AAPL MSFT \
-  --watchlist "Dow Jones Industrial Average Current & Past" \
-  --index "Dow Jones Industrial Average" \
-  --start 1990-01-01
-```
+There is no Norgate cache or auto-sync loop in the active application. The accounting engine
+(`app/data/norgate_live_source.py`) fetches bars, metadata, membership, FX, rates and futures
+contracts per run in parallel into memory and discards them afterwards. Persisted state under
+`backend/data/` is application-owned only: settings, strategies/portfolios/notebooks JSON,
+blotter/pending actions, and SQLite databases for the ledger (`accounting.sqlite`) and run
+artifacts (`accounting_runs.sqlite`: trades, daily holdings/cash, events, ledger postings,
+metrics). Raw vendor history is never stored.
 
-Writes to `backend/data/cache/prices_all.parquet` (one consolidated file, all symbols — see
-[docs/DATA.md](../docs/DATA.md) for why), `backend/data/cache/membership/{index}.parquet`,
-`backend/data/cache/classifications/` (GICS sector/industry, via `--sync-classifications`), and
-`backend/data/cache/rates/risk_free_rate_daily.parquet` (via the separate
-`scripts/sync_risk_free_rates.py`). All gitignored — machine-local runtime state, not source —
-except a `.gitkeep` so `backend/data/cache/` exists in a fresh clone even before anything is
-synced.
-
-**There is no persistent `.duckdb` database file anywhere.** `DuckDBFeed`
-([timeseries_db.py](app/data/timeseries_db.py)) opens an **in-memory** DuckDB connection
-(`duckdb.connect()`, no path argument) and queries the Parquet files above directly via SQL
-(`read_parquet(...)`) — DuckDB here is a fast bulk-read query engine over Parquet, not a
-database you'd back up or inspect as a `.db` file. The Parquet files themselves are the entire
-persistent cache; delete `backend/data/cache/` and the next request just re-syncs (or falls back
-to live Norgate) with nothing lost beyond re-fetch time.
-
-Every API route reads through `data/default_feed.py`'s `CompositeFeed`, which tries this cache
-first and falls back to live Norgate on a miss — so syncing is an optional speed/portability
-optimization, not a prerequisite for the backend to work.
+Legacy research modules/scripts from the old Parquet cache path may remain in the tree, but no
+active route depends on them.
 
 ## Adding a dependency
 

@@ -300,8 +300,12 @@ def _finalize_run(result, *, kind: str, request, request_dict: dict) -> Accounti
                 request=request_dict,
                 settings=load_settings().model_dump(),
             )
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - don't fail the backtest on persistence issues
             payload.run_id = None
+            payload.diagnostics = {
+                **payload.diagnostics,
+                "run_save_error": safe_error_message(exc, "save_run"),
+            }
     return payload
 
 

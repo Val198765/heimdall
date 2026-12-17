@@ -29,7 +29,7 @@ accounting ledger are stored locally. See [docs/ACCOUNTING.md](docs/ACCOUNTING.m
 ## Quickstart
 
 Prerequisites: Python 3.12+, Node 22+, and the [Norgate Data Updater](https://norgatedata.com/)
-running locally (Windows only — see [Data & the Norgate cache](#data--the-norgate-cache)). A
+running locally (Windows only — see [Data & Norgate](#data--norgate-no-local-market-data-cache)). A
 Norgate Data subscription is required for real price/index data — see that section for what
 runs without one.
 
@@ -55,8 +55,16 @@ containers, no host venv/node/Gateway needed):
 
 ```bash
 cp .env.example .env        # optional: IBKR credentials for the containerized Gateway
-docker compose up --build   # backend on :8000, UI on :3000, Gateway console on :6080
+docker compose up --build -d   # backend :8000, UI :3000, IB Gateway (paper), noVNC :6080
+# Windows shortcut (starts the host NDU supervisor first):
+#   powershell -ExecutionPolicy Bypass -File scripts\setup\docker_up.ps1
 ```
+
+Start Docker Desktop before launching. `scripts/setup/docker_up.ps1` also starts the Windows
+host NDU supervisor (`scripts/setup/ndu_supervisor.py`, `:38890`) so the **Start NDU** button
+can launch the Windows-only Norgate Data Updater from inside the containers. To copy existing
+app-owned state from a native `backend/data` install into the Docker volume, run
+`scripts/setup/migrate_native_data.ps1`.
 
 `/app/data` (settings, saved strategies/portfolios, the accounting SQLite ledger, the blotter)
 lives in a **native Docker volume**, not a host bind mount — every read/write stays inside the
@@ -109,11 +117,11 @@ Details, port map, and caveats (trusted IPs, read-only 2FA) are in
 |---|---|---|
 | Overview | `/` | Dashboard: AUM/exposure/revolver header stats, gross-vs-net-vs-benchmark chart, cost waterfall, NAV/financing chart, net-of-cost analytics, saved strategies |
 | Research Lab | `/research` | Norgate symbol/index search, manual data explorer (price chart, stats, recent bars, dividends/splits), point-in-time index inclusions with additions/removals, and a Jupyter-style Python notebook (`pd`/`np`, live `data.bars()`/`data.index_members()`/`plot()`, saved notebooks) |
-| Strategy Console | `/strategies` | Minimal code + universe + dates; runs the ledger-backed whole-share backtest (accounting engine) and saves strategies to the library. Execution/cash/leverage settings come from Settings. See [docs/WRITING_STRATEGIES.md](docs/WRITING_STRATEGIES.md) |
+| Strategy Console | `/strategies` | Minimal code + universe + dates; runs the ledger-backed whole-share backtest (accounting engine), saves strategies to the library, and can reload past runs. Result tabs show daily holdings, events, full debit/credit ledger and trades, with CSV-zip / Excel / PDF fact-sheet exports. Execution/cash/leverage/short/roll settings come from Settings. See [docs/WRITING_STRATEGIES.md](docs/WRITING_STRATEGIES.md) |
 | Portfolio Builder | `/portfolio` | Mix saved strategy sleeves with allocation dials; blends signals and runs one ledger-backed whole-share portfolio simulation |
 | Risk & Optimization | `/risk` | Optimize sleeve allocations from ledger-backed sleeve returns (risk aversion or target tracking error), then re-simulate the blend |
 | Live Trading | `/live` | Connect to an IBKR paper account, see current holdings vs. target weights, and place holdings-aware rebalancing orders through the same strategy/portfolio code path used in backtests |
-| Settings | `/settings` | The single place for all defaults: base currency/AUM/rebalance, cash floor & leverage, execution/filters, cash/FX/financing, delisting handling, NDU status/start |
+| Settings | `/settings` | The single place for all defaults: base currency/AUM/rebalance, cash floor & leverage, execution/filters, cash/FX/financing, shorting (collateral ratio, borrow bps), cash-parking sweep, futures roll offset/days, delisting handling, NDU status/start |
 | Accounting / Ledger | `/api/accounting` | Ledger-backed backtest (`POST /accounting/backtest/run`), Norgate capability probe (`GET /accounting/capabilities`), persisted books/trial balance. See [docs/ACCOUNTING.md](docs/ACCOUNTING.md) |
 | MCP (agent API) | `python -m app.mcp` | Model Context Protocol server for local AI assistants: list strategies/portfolios, check data coverage, backtest strategies or saved portfolios, optimize, pull tear sheets — read-only by default (stdio); write tools (save/update/delete strategies, update settings) opt-in behind `HEIMDALL_MCP_ENABLE_WRITE_TOOLS` with an append-only audit log. See [docs/MCP.md](docs/MCP.md) |
 
@@ -204,7 +212,7 @@ docs/
   WRITING_STRATEGIES.md  # how to write on_rebalance code: contract, scope, performance, examples
 ```
 
-## Data & the Norgate cache
+## Data & Norgate (no local market-data cache)
 
 The `norgatedata` Python library talks to the Norgate Data Updater (NDU), a Windows-only app
 that holds Norgate's proprietary database and exposes a localhost HTTP API. The platform runs
@@ -282,7 +290,7 @@ was the author's personal pick for a survivorship-bias-free EOD data source — 
 not sponsored by, affiliated with, or endorsed by Norgate Investor Services Pty Ltd. "Norgate
 Data" and "Norgate" are trademarks of their respective owner, referenced here solely to
 describe interoperability. No Norgate data is bundled with or redistributed by this
-repository (see [Data & the Norgate cache](#data--the-norgate-cache)) — a subscription and
+repository (see [Data & Norgate](#data--norgate-no-local-market-data-cache)) — a subscription and
 the Norgate Data Updater are required to pull real data yourself, subject to Norgate's own
 terms of service.
 
@@ -291,7 +299,3 @@ terms of service.
 Apache 2.0 — see [LICENSE](LICENSE). Note that a [Norgate Data](https://norgatedata.com/)
 subscription (and its Windows-only Data Updater) is required to pull real price/index data;
 that's a separate paid third-party service, not covered by this repo's license.
-
-## Docker-first runtime
-
-`docker compose up --build` (or `scripts/setup/docker_up.ps1` on Windows) starts backend (:8000), frontend (:3000), paper IB Gateway and noVNC (:6080). Norgate's NDU stays on the Windows host; containers reach it at `host.docker.internal:38889`, and Start NDU works through `scripts/setup/ndu_supervisor.py` on the host (:38890). No market data is written to the Docker volume; it holds only settings, strategies, portfolios, notebooks, ledger/blotter and run artifacts. Docker Desktop must be running (with WSL integration if launching from WSL).

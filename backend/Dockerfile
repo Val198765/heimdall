@@ -4,9 +4,10 @@
 # lazy (app/data/norgate_feed.py), so nothing at import time needs the Windows-only Norgate
 # Data Updater. What stays host-side, deliberately:
 #   - the Norgate Data Updater app itself (Windows-only) -- the container reaches it over
-#     HTTP via HEIMDALL_NORGATE_API_URL and refreshes the shared ./backend/data cache itself
-#     through the shipped scripts/ (auto-sync loop, HEIMDALL_AUTO_SYNC_ENABLED), and
-#   - IBKR Gateway/TWS for live trading (reached via HEIMDALL_IBKR_HOST=host.docker.internal).
+#     HTTP via HEIMDALL_NORGATE_API_URL (host.docker.internal:38889); data is fetched per run
+#     into memory and discarded (no local market-data cache/database), and
+#   - the NDU auto-start helper (scripts/setup/ndu_supervisor.py on the Windows host) and the
+#     paper IB Gateway (either the compose `ibgateway` service or a host install).
 # Both are documented in docker-compose.yml.
 #
 # The package MUST be installed editable (pip install -e .), exactly like the documented host
@@ -19,9 +20,8 @@ FROM python:3.12-slim AS builder
 WORKDIR /app
 COPY pyproject.toml ./
 COPY app ./app
-# Sync scripts are shipped so the container's auto-sync loop can refresh the Parquet cache
-# against the host's NDU (HEIMDALL_NORGATE_API_URL) -- they're pure Python over NDU's HTTP
-# API, no Windows dependency. See docker-compose.yml's HEIMDALL_AUTO_SYNC_ENABLED comment.
+# Legacy helper scripts are shipped for manual diagnostics only; active routes fetch market
+# data per run in memory from the host NDU (HEIMDALL_NORGATE_API_URL).
 COPY scripts ./scripts
 RUN python -m venv /venv && /venv/bin/pip install --no-cache-dir -e .
 
@@ -33,8 +33,9 @@ COPY --from=builder /venv /venv
 COPY --from=builder /app /app
 ENV PATH="/venv/bin:$PATH"
 
-# Non-root runtime user; /app/data is where settings/library JSON + the Parquet cache live
-# (gitignored runtime state -- the compose file mounts ./backend/data over it).
+# Non-root runtime user; /app/data holds app-owned state only (settings, strategy/portfolio
+# libraries, ledger and run SQLite databases) -- no vendor market data. Compose mounts the
+# native backend_data volume here.
 RUN useradd --create-home --uid 1000 heimdall \
     && mkdir -p /app/data \
     && chown -R heimdall /app/data

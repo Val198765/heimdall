@@ -85,16 +85,20 @@ exposing a local HTTP API on `localhost:38889/api/v1/`.
 - **Persistence** (`LedgerStore`): SQLite WAL database (`backend/data/accounting.sqlite`),
   stores only the platform's own journal entries/postings (never vendor market data). Decimal
   values are stored as fixed-precision text. This is the transactional book of record, not a
-  market-data database.
+  market-data database. Completed backtest/portfolio/optimize runs are also persisted in
+  `backend/data/accounting_runs.sqlite` (`run_store.py`): app-owned trades, daily holdings/cash,
+  events, ledger entries/postings, valuation snapshots and metrics — never raw vendor history.
+  The UI/API browses those runs (daily holdings, events, paginated ledger, trades) and exports
+  CSV zip / Excel workbook / PDF fact sheet.
 
 ## Execution model (`execution.py`)
 
 - **No lookahead**: the strategy signal on day N executes at day N+1's close auction proxy;
   ADV uses only bars with date <= execution day.
 - **Order planning**: target weights -> whole shares for equities, signed integer contracts for
-  futures using Norgate point value/price. Negative equity weights are explicitly rejected
-  (`short_equity_not_supported`, to be added in a later increment) rather than silently
-  approximated.
+  futures using Norgate point value/price. Negative equity weights open short positions (whole
+  shares); shorts post sale proceeds to cash and restrict collateral equal to
+  `short_collateral_ratio` (default 1.02 = 102%) of short market value per currency.
 - **Filters**: point-in-time index membership, minimum price, minimum trailing ADV dollars
   apply to opening/increasing orders. Exits/reductions remain allowed for any tradable name
   (so a name that loses eligibility is not trapped), still subject to the volume cap. Every
@@ -120,21 +124,32 @@ Day loop over trading days, every cash/position fact posted to the ledger:
    unsettled futures variation), plan orders from the prior signal's target weights, execute,
    apply fills, then replace the residual queue.
 3. On non-execution days, attempt any unfilled residual orders at today's close.
-4. Apply cash dividends on the entitlement date to positions held at that day's close.
-5. Futures: settle daily variation margin to cash (`prev_qty * point_value * (settle -
-   prev_settle) + sum(trade_qty * point_value * (settle - trade_price))`), then adjust initial
-   margin deposits (`contracts * margin`).
-6. Accrue cash-parking interest on positive local cash (`policy_rate - cash_parking_spread`),
-   capitalise margin-loan interest (`policy_rate + margin_spread`), optionally auto-repay
-   margin from positive base cash, and optionally charge MER.
-7. Revalue equity securities and monetary balances: equities to `qty * local_close * fx`
-   (unrealised gain/loss); foreign cash and margin deposits through FX valuation accounts
-   with the offset to FX gain/loss.
+4. Apply cash dividends on the entitlement date to positions held at that day's close;
+   short positions pay short dividends as an expense.
+5. Sync short collateral (`short_collateral_ratio` × short market value per currency) into
+   `asset:short_collateral` / restricted-cash tracking, release surplus on covers, accrue short
+   borrow fees (`short_borrow_bps`) to `liability:short_borrow_payable`, and realize P&L on
+   covers.
+6. Futures: settle daily variation margin to cash (`prev_qty * point_value * (settle -
+   prev_settle) + sum(trade_qty * point_value * (settle - trade_price))`), adjust initial
+   margin deposits (`contracts * margin`), and process configured continuous-contract rolls
+   (close old contract / open new contract at EOD auction proxy with spread/slippage/commission
+   and margin updates; emits a `futures_roll` event).
+7. Sweep free operating cash into `asset:parked_cash` (unless `cash_sweep_enabled=false`) and
+   accrue parking interest (`policy_rate - cash_parking_spread`); trades/margin calls disinvest
+   parked cash first before converting/borrowing. Capitalise margin-loan interest
+   (`policy_rate + margin_spread`), optionally auto-repay from positive base cash, optionally
+   charge MER.
+8. Revalue equity securities and monetary balances: equities to `qty * local_close * fx`
+   (unrealised gain/loss); foreign cash, parked cash and margin deposits through FX valuation
+   accounts with the offset to FX gain/loss.
 
 Cash funding: shortfalls in a local currency are automatically converted from base cash with
 `fx_spread_bps`; if base cash is also insufficient the engine borrows in base currency (margin
 loan) when `allow_margin=True`, otherwise it raises `InsufficientCashError`. Selling proceeds
-stay in local currency (FX exposure), cash can be swept manually by later trades.
+stay in local currency (FX exposure); free cash is swept daily to parked cash and is
+liquid (disinvested before external funding). Restricted short collateral is never counted as
+free cash. Daily holdings/cash snapshots expose operating / parked / restricted / free cash.
 
 ## API
 
@@ -142,9 +157,16 @@ stay in local currency (FX exposure), cash can be swept manually by later trades
 - `POST /api/accounting/backtest/run` — run strategy code (`on_rebalance`) through the
   in-memory Norgate live source and the ledger simulator. Request accepts fixed `symbols` or
   `universe_index`, dates, base currency/capital, execution/filter/cap parameters, FX symbol
-  overrides and policy-rate symbol mapping. Response returns NAV/returns series, fills,
-  rejections with reasons, events, exposure, cash by currency, trial balance, accounting
-  identity and diagnostics.
+  overrides, policy-rate symbol mapping, short/cash-parking settings and futures roll config
+  (`futures_contract_offset`, `futures_roll_days_before_expiry`). Response returns NAV/returns
+  series, fills, rejections with reasons, events, exposure, cash by currency, trial balance,
+  accounting identity, diagnostics and a persisted `run_id`.
+- `POST /api/accounting/{backtest,portfolio,optimize}/start` — background job variants
+  returning `{job_id}`; `GET /api/accounting/jobs/{job_id}` reports progress and the final
+  result (including `run_id`).
+- `GET /api/accounting/runs`, `GET /api/accounting/runs/{run_id}`, plus
+  `/holdings`, `/ledger`, `/events`, `/trades` and `/export?format=csv|excel|pdf` — browse and
+  export persisted run artifacts. See [docs/API.md](API.md) for query parameters.
 - `GET /api/accounting/books`, `GET /api/accounting/books/{book_id}/trial-balance` — inspect
   persisted ledger books.
 
@@ -213,15 +235,31 @@ Orders remain MOC, paper ports only; broker-vs-ledger reconciliation is still ne
 
 ## Known limitations / next increments
 
-- Short equity accounting and short-sale collateral (futures long/short already works).
-- Corporate actions beyond splits/dividends/delisting (mergers, spin-offs, symbol changes)
-  and explicit capital-event handling.
-- Broker-style margin (Reg T/CIRO) integrated into the ledger; current margin is auto-borrow
-  in base currency with interest, not a maintenance-margin call/liquidation engine.
+- Corporate actions beyond splits/dividends/delisting/index-removal and futures expiry/roll
+  (mergers, spin-offs, symbol changes) need explicit capital-event handling.
+- Broker-style margin (Reg T/CIRO) maintenance calls / liquidation engine is not simulated;
+  current margin is auto-borrow in base currency with interest, while short collateral is
+  tracked as restricted cash.
 - FX attribution split between price and currency components for securities (currently total
   revaluation goes to unrealised gain; cash FX translation is separate).
-- Listing/expiry enforcement for futures rolls (target specific contract symbols now).
-- Sandboxed strategy worker + frontend integration for the accounting endpoint.
+- Sandboxed strategy worker for untrusted strategy code.
+
+## Futures roll configuration & recent events
+
+- **Continuous futures aliases** (e.g. `&ES`) are resolved per run to dated contracts using
+  Settings roll config: `futures_contract_offset` (`0` = nearest/front, `1` = next deferred,
+  etc., to hold longer-dated contracts) and `futures_roll_days_before_expiry` (calendar days
+  before first-notice date, or the third-Friday expiry fallback for equity-index contracts).
+  The selected contract stays until its roll window, then rolls to the nearest eligible
+  contract. Roll legs execute at EOD auction proxy with spread/slippage/commissions and margin
+  update, and emit a `futures_roll` event. Missing bars cause a `futures_roll_skipped` event.
+- **Events log** covers dividends (long and short), splits, short sales/covers, short borrow
+  accruals, futures rolls/skips, delistings and index-removal forced exits
+  (`index_removal_exit`) based on point-in-time index membership.
+- **Short/cash/roll settings** (`short_collateral_ratio`, `short_borrow_bps`,
+  `cash_sweep_enabled`, `futures_contract_offset`, `futures_roll_days_before_expiry`) are
+  exposed on the single Settings page and may be overridden for one run via
+  `STRATEGY_SETTINGS` / top-level constants.
 
 ## Progress, index change dates, strategy examples & overrides
 
@@ -233,9 +271,12 @@ Orders remain MOC, paper ports only; broker-vs-ledger reconciliation is still ne
   workers" in Settings; metadata fetches for accounting skip display-only fields and universe
   data is shared across sleeves in a portfolio/optimization run.
 - Research Lab index additions/removals now include the effective session `date` for each name.
-- The saved strategy library starts empty; `GET /api/strategy-library/examples` serves simple
-  examples (Equal Weight, Top-N Momentum, 200-Day Trend Filter, Low Volatility) loadable from
-  the Strategy Console.
+- The saved strategy library ships seeded with 11 example strategies as *normal* library
+  entries (no separate examples silo/endpoint): Equal Weight, Top-N Momentum, 200-Day Trend
+  Filter, Low Volatility, Long/Short Low Volatility (Dollar-Neutral), Cash Parking / Sweep Demo,
+  Liquidity-Filtered Equal Weight, Short-Term Reversal, ES Futures Trend + Auto Roll (Front),
+  ES Futures Trend + Auto Roll (Longer-Dated, `futures_contract_offset=1`) and Per-Strategy
+  Settings Override Demo. They can be edited/saved/deleted like any strategy.
 - Strategy code can override Settings for that run only: declare
   `STRATEGY_SETTINGS = {"max_gross_leverage": 1.2, "min_cash_pct": 0.05, "slippage_bps": 8,
   "rebalance_frequency": "monthly", "warmup_days": 150}` or top-level uppercase constants

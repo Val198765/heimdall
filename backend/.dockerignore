@@ -9,11 +9,8 @@ __pycache__/
 .ruff_cache/
 tests/
 scripts/setup/
-# Runtime state -- the compose file mounts the host's ./backend/data over /app/data at run
-# time, so baking the cache/library JSON into the image would be dead weight. Keep only the
-# shipped demo strategy library so a bare `docker run` has something to show.
+# Runtime state -- compose mounts the app-owned backend_data volume at /app/data, so baking
+# machine-local state into the image would be dead weight. Keep only the shipped example
+# strategy library so a bare `docker run` has something to show. No market-data cache exists.
 data/*
 !data/strategies.json
-!data/cache/
-data/cache/*
-!data/cache/.gitkeep

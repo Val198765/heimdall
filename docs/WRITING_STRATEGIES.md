@@ -88,6 +88,44 @@ Console's global Settings, or a sleeve's own setting in a blend). Declaring it m
 strategy's natural cadence travels with the code instead of depending on whoever runs it to
 remember to set it correctly.
 
+### Per-strategy Settings overrides
+
+For a run-only override without touching global Settings, declare `STRATEGY_SETTINGS` (or
+top-level uppercase constants). Global Settings stay untouched; multi-sleeve books use global
+book-level execution/cash settings while each sleeve keeps its own frequency/warmup.
+
+```python
+STRATEGY_SETTINGS = {
+    "max_gross_leverage": 1.2,
+    "min_cash_pct": 0.05,
+    "slippage_bps": 8,
+    "rebalance_frequency": "monthly",
+    "warmup_days": 150,
+    "short_collateral_ratio": 1.02,
+    "short_borrow_bps": 50,
+    "cash_sweep_enabled": True,
+    "futures_contract_offset": 1,          # 0 = front, 1 = next deferred, ...
+    "futures_roll_days_before_expiry": 5,
+}
+```
+
+### Shorts, cash parking and futures aliases
+
+- **Shorts**: negative target weights open whole-share short positions. Sale proceeds post to
+  cash but collateral equal to `short_collateral_ratio` × short market value (default **1.02 =
+  102%**) is tracked as restricted cash per currency and is never spendable; covers release it.
+  Borrow fees accrue via `short_borrow_bps`; short dividends are paid as expense.
+- **Parked cash**: free operating cash is swept daily to `asset:parked_cash` earning policy rate
+  minus parking spread (toggle with `cash_sweep_enabled`); trades/margin calls disinvest it
+  automatically before FX conversion or borrowing.
+- **Continuous futures**: target an alias like `{"&ES": 0.25}`. The engine resolves it to a
+  dated contract using Settings `futures_contract_offset` (e.g. `1` holds the next deferred
+  contract for longer-dated exposure) and rolls it `futures_roll_days_before_expiry` calendar
+  days before first-notice/expiry, with close-old/open-new fills and a `futures_roll` event.
+- **Unified examples**: the Strategy Library is pre-seeded with 11 editable examples (including
+  a long/short low-vol book, cash-parking demo, ES futures front/longer-dated roll and a
+  per-strategy override demo). They are ordinary saved strategies, not a separate silo.
+
 ---
 
 ## 3. Universe: fixed symbols vs. a dynamic index

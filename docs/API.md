@@ -406,7 +406,7 @@ Execution, cash, leverage, currency and delisting defaults now come from `GET/PU
 
 ## Strategy examples & per-strategy settings
 
-- `GET /api/strategy-library/examples` returns simple example strategies; the library starts empty.
+- There is no separate examples endpoint: `backend/data/strategies.json` ships seeded with 11 example strategies as normal `GET /api/strategy-library` entries (editable/saveable/deletable like any strategy).
 - Strategy code may declare `STRATEGY_SETTINGS = {...}` (or uppercase top-level constants such as `MAX_GROSS_LEVERAGE = 1.5`, `MIN_CASH_PCT = 0.05`) to override Settings for that run only; global Settings are not modified. Single-strategy runs honor all allowed fields; multi-sleeve books use global book-level execution/cash settings while each sleeve may set its own rebalance frequency / warmup.
 
 ## Run artifacts, daily holdings, ledger & exports

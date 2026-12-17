@@ -15,14 +15,11 @@ frontend/out/
 frontend/next-env.d.ts
 npm-debug.log*
 
-# Runtime state -- backend/data/ holds machine-local settings/library JSON files and the
-# Norgate Parquet cache, none of which belong in source control except strategies.json (the
-# shipped demo library) and a .gitkeep so the cache directory exists in a fresh clone.
+# Runtime state -- backend/data/ holds machine-local app state (settings, strategy/portfolio
+# libraries, SQLite ledger/run artifacts); none of it belongs in source control except
+# strategies.json (the shipped example library). No market-data cache is stored here.
 backend/data/*
 !backend/data/strategies.json
-!backend/data/cache/
-backend/data/cache/*
-!backend/data/cache/.gitkeep
 
 # Containerized IB Gateway JTS settings (jts.ini, the account key store) -- credential-like
 # host-local state written by the docker-compose ibgateway service (./data/ibgateway).

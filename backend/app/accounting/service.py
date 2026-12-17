@@ -22,6 +22,7 @@ import pandas as pd
 
 from app.accounting.execution import ExecutionConfig
 from app.accounting.instruments import InstrumentMaster
+from app.accounting.performance import build_benchmark_payload
 from app.accounting.simulator import (
     AccountingBacktestEngine,
     SimulationConfig,
@@ -124,6 +125,47 @@ def membership_map_to_frame(
 def default_fx_symbol(currency: str, base_currency: str) -> str:
     """Norgate Forex naming: <local><base> for base-per-local quotes (inverse cross exists)."""
     return f"{currency}{base_currency}"
+
+
+def _attach_index_benchmark(
+    result: SimulationResult,
+    source,
+    universe_index: str | None,
+    start: date,
+    end: date,
+) -> None:
+    """Attach the point-in-time index's own performance series + ex-post comparison metrics."""
+    if not universe_index:
+        return
+    fn = getattr(source, "index_benchmark", None)
+    if fn is None:
+        return
+    try:
+        meta = fn(universe_index)
+        if not meta:
+            return
+        bars = source.fetch_bars(meta["symbol"], start, end)
+        payload = build_benchmark_payload(
+            portfolio_nav=result.nav,
+            portfolio_returns=result.returns,
+            benchmark_bars=bars,
+            symbol=meta["symbol"],
+            name=meta.get("name") or universe_index,
+            kind=meta.get("kind") or "index",
+        )
+        if payload:
+            result.benchmark = payload
+            result.diagnostics["benchmark"] = {
+                "symbol": meta["symbol"],
+                "name": meta.get("name") or universe_index,
+                "kind": meta.get("kind") or "index",
+            }
+        else:
+            result.diagnostics["benchmark_error"] = (
+                f"no usable index price history for {meta.get('symbol')!r}"
+            )
+    except Exception as exc:  # noqa: BLE001 - benchmark is additive, never fail the run
+        result.diagnostics["benchmark_error"] = f"{type(exc).__name__}: {exc}"
 
 
 def _scale_weights(
@@ -796,6 +838,7 @@ def run_accounting_backtest(
     if roll_summary:
         result.diagnostics["futures_rolls"] = roll_summary
     _annotate_index_removals(result, prepared.membership, request.universe_index)
+    _attach_index_benchmark(result, source, request.universe_index, request.start, request.end)
     return result
 
 
@@ -1207,6 +1250,9 @@ def _run_sleeves_and_combine(
         result.diagnostics["futures_rolls"] = final_roll_summary
     if membership_for_execution and all_universes_same_index:
         _annotate_index_removals(result, membership_for_execution, membership_index_used)
+        _attach_index_benchmark(
+            result, source, membership_index_used, request.start, request.end
+        )
     return result, meta
 
 

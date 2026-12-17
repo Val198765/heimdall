@@ -70,11 +70,14 @@ def on_rebalance(snapshot):
 """
 
 
-def test_short_window_with_long_lookback_signal_raises_clear_error():
-    with pytest.raises(StrategyRunError, match="empty weights on every rebalance day"):
-        run_strategy_code(
-            _LOOKBACK_CODE, FakeFeed(), ["AAA", "BBB"], date(2024, 1, 1), date(2024, 1, 15)
-        )
+def test_all_empty_weights_is_allowed_as_all_cash_target():
+    # `{}` is a valid target (100% cash / cash parking); diagnostics flag the empty days but
+    # the run is not rejected.
+    results, diag = run_strategy_code(
+        _LOOKBACK_CODE, FakeFeed(), ["AAA", "BBB"], date(2024, 1, 1), date(2024, 1, 15)
+    )
+    assert results and all(r["weights"] == {} for r in results)
+    assert diag.empty_weight_days == len(results)
 
 
 def test_lookback_days_pre_rolls_history_so_signal_has_data_from_day_one():
@@ -202,3 +205,31 @@ def test_compile_on_rebalance_ignores_invalid_recommended_margin_mode():
 def test_compile_on_rebalance_defaults_recommended_margin_mode_to_none_when_undeclared():
     _, _, _, _, margin_mode = compile_on_rebalance("def on_rebalance(snapshot):\n    return {}\n")
     assert margin_mode is None
+
+
+def test_strategy_can_call_numpy_ndarray_methods_without_import_error():
+    code = """
+def on_rebalance(snapshot):
+    close = snapshot.bars["AAA"]["close"].to_numpy(dtype=float)
+    return {"AAA": 0.5 if close.mean() > 0 and close.sum() > 0 else 0.0}
+"""
+    results, _ = run_strategy_code(
+        code, FakeFeed(), ["AAA"], date(2024, 1, 1), date(2024, 1, 15)
+    )
+    assert results and results[-1]["weights"] == {"AAA": 0.5}
+
+
+def test_strategy_arbitrary_imports_are_blocked():
+    import pytest
+
+    with pytest.raises(ImportError):
+        compile_on_rebalance("import os\ndef on_rebalance(snapshot):\n    return {}\n")
+
+
+def test_strategy_error_message_includes_exception_type():
+    import pytest
+    from app.engine.runner import StrategyRunError
+
+    code = "def on_rebalance(snapshot):\n    raise ValueError('boom')\n"
+    with pytest.raises(StrategyRunError, match="ValueError: boom"):
+        run_strategy_code(code, FakeFeed(), ["AAA"], date(2024, 1, 1), date(2024, 1, 15))

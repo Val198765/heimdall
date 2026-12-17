@@ -39,12 +39,29 @@ export type AccountingResult = {
   returns: { date: string; return: number }[];
   cost_totals: Record<string, number>;
   summary: {
+    initial_capital?: number;
     final_nav?: number;
     total_return?: number;
+    annualized_return?: number | null;
+    annualized_vol?: number | null;
+    sharpe?: number | null;
+    sortino?: number | null;
+    calmar?: number | null;
+    max_drawdown?: number | null;
+    trading_days?: number;
     fills?: number;
     rejected?: number;
     residuals?: number;
   };
+  benchmark?: {
+    symbol: string;
+    name: string;
+    kind: string;
+    nav: { date: string; nav: number }[];
+    returns: { date: string; return: number }[];
+    metrics: Record<string, number | null>;
+    comparison: Record<string, number | null>;
+  } | null;
   fills: AccountingFill[];
   rejected: AccountingReject[];
   events: Record<string, unknown>[];
@@ -143,8 +160,11 @@ export type CashRow = {
   parked_cash: number;
   restricted_cash: number;
   free_cash: number;
+  total_cash: number;
+  unrestricted_operating_cash: number;
   fx_rate: number;
   total_base: number;
+  total_cash_base: number;
 };
 export type HoldingsResponse = {
   dates: string[];

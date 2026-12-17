@@ -411,15 +411,16 @@ Execution, cash, leverage, currency and delisting defaults now come from `GET/PU
 
 ## Run artifacts, daily holdings, ledger & exports
 
-Every successful accounting backtest/portfolio/optimize run is persisted as a `run_id` (app-owned results/trades/positions/ledger only; no vendor market data).
+Every successful accounting backtest/portfolio/optimize run is persisted as a `run_id` (app-owned results/trades/positions/ledger/benchmark only; no vendor market data). Only the **most recent run** is retained — each new run replaces the previous artifacts (saved strategies are the durable library; rerun to reproduce). There is no run-history list endpoint.
 
-- `GET /api/accounting/runs` — recent runs with summary metrics.
-- `GET /api/accounting/runs/{run_id}` — full stored result + settings/request snapshot.
-- `GET /api/accounting/runs/{run_id}/holdings?date=YYYY-MM-DD` — daily positions (qty/side/price/value/weight), cash by currency split into operating / parked / restricted / free, margin/loan summary.
+- `GET /api/accounting/runs/{run_id}` — latest stored result + settings/request snapshot.
+- `GET /api/accounting/runs/{run_id}/holdings?date=YYYY-MM-DD` — daily positions (qty/side/price/value/weight), cash by currency with explicit definitions: `operating_cash` (full asset:cash incl. restricted), `restricted_cash` (short collateral), `unrestricted_operating_cash`, `parked_cash` (swept, liquid), `free_cash` (= unrestricted operating + parked), `total_cash` (= operating + parked) and FX/base values; margin/loan summary.
 - `GET /api/accounting/runs/{run_id}/ledger?date_from=&date_to=&account=&page=&page_size=` — paginated double-entry journal with debit/credit postings and account list.
 - `GET /api/accounting/runs/{run_id}/events` — dividends, splits, short dividends, short sales/covers, futures rolls/roll-skips, delisting/index-removal forced exits, borrow accruals.
 - `GET /api/accounting/runs/{run_id}/trades` — fills and rejected orders.
-- `GET /api/accounting/runs/{run_id}/export?format=csv|excel|pdf` — CSV zip (summary/nav/returns/exposure/holdings/cash/events/fills/rejected/ledger/trial balance), multi-sheet Excel workbook, or PDF strategy fact sheet.
+- `GET /api/accounting/runs/{run_id}/export?format=csv|excel|pdf` — CSV zip (summary/nav/returns/exposure/holdings/cash/events/fills/rejected/ledger/trial balance/benchmark), multi-sheet Excel workbook, or an institutional PDF fact sheet: simulated-results banner/disclaimer, identification block, performance + benchmark comparison tables, NAV/drawdown + monthly-return + exposure charts, calendar monthly returns, composition/top holdings, cash-by-currency with definitions, costs/P&L attribution, events summary and methodology.
+
+Accounting result payloads also include `summary` performance metrics (`annualized_return`, `annualized_vol`, `sharpe`, `sortino`, `calmar`, `max_drawdown`, etc.) and, for `universe_index` runs, a `benchmark` object (`symbol`, `name`, `kind`, aligned `nav`/`returns`, standalone `metrics`, and `comparison` with information ratio, tracking error, active return, beta, Jensen's alpha, capture ratios, correlation/R², hit rate, etc.). Empty weights (`{}` on every day) are valid all-cash/cash-parking runs.
 
 ## Accounting engine additions
 

@@ -121,10 +121,18 @@ export function AccountingResultPanel({ result }: { result: AccountingResult | n
 
   const navSeries: NamedSeries[] = useMemo(() => {
     if (!result?.nav?.length) return [];
-    return [{
-      name: "NAV", color: "var(--series-1)",
+    const series: NamedSeries[] = [{
+      name: "Portfolio NAV", color: "var(--series-1)",
       points: result.nav.map((p) => ({ date: p.date, value: p.nav })),
     }];
+    if (result.benchmark?.nav?.length) {
+      series.push({
+        name: `${result.benchmark.name} (${result.benchmark.symbol})`,
+        color: "var(--series-2)",
+        points: result.benchmark.nav.map((p) => ({ date: p.date, value: p.nav })),
+      });
+    }
+    return series;
   }, [result]);
 
   const rejectionCounts = useMemo(() => {
@@ -190,10 +198,17 @@ export function AccountingResultPanel({ result }: { result: AccountingResult | n
 
       {tab === "summary" && (
         <div className="flex flex-col gap-4">
-          <div className="grid grid-cols-2 gap-3 md:grid-cols-5">
+          <div className="grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-6">
             {[
               ["Final NAV", fmtNum(result.summary.final_nav)],
               ["Total Return", fmtPct(result.summary.total_return)],
+              ["Annualized Return", fmtPct(result.summary.annualized_return)],
+              ["Annualized Vol", fmtPct(result.summary.annualized_vol)],
+              ["Sharpe", fmtNum(result.summary.sharpe)],
+              ["Sortino", fmtNum(result.summary.sortino)],
+              ["Max Drawdown", fmtPct(result.summary.max_drawdown)],
+              ["Calmar", fmtNum(result.summary.calmar)],
+              ["Trading Days", String(result.summary.trading_days ?? result.nav.length)],
               ["Fills", String(result.summary.fills ?? 0)],
               ["Rejected / Residual", `${result.summary.rejected ?? 0} / ${result.summary.residuals ?? 0}`],
               ["Ledger Balanced", result.trial_balance.balanced ? "Yes" : "No"],
@@ -241,6 +256,83 @@ export function AccountingResultPanel({ result }: { result: AccountingResult | n
             </div>
             {navSeries.length > 0 && <MultiSeriesChart series={navSeries} height={260} valueFormat="number" />}
           </section>
+
+          {result.benchmark && (
+            <section className="panel p-3">
+              <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+                <span className="panel-label">
+                  Benchmark comparison — {result.benchmark.name} ({result.benchmark.symbol})
+                </span>
+                <span className="text-[10.5px]" style={{ color: "var(--text-muted)" }}>
+                  Point-in-time index universe · {result.benchmark.kind.replaceAll("_", " ")} · returns shown vs risk-free 0%
+                </span>
+              </div>
+              <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+                <div className="overflow-x-auto">
+                  <table className="tabular w-full text-[11.5px]">
+                    <thead>
+                      <tr style={{ color: "var(--text-muted)" }}>
+                        <th className="pb-1 text-left font-normal">Metric</th>
+                        <th className="pb-1 text-right font-normal">Portfolio</th>
+                        <th className="pb-1 text-right font-normal">Benchmark</th>
+                        <th className="pb-1 text-right font-normal">Active</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {([
+                        ["Total return", result.summary.total_return, result.benchmark.metrics.total_return, null, true],
+                        ["Annualized return", result.summary.annualized_return, result.benchmark.metrics.annualized_return, result.benchmark.comparison.active_return_annualized, true],
+                        ["Annualized volatility", result.summary.annualized_vol, result.benchmark.metrics.annualized_vol, null, true],
+                        ["Sharpe", result.summary.sharpe, result.benchmark.metrics.sharpe, null, false],
+                        ["Sortino", result.summary.sortino, result.benchmark.metrics.sortino, null, false],
+                        ["Max drawdown", result.summary.max_drawdown, result.benchmark.metrics.max_drawdown, null, true],
+                        ["Calmar", result.summary.calmar, result.benchmark.metrics.calmar, null, false],
+                      ] as [string, number | null | undefined, number | null | undefined, number | null | undefined, boolean][]).map(([label, port, bm, active, isPct]) => (
+                        <tr key={label} style={{ borderTop: "1px solid var(--border)" }}>
+                          <td className="py-1">{label}</td>
+                          <td className="py-1 text-right">{isPct ? fmtPct(port) : fmtNum(port)}</td>
+                          <td className="py-1 text-right" style={{ color: "var(--series-2)" }}>{isPct ? fmtPct(bm) : fmtNum(bm)}</td>
+                          <td className="py-1 text-right" style={{ color: active != null && active < 0 ? "var(--status-critical)" : undefined }}>
+                            {active == null ? "—" : isPct ? fmtPct(active) : fmtNum(active)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="tabular w-full text-[11.5px]">
+                    <thead>
+                      <tr style={{ color: "var(--text-muted)" }}>
+                        <th className="pb-1 text-left font-normal">Ex-post relative metric</th>
+                        <th className="pb-1 text-right font-normal">Value</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {([
+                        ["Information ratio", result.benchmark.comparison.information_ratio, false],
+                        ["Tracking error (ann.)", result.benchmark.comparison.tracking_error, true],
+                        ["Active return (ann.)", result.benchmark.comparison.active_return_annualized, true],
+                        ["Hit rate (active days)", result.benchmark.comparison.hit_rate, true],
+                        ["Beta", result.benchmark.comparison.beta, false],
+                        ["Jensen's alpha (ann.)", result.benchmark.comparison.jensens_alpha, true],
+                        ["Appraisal ratio", result.benchmark.comparison.appraisal_ratio, false],
+                        ["Up capture", result.benchmark.comparison.up_capture, false],
+                        ["Down capture", result.benchmark.comparison.down_capture, false],
+                        ["Correlation", result.benchmark.comparison.correlation, false],
+                        ["R-squared", result.benchmark.comparison.r_squared, false],
+                      ] as [string, number | null | undefined, boolean][]).map(([label, value, isPct]) => (
+                        <tr key={label} style={{ borderTop: "1px solid var(--border)" }}>
+                          <td className="py-1">{label}</td>
+                          <td className="py-1 text-right">{isPct ? fmtPct(value) : fmtNum(value)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </section>
+          )}
 
           <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
             <section className="panel p-3">
@@ -317,10 +409,19 @@ export function AccountingResultPanel({ result }: { result: AccountingResult | n
                       NAV {fmtNum(holdings.margin.nav as number)}
                     </span>
                     <span className="rounded px-2 py-1" style={{ background: "var(--panel-raised)" }}>
-                      Parked cash {fmtNum(holdings.margin.parked_cash as number)}
+                      Total cash {fmtNum(holdings.margin.cash as number)}
                     </span>
                     <span className="rounded px-2 py-1" style={{ background: "var(--panel-raised)" }}>
-                      Restricted {fmtNum(holdings.margin.restricted_cash as number)}
+                      Operating {fmtNum(holdings.margin.operating_cash as number)}
+                    </span>
+                    <span className="rounded px-2 py-1" style={{ background: "var(--panel-raised)" }}>
+                      Restricted collateral {fmtNum(holdings.margin.restricted_cash as number)}
+                    </span>
+                    <span className="rounded px-2 py-1" style={{ background: "var(--panel-raised)" }}>
+                      Parked (swept) {fmtNum(holdings.margin.parked_cash as number)}
+                    </span>
+                    <span className="rounded px-2 py-1" style={{ background: "var(--panel-raised)" }}>
+                      Free / available {fmtNum(holdings.margin.free_cash as number)}
                     </span>
                     <span className="rounded px-2 py-1" style={{ background: "var(--panel-raised)" }}>
                       Margin loan {fmtNum(holdings.margin.margin_loan as number)}
@@ -365,14 +466,19 @@ export function AccountingResultPanel({ result }: { result: AccountingResult | n
                   </div>
                 </div>
                 <div>
-                  <div className="panel-label mb-1">Cash by currency</div>
+                  <div className="panel-label mb-1">Cash by currency (local currency)</div>
                   <div className="overflow-auto rounded border" style={{ borderColor: "var(--border)" }}>
-                    <table className="tabular w-full text-[11.5px]">
+                    <table className="tabular w-full text-[11px]">
                       <thead>
                         <tr style={{ color: "var(--text-muted)" }}>
-                          <th className="px-2 py-1 text-left">CCY</th><th className="px-2 py-1 text-right">Operating</th>
-                          <th className="px-2 py-1 text-right">Parked</th><th className="px-2 py-1 text-right">Restricted</th>
-                          <th className="px-2 py-1 text-right">Free</th>
+                          <th className="px-2 py-1 text-left">CCY</th>
+                          <th className="px-2 py-1 text-right" title="Total asset:cash balance, including restricted short collateral">Operating (total)</th>
+                          <th className="px-2 py-1 text-right" title="Ring-fenced short-sale collateral (short_collateral_ratio x short market value)">Restricted collateral</th>
+                          <th className="px-2 py-1 text-right" title="Operating cash minus restricted collateral">Unrestricted operating</th>
+                          <th className="px-2 py-1 text-right" title="Cash swept into asset:parked_cash earning policy rate minus spread; still liquid">Parked (swept)</th>
+                          <th className="px-2 py-1 text-right" title="Unrestricted operating cash + parked cash available for trading">Free / available</th>
+                          <th className="px-2 py-1 text-right" title="Operating cash + parked cash (balance-sheet cash including restricted collateral)">Total cash</th>
+                          <th className="px-2 py-1 text-right" title="Total cash converted to base currency at the day's FX rate">Base value</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -380,13 +486,24 @@ export function AccountingResultPanel({ result }: { result: AccountingResult | n
                           <tr key={c.currency} style={{ borderTop: "1px solid var(--border)" }}>
                             <td className="px-2 py-0.5">{c.currency}</td>
                             <td className="px-2 py-0.5 text-right">{fmtNum(c.operating_cash)}</td>
+                            <td className="px-2 py-0.5 text-right" style={{ color: c.restricted_cash > 0 ? "var(--status-warning)" : undefined }}>{fmtNum(c.restricted_cash)}</td>
+                            <td className="px-2 py-0.5 text-right">{fmtNum(c.unrestricted_operating_cash)}</td>
                             <td className="px-2 py-0.5 text-right">{fmtNum(c.parked_cash)}</td>
-                            <td className="px-2 py-0.5 text-right">{fmtNum(c.restricted_cash)}</td>
                             <td className="px-2 py-0.5 text-right">{fmtNum(c.free_cash)}</td>
+                            <td className="px-2 py-0.5 text-right">{fmtNum(c.total_cash)}</td>
+                            <td className="px-2 py-0.5 text-right">{fmtNum(c.total_cash_base)}</td>
                           </tr>
                         ))}
                       </tbody>
                     </table>
+                  </div>
+                  <div className="mt-2 rounded border p-2 text-[10.5px] leading-relaxed" style={{ borderColor: "var(--border)", background: "var(--panel-raised)", color: "var(--text-muted)" }}>
+                    <div className="panel-label mb-1">Cash definitions</div>
+                    <div><b style={{ color: "var(--text-secondary)" }}>Operating (total)</b> = full <code>asset:cash</code> balance, including the restricted collateral ring-fence.</div>
+                    <div><b style={{ color: "var(--text-secondary)" }}>Restricted collateral</b> = short-sale collateral (configured by <code>short_collateral_ratio</code>; default 102%) held against short positions; not spendable.</div>
+                    <div><b style={{ color: "var(--text-secondary)" }}>Unrestricted operating</b> = operating cash − restricted collateral.</div>
+                    <div><b style={{ color: "var(--text-secondary)" }}>Parked (swept)</b> = free cash swept daily into <code>asset:parked_cash</code>, earning policy rate − spread; still owned and liquid (disinvested first for trades/FX/margin).</div>
+                    <div><b style={{ color: "var(--text-secondary)" }}>Free / available</b> = unrestricted operating + parked cash; <b style={{ color: "var(--text-secondary)" }}>Total cash</b> = operating + parked (includes restricted collateral).</div>
                   </div>
                 </div>
               </div>

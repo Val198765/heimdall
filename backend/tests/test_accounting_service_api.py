@@ -356,3 +356,43 @@ def test_accounting_job_start_and_poll_reports_progress_phase(client, monkeypatc
     assert body["phase"] == "Simulating ledger"
     assert body["completed"] == 5 and body["total"] == 5
     assert body["result"]["ok"] is True
+
+
+def test_service_attaches_point_in_time_index_benchmark():
+    days = list(pd.bdate_range("2025-01-02", periods=12))
+
+    class BenchSource(FakeSource):
+        def index_benchmark(self, index_name):
+            return {
+                "symbol": "$SYNTHTR",
+                "name": "Synthetic Index (total return index)",
+                "kind": "total_return_index",
+            }
+
+        def load_index_membership(self, index_name, symbols, start, end):
+            return {d.date(): {"AAA", "BBB"} for d in self.days}
+
+        def fetch_bars(self, symbol, start, end):
+            closes = [100.0 * (1.002 ** i) for i in range(len(self.days))]
+            return _frame(self.days, closes)
+
+    req = AccountingBacktestRequestData(
+        code=CODE,
+        universe_index="Synthetic Index",
+        start=days[0].date(),
+        end=days[-1].date(),
+        initial_capital=100_000,
+        execution=ExecutionConfig(
+            auction_spread_bps=0, slippage_bps=0, impact_bps=0,
+            commission_per_share=0.0, min_commission=0.0, min_adv_dollars=0,
+        ),
+        cash_sweep_enabled=False,
+    )
+    result = run_accounting_backtest(req, source=BenchSource(days))
+    assert result.benchmark["symbol"] == "$SYNTHTR"
+    assert result.benchmark["kind"] == "total_return_index"
+    assert len(result.benchmark["nav"]) == len(days)
+    assert "information_ratio" in result.benchmark["comparison"]
+    assert result.diagnostics["benchmark"]["symbol"] == "$SYNTHTR"
+    summary = result.summary()
+    assert "sharpe" in summary and "annualized_return" in summary

@@ -24,9 +24,9 @@ def on_rebalance(snapshot):
   `as_of` -- there is no way to accidentally see tomorrow's close. This is enforced by the engine,
   not a convention you have to remember.
 - **Output**: `dict[str, float]` -- target portfolio weights as of the next trade. A symbol you
-  omit is implicitly weight 0 (flat). This is the *only* thing `on_rebalance` does: it doesn't
-  place orders, doesn't see fills, doesn't know about costs -- the engine handles all of that
-  around it.
+  omit is implicitly weight 0 (flat), and returning `{}` on every day is valid too (100% cash /
+  cash-parking strategies). This is the *only* thing `on_rebalance` does: it doesn't place
+  orders, doesn't see fills, doesn't know about costs -- the engine handles all of that around it.
 
 ### Weight semantics
 
@@ -145,6 +145,13 @@ added to) once a name is no longer a current member, and a name can only be newl
 it's an actual current member. Turn this on if you're testing something that should behave like a
 real fund with a mandate to only buy in-index names.
 
+When a run uses `universe_index`, the accounting engine automatically attaches the index's own
+Norgate price/total-return series (e.g. `$SPTSX60TR.ca` for `S&P TSX 60`) as a benchmark so the
+result panel and fact sheet can show index performance alongside the portfolio plus ex-post
+relative statistics (information ratio, tracking error, active return, beta, Jensen's alpha,
+capture ratios, hit rate, etc.). Norgate publishes point-in-time membership flags but not daily
+constituent weights, so this is an index-level comparison rather than weighted attribution.
+
 ---
 
 ## 4. Performance: what makes a strategy slow, and how to fix it
@@ -242,10 +249,10 @@ signal before running a full backtest. **"Run backtest"** runs it through the fu
 (costs, benchmark, metrics). Both report diagnostics:
 
 - `elapsed_seconds` -- wall time for the run.
-- `empty_weight_days` -- days your strategy returned `{}`. If *every* day is empty, the engine
-  raises an error rather than silently reporting a flat 0% strategy -- almost always means your
-  lookback window needs more history than the run window provides (raise `WARMUP_DAYS`, widen
-  `lookback_days`, or push `start` later).
+- `empty_weight_days` -- days your strategy returned `{}`. All-empty days are allowed (`{}` means
+  100% cash, useful for cash-parking demos); if every day is empty unintentionally, this counter
+  is the clue that your lookback window needs more history than the run window provides (raise
+  `WARMUP_DAYS`, widen `lookback_days`, or push `start` later).
 - `effective_lookback_days` -- `max(your WARMUP_DAYS, any caller-supplied lookback_days)`, i.e.
   how much extra history was actually pre-fetched.
 
@@ -253,6 +260,8 @@ Things that raise an error instead of running:
 - Syntax errors in your code.
 - No `on_rebalance` function defined, or it's not callable.
 - `on_rebalance` returns something that isn't a `dict[str, float]`.
+- Strategy code attempts an arbitrary import (only lazy internal NumPy/Pandas imports are
+  supported; built-in `pd`/`np` cover normal strategy math).
 - `on_rebalance` raises an exception on some day (the error message includes which date).
 - Providing both (or neither) of `symbols`/`universe_index`.
 

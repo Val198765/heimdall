@@ -1,13 +1,13 @@
-"""Persistent backtest run artifacts for daily holdings, ledger browsing and exports.
+"""Latest-run artifacts for daily holdings, ledger browsing and exports.
 
-Only our own accounting/trade/position/ledger records are stored -- never raw Norgate price
-history.  SQLite in backend/data/accounting_runs.sqlite keeps querying/pagination cheap.
+Only the most recent run is kept (each new run replaces the previous one) because strategies
+are saved in the library and can be recomputed any time; there is no run-history archive.
+Only app-owned accounting/trade/position/ledger records are stored -- never raw Norgate data.
 """
 
 from __future__ import annotations
 
 import json
-import math
 import sqlite3
 import threading
 import uuid
@@ -15,9 +15,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import pandas as pd
 
+from app.accounting.performance import compute_return_metrics
 from app.core.atomic_store import write_text_atomic  # noqa: F401 (kept for API parity)
 
 RUNS_DB_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "accounting_runs.sqlite"
@@ -91,31 +91,11 @@ def _metrics_from_nav(nav: list[dict]) -> dict[str, Any]:
     if not nav:
         return {}
     values = [float(p["nav"]) for p in nav]
-    s = pd.Series(values)
-    returns = s.pct_change().dropna()
-    total_return = values[-1] / values[0] - 1.0 if values[0] else None
-    n = len(returns)
-    ann_return = None
-    ann_vol = None
-    sharpe = None
-    max_dd = None
-    if values and max(values) > 0:
-        peak = np.maximum.accumulate(np.array(values))
-        dd = (np.array(values) - peak) / peak
-        max_dd = float(dd.min()) if len(dd) else None
-    if n > 1:
-        ann_return = float((1.0 + returns.mean()) ** 252 - 1.0) if returns.mean() > -1 else None
-        ann_vol = float(returns.std(ddof=1) * math.sqrt(252))
-        if ann_vol and ann_vol > 0:
-            sharpe = float((returns.mean() * 252) / ann_vol)
-    return {
-        "total_return": total_return,
-        "annualized_return": ann_return,
-        "annualized_vol": ann_vol,
-        "sharpe": sharpe,
-        "max_drawdown": max_dd,
-        "trading_days": len(values),
-    }
+    returns = pd.Series(values, dtype=float).pct_change().dropna()
+    metrics = compute_return_metrics(returns)
+    metrics["total_return"] = values[-1] / values[0] - 1.0 if values[0] else None
+    metrics["trading_days"] = len(values)
+    return metrics
 
 
 def save_run(
@@ -127,7 +107,11 @@ def save_run(
     request: dict[str, Any] | None = None,
     settings: dict[str, Any] | None = None,
 ) -> str:
-    """Persist a run result and its detailed history; returns run_id."""
+    """Persist the latest run result and its detailed artifacts; returns run_id.
+
+    Previous run rows are removed in the same transaction so the SQLite file never grows as
+    an unbounded history archive.
+    """
     run_id = uuid.uuid4().hex[:12]
     created_at = datetime.now(timezone.utc).isoformat()
     summary = {
@@ -139,6 +123,13 @@ def save_run(
     with _lock:
         conn = _connect()
         try:
+            # Keep only the latest run's artifacts (strategies are the durable library; runs
+            # are reproducible by rerunning).
+            for table in (
+                "postings", "ledger_entries", "fills", "rejected", "events",
+                "cash_history", "holdings", "runs",
+            ):
+                conn.execute(f"DELETE FROM {table}")
             conn.execute(
                 "INSERT INTO runs(run_id, created_at, kind, name, base_currency, summary_json, "
                 "diagnostics_json, settings_json, request_json, result_json) VALUES (?,?,?,?,?,?,?,?,?,?)",
@@ -244,38 +235,6 @@ def save_run(
     return run_id
 
 
-def list_runs(limit: int = 50) -> list[dict[str, Any]]:
-    if not RUNS_DB_PATH.exists():
-        return []
-    conn = _connect()
-    try:
-        rows = conn.execute(
-            "SELECT run_id, created_at, kind, name, base_currency, summary_json "
-            "FROM runs ORDER BY created_at DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
-        out = []
-        for r in rows:
-            summary = json.loads(r["summary_json"])
-            out.append({
-                "run_id": r["run_id"], "created_at": r["created_at"], "kind": r["kind"],
-                "name": r["name"], "base_currency": r["base_currency"],
-                "final_nav": summary.get("final_nav"),
-                "total_return": summary.get("total_return"),
-                "annualized_return": summary.get("annualized_return"),
-                "annualized_vol": summary.get("annualized_vol"),
-                "sharpe": summary.get("sharpe"),
-                "max_drawdown": summary.get("max_drawdown"),
-                "fills": summary.get("fills"),
-                "rejected": summary.get("rejected"),
-                "ledger_balanced": summary.get("ledger_balanced"),
-                "trading_days": summary.get("trading_days"),
-            })
-        return out
-    finally:
-        conn.close()
-
-
 def get_run(run_id: str) -> dict[str, Any] | None:
     if not RUNS_DB_PATH.exists():
         return None
@@ -320,13 +279,26 @@ def get_holdings(run_id: str, date_str: str | None = None) -> dict[str, Any]:
                 (run_id, target),
             ).fetchall()
         ]
-        cash = [
-            dict(r) for r in conn.execute(
-                "SELECT currency, operating_cash, parked_cash, restricted_cash, free_cash, "
-                "fx_rate, total_base FROM cash_history WHERE run_id = ? AND date = ?",
-                (run_id, target),
-            ).fetchall()
-        ]
+        cash = []
+        for r in conn.execute(
+            "SELECT currency, operating_cash, parked_cash, restricted_cash, free_cash, "
+            "fx_rate, total_base FROM cash_history WHERE run_id = ? AND date = ?",
+            (run_id, target),
+        ).fetchall():
+            c = dict(r)
+            operating = float(c.get("operating_cash", 0.0))
+            parked = float(c.get("parked_cash", 0.0))
+            restricted = float(c.get("restricted_cash", 0.0))
+            # Clear definitions for UI/report:
+            # operating = full asset:cash balance (includes restricted short collateral)
+            # unrestricted_operating = operating - restricted
+            # total_cash = operating + parked (balance-sheet cash)
+            # free_cash = unrestricted_operating + parked (available before FX/margin)
+            c["total_cash"] = operating + parked
+            c["unrestricted_operating_cash"] = operating - restricted
+            c["free_cash"] = operating - restricted + parked
+            c["total_cash_base"] = float(c.get("total_base", 0.0))
+            cash.append(c)
         run = conn.execute("SELECT result_json FROM runs WHERE run_id = ?", (run_id,)).fetchone()
         margin = {}
         if run is not None:
@@ -464,6 +436,12 @@ def export_frames(run_id: str) -> dict[str, pd.DataFrame]:
         cash_df = pd.DataFrame([dict(r) for r in conn.execute(
             "SELECT * FROM cash_history WHERE run_id = ? ORDER BY date, currency", (run_id,)
         ).fetchall()])
+        if not cash_df.empty:
+            cash_df["total_cash"] = cash_df["operating_cash"] + cash_df["parked_cash"]
+            cash_df["unrestricted_operating_cash"] = (
+                cash_df["operating_cash"] - cash_df["restricted_cash"]
+            )
+            cash_df["total_cash_base"] = cash_df["total_base"]
         events_df = pd.DataFrame([json.loads(r["payload_json"]) for r in conn.execute(
             "SELECT payload_json FROM events WHERE run_id = ? ORDER BY seq", (run_id,)
         ).fetchall()])
@@ -492,7 +470,7 @@ def export_frames(run_id: str) -> dict[str, pd.DataFrame]:
         tb_rows = result.get("trial_balance", {}).get("rows", [])
         trial_df = pd.DataFrame(tb_rows)
         exposure_df = pd.DataFrame(result.get("exposure", []))
-        return {
+        frames = {
             "summary": summary_df,
             "nav": nav_df,
             "returns": returns_df,
@@ -505,5 +483,20 @@ def export_frames(run_id: str) -> dict[str, pd.DataFrame]:
             "ledger": ledger_df,
             "trial_balance": trial_df,
         }
+        benchmark = result.get("benchmark") or {}
+        if benchmark.get("nav"):
+            bm_df = pd.DataFrame(benchmark.get("nav", [])).rename(
+                columns={"nav": "benchmark_nav"}
+            )
+            if bm_df.empty:
+                bm_df = pd.DataFrame(columns=["date", "benchmark_nav"])
+            port_df = pd.DataFrame(result.get("nav", [])).rename(
+                columns={"nav": "portfolio_nav"}
+            )
+            if not port_df.empty and not bm_df.empty:
+                frames["benchmark"] = port_df.merge(bm_df, on="date", how="outer").sort_values("date")
+            else:
+                frames["benchmark"] = bm_df
+        return frames
     finally:
         conn.close()

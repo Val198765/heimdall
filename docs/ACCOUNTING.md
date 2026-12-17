@@ -51,6 +51,11 @@ exposing a local HTTP API on `localhost:38889/api/v1/`.
   `futures_market_session_symbols`, `futures_market_session_contracts`. Continuous contracts
   are separate symbols from individual contracts; continuous series are for signals, actual
   contracts for accounting.
+- **Index composition / weights**: Norgate exposes point-in-time membership flags (0/1) and
+  current/current-and-past rosters, but **no daily constituent weights** (verified against the
+  installed package/NDU API). For index-universe runs the service therefore attaches the
+  index's own price/total-return series (e.g. `$SPTSX60TR.ca` for `S&P TSX 60`) as a benchmark
+  and computes ex-post relative stats (IR, tracking error, alpha/beta, capture, etc.).
 - **Forex**: primary crosses are named like `USDCAD`, `EURUSD`, etc.; Norgate also provides
   the inverse ("flip") cross for each primary rate. `NorgateLiveSource` expects FX series in
   base-currency-per-1-local-unit convention (e.g. base USD + CAD stock => `CADUSD`), with
@@ -149,7 +154,20 @@ Cash funding: shortfalls in a local currency are automatically converted from ba
 loan) when `allow_margin=True`, otherwise it raises `InsufficientCashError`. Selling proceeds
 stay in local currency (FX exposure); free cash is swept daily to parked cash and is
 liquid (disinvested before external funding). Restricted short collateral is never counted as
-free cash. Daily holdings/cash snapshots expose operating / parked / restricted / free cash.
+
+
+**Cash definitions (UI / API / report):**
+- `operating_cash`: full `asset:cash` balance in local currency, **including** the restricted
+  short-collateral ring-fence.
+- `restricted_cash`: short-sale collateral equal to `short_collateral_ratio` × short market value
+  per currency; not spendable.
+- `unrestricted_operating_cash` = `operating_cash - restricted_cash`.
+- `parked_cash`: free operating cash swept daily into `asset:parked_cash` (unless disabled),
+  earning policy rate − parking spread; still liquid and disinvested first before external
+  funding/FX/margin borrowing.
+- `free_cash` (free/available) = `unrestricted_operating_cash + parked_cash`.
+- `total_cash` = `operating_cash + parked_cash` (balance-sheet cash including restricted);
+  `total_base` / `total_cash_base` convert that total at the day's FX rate.
 
 ## API
 
@@ -164,9 +182,17 @@ free cash. Daily holdings/cash snapshots expose operating / parked / restricted 
 - `POST /api/accounting/{backtest,portfolio,optimize}/start` — background job variants
   returning `{job_id}`; `GET /api/accounting/jobs/{job_id}` reports progress and the final
   result (including `run_id`).
-- `GET /api/accounting/runs`, `GET /api/accounting/runs/{run_id}`, plus
-  `/holdings`, `/ledger`, `/events`, `/trades` and `/export?format=csv|excel|pdf` — browse and
-  export persisted run artifacts. See [docs/API.md](API.md) for query parameters.
+- `GET /api/accounting/runs/{run_id}`, plus `/holdings`, `/ledger`, `/events`, `/trades` and
+  `/export?format=csv|excel|pdf` — inspect/export the latest run's artifacts (there is no run
+  history list; saved strategies can be rerun). See [docs/API.md](API.md) for query parameters.
+- Accounting backtest responses include `benchmark` for `universe_index` runs: the index
+  symbol/name/kind, aligned index NAV/returns, index performance metrics and portfolio-vs-index
+  ex-post comparison metrics (IR, tracking error, active return, beta, alpha, capture, etc.).
+  Calendars/cash fields are explicit: `operating_cash` (full `asset:cash` incl. restricted),
+  `restricted_cash`, `unrestricted_operating_cash`, `parked_cash`, `free_cash`,
+  `total_cash` and base-currency values.
+- Empty strategy weights (`{}` every day) are valid: the run holds 100% cash, sweeps into parked
+  cash and earns policy-rate interest (used by the Cash Parking demo).
 - `GET /api/accounting/books`, `GET /api/accounting/books/{book_id}/trial-balance` — inspect
   persisted ledger books.
 
@@ -249,6 +275,8 @@ against persisted ledger entries) is still next.
 
 - Corporate actions beyond splits/dividends/delisting/index-removal and futures expiry/roll
   (mergers, spin-offs, symbol changes) need explicit capital-event handling.
+- Daily index constituent weights are not provided by Norgate (only membership flags); index
+  allocation/attribution beyond index-level benchmark comparison needs another data source.
 - Broker-style margin (Reg T/CIRO) maintenance calls / liquidation engine is not simulated;
   current margin is auto-borrow in base currency with interest, while short collateral is
   tracked as restricted cash.

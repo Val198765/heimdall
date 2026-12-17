@@ -4,7 +4,7 @@ Trust model: this terminal is operated by an authorized institutional client run
 own code (the whole point is "run custom code, including live") — this is a Jupyter/QuantConnect-
 style trusted-operator research console, not a multi-tenant sandbox for untrusted strangers.
 Builtins are still trimmed to remove the most obviously unnecessary/dangerous ones (file I/O,
-process control, dynamic imports) as a baseline, but this does not provide hard isolation:
+process control, arbitrary dynamic imports) as a baseline, but this does not provide hard isolation:
 a determined user can still exhaust memory/CPU or reach the filesystem via allowed builtins.
 If this terminal is ever exposed to code from users you don't fully trust, this must move to
 subprocess/container isolation with real resource limits before that happens.
@@ -12,6 +12,7 @@ subprocess/container isolation with real resource limits before that happens.
 
 from __future__ import annotations
 
+import builtins
 import time
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -62,7 +63,26 @@ def _resolve_builtins() -> dict:
     return {name: source[name] for name in _SAFE_BUILTIN_NAMES if name in source}
 
 
+def _restricted_import(name, globals=None, locals=None, fromlist=(), level=0):
+    """Permit only lazy internal imports needed by NumPy/Pandas C methods.
+
+    NumPy's ndarray reducers/statistics methods (`.mean()`, `.sum()`, `.max()`, etc.) lazily
+    import ``numpy._core._methods`` using the *calling frame's* ``__builtins__``. Without an
+    ``__import__`` entry in the trimmed builtins namespace, the first such call inside strategy
+    code fails with a confusing ``KeyError: '__import__'``. This shim allows only the
+    numpy/pandas module roots; `import os` (or any other module) still raises ImportError.
+    """
+    root = str(name).split(".", 1)[0]
+    if level != 0 or root not in ("numpy", "pandas"):
+        raise ImportError(
+            "imports are not allowed in strategy code (only internal numpy/pandas lazy "
+            "imports are supported)"
+        )
+    return builtins.__import__(name, globals, locals, fromlist, level)
+
+
 _SAFE_BUILTINS = _resolve_builtins()
+_SAFE_BUILTINS["__import__"] = _restricted_import
 
 
 class StrategyRunError(Exception):
@@ -263,7 +283,9 @@ def run_strategy_code(
         try:
             weights = on_rebalance(snapshot)
         except Exception as exc:
-            raise StrategyRunError(f"Strategy raised an error on {as_of_date}: {exc}") from exc
+            raise StrategyRunError(
+                f"Strategy raised an error on {as_of_date}: {type(exc).__name__}: {exc}"
+            ) from exc
 
         if not isinstance(weights, dict):
             raise StrategyRunError(
@@ -294,14 +316,9 @@ def run_strategy_code(
                 pass
 
     empty_weight_days = sum(1 for r in results if not r["weights"])
-    if results and empty_weight_days == len(results):
-        raise StrategyRunError(
-            "Strategy returned empty weights on every rebalance day. This usually means the "
-            "strategy needs more history than is available at the start of the window (e.g. a "
-            "12-month momentum signal run over a 3-month window) — try a `lookback_days` "
-            "buffer, a later `start` date, or declare `WARMUP_DAYS = <int>` in the strategy "
-            "code itself so this is pre-rolled automatically next time."
-        )
+    # All-empty weights are valid: `{}` means "hold no securities" (100% cash / cash-parking
+    # strategies). The empty_weight_days diagnostic still surfaces a likely insufficient
+    # warmup window without rejecting the run.
 
     diagnostics = RunDiagnostics(
         elapsed_seconds=time.perf_counter() - start_time,

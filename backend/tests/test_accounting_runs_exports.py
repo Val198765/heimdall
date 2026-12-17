@@ -7,6 +7,7 @@ import zipfile
 from decimal import Decimal
 
 import pandas as pd
+import pytest
 from fastapi.testclient import TestClient
 
 from app.accounting import run_store
@@ -55,10 +56,8 @@ def test_run_store_and_export_endpoints(client: TestClient, monkeypatch, tmp_pat
     )
     assert run_id
 
-    runs = client.get("/api/accounting/runs")
-    assert runs.status_code == 200
-    assert runs.json()[0]["run_id"] == run_id
-    assert runs.json()[0]["ledger_balanced"] is True
+    # No run-history archive/list endpoint: only the latest run's artifacts are retained.
+    assert client.get("/api/accounting/runs").status_code == 404
 
     detail = client.get(f"/api/accounting/runs/{run_id}")
     assert detail.status_code == 200 and detail.json()["name"] == "Test Run"
@@ -70,6 +69,17 @@ def test_run_store_and_export_endpoints(client: TestClient, monkeypatch, tmp_pat
     assert body["positions"][0]["quantity"] == float(res.fills[0].quantity)
     cash_ccy = {c["currency"]: c for c in body["cash"]}
     assert cash_ccy["USD"]["parked_cash"] > 0
+    usd_cash = cash_ccy["USD"]
+    assert usd_cash["total_cash"] == pytest.approx(
+        usd_cash["operating_cash"] + usd_cash["parked_cash"]
+    )
+    assert usd_cash["unrestricted_operating_cash"] == pytest.approx(
+        usd_cash["operating_cash"] - usd_cash["restricted_cash"]
+    )
+    assert usd_cash["free_cash"] == pytest.approx(
+        usd_cash["unrestricted_operating_cash"] + usd_cash["parked_cash"]
+    )
+    assert usd_cash["total_cash_base"] == pytest.approx(usd_cash["total_base"])
 
     events = client.get(f"/api/accounting/runs/{run_id}/events").json()["events"]
     assert any(e.get("event") == "dividend" for e in events)
@@ -102,4 +112,24 @@ def test_run_store_and_export_endpoints(client: TestClient, monkeypatch, tmp_pat
     pdf_resp = client.get(f"/api/accounting/runs/{run_id}/export", params={"format": "pdf"})
     assert pdf_resp.status_code == 200
     assert pdf_resp.content[:5] == b"%PDF-"
-    assert len(pdf_resp.content) > 2000
+    assert len(pdf_resp.content) > 10_000
+    from pypdf import PdfReader
+    reader = PdfReader(io.BytesIO(pdf_resp.content))
+    text = "\n".join((page.extract_text() or "") for page in reader.pages)
+    assert len(reader.pages) >= 2
+    assert "SIMULATED BACKTEST" in text
+    assert "Performance summary" in text
+    assert "Monthly portfolio returns" in text
+    assert "Methodology & assumptions" in text
+    assert "Cash definitions" in text or "Definitions." in text
+
+
+def test_new_run_replaces_previous_run_artifacts(monkeypatch, tmp_path):
+    monkeypatch.setattr(run_store, "RUNS_DB_PATH", tmp_path / "runs.sqlite")
+    res, _days = _make_result()
+    payload = _serialize_result(res).model_dump()
+    first_id = run_store.save_run(res, kind="backtest", name="First", serialized=payload)
+    second_id = run_store.save_run(res, kind="backtest", name="Second", serialized=payload)
+    assert first_id != second_id
+    assert run_store.get_run(first_id) is None
+    assert run_store.get_run(second_id)["name"] == "Second"

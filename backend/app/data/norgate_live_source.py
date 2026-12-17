@@ -172,6 +172,45 @@ class NorgateLiveSource:
         roster = self.watchlist_symbols(f"{index_name} Current & Past")
         return [s for s in roster if s and s[0] not in "$#%&"]
 
+    def index_benchmark(self, index_name: str) -> dict[str, str] | None:
+        """Find the tradeable Norgate index-level series for an index watchlist.
+
+        Watchlists include index symbols prefixed with `$` alongside constituents. Prefer the
+        total-return version (e.g. `$SPTSX60TR.ca`) so dividends align with a portfolio's total
+        return; fall back to the price index symbol (`$SPTSX60.ca`). Returns
+        `{"symbol", "name", "kind"}` or None when no index-level series is available.
+        """
+        symbols: list[str] = []
+        for wl in (index_name, f"{index_name} Current & Past"):
+            try:
+                symbols = self.watchlist_symbols(wl)
+            except Exception:
+                symbols = []
+            if any(s.startswith("$") for s in symbols):
+                break
+        dollars = [s for s in symbols if s and s.startswith("$")]
+        if not dollars:
+            return None
+        tr = [
+            s for s in dollars
+            if s.upper().endswith("TR.CA") or s.upper().endswith("TR")
+        ]
+        plain_tr = [s for s in tr if "EW" not in s.upper()]
+        if plain_tr or tr:
+            choice = min(plain_tr or tr, key=len)
+            return {
+                "symbol": choice,
+                "name": f"{index_name} (total return index)",
+                "kind": "total_return_index",
+            }
+        plain = [s for s in dollars if "EW" not in s.upper()] or dollars
+        choice = min(plain, key=len)
+        return {
+            "symbol": choice,
+            "name": f"{index_name} (price index)",
+            "kind": "price_index",
+        }
+
     # -- bars ------------------------------------------------------------------------------
     def fetch_bars(self, symbol: str, start: date, end: date) -> pd.DataFrame:
         """Raw OHLCV + dividends + inferred split factor for one symbol, in memory."""

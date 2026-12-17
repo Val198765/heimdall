@@ -67,6 +67,7 @@ from app.accounting.ledger import (
     Posting,
     d,
 )
+from app.accounting.performance import compute_return_metrics
 from app.core.telemetry import ResourceMonitor
 
 _ONE = Decimal("1")
@@ -156,14 +157,21 @@ class SimulationResult:
     events: list[dict[str, Any]] = field(default_factory=list)
     holdings_history: pd.DataFrame = field(default_factory=pd.DataFrame)
     cash_history: pd.DataFrame = field(default_factory=pd.DataFrame)
+    benchmark: dict[str, Any] = field(default_factory=dict)
 
     def summary(self) -> dict[str, Any]:
+        total_return = (
+            float(self.nav.iloc[-1] / self.nav.iloc[0] - 1)
+            if len(self.nav) and self.nav.iloc[0]
+            else 0.0
+        )
+        metrics = compute_return_metrics(self.returns)
+        metrics["total_return"] = total_return
         return {
             "initial_capital": float(self.nav.iloc[0]) if len(self.nav) else 0.0,
             "final_nav": float(self.nav.iloc[-1]) if len(self.nav) else 0.0,
-            "total_return": float(self.nav.iloc[-1] / self.nav.iloc[0] - 1)
-            if len(self.nav) and self.nav.iloc[0]
-            else 0.0,
+            "total_return": total_return,
+            **metrics,
             "fills": len(self.fills),
             "rejected": len(self.rejected),
             "residuals": len(self.residual_orders),

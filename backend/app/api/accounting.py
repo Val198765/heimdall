@@ -112,6 +112,7 @@ class AccountingBacktestResponse(BaseModel):
     trial_balance: dict = {}
     accounting_identity: dict = {}
     diagnostics: dict = {}
+    benchmark: dict | None = None
 
 
 class AccountingJobResponse(BaseModel):
@@ -197,6 +198,7 @@ def _serialize_result(result) -> AccountingBacktestResponse:
             k: float(v) for k, v in result.ledger.equity_and_earnings().items()
         },
         diagnostics=result.diagnostics,
+        benchmark=getattr(result, "benchmark", None) or None,
     )
 
 
@@ -394,11 +396,6 @@ def run_optimize_route(request: OptimizeRequest) -> AccountingBacktestResponse:
             ok=False, error=safe_error_message(exc, "accounting_optimize")
         )
     return _finalize_run(result, kind="optimize", request=request, request_dict=request.model_dump(mode="json"))
-
-
-@router.get("/runs")
-def list_accounting_runs(limit: int = Query(50, ge=1, le=500)) -> list[dict]:
-    return run_store.list_runs(limit=limit)
 
 
 @router.get("/runs/{run_id}")

@@ -47,7 +47,17 @@ export type AccountingResult = {
     sharpe?: number | null;
     sortino?: number | null;
     calmar?: number | null;
+    omega?: number | null;
     max_drawdown?: number | null;
+    max_drawdown_duration_days?: number;
+    ulcer_index?: number | null;
+    historical_var_95?: number | null;
+    historical_cvar_95?: number | null;
+    skewness?: number | null;
+    kurtosis?: number | null;
+    positive_day_rate?: number | null;
+    best_day?: number | null;
+    worst_day?: number | null;
     trading_days?: number;
     fills?: number;
     rejected?: number;

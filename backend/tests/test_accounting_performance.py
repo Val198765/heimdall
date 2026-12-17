@@ -27,6 +27,7 @@ def test_compute_return_metrics_and_monthly_returns():
     assert metrics["sharpe"] is not None
     assert metrics["max_drawdown"] is not None and metrics["max_drawdown"] <= 0
     assert metrics["positive_day_rate"] is not None
+    assert "omega" in metrics and "historical_var_95" in metrics
 
     monthly = monthly_returns_frame(returns)
     assert list(monthly.index) == [2025]

@@ -9,7 +9,8 @@ pattern and the same single-operator trust model.
 
 ## Status
 
-- **Phase 1 (read-only) — implemented.** 17 tools, 3 resources, 1 prompt.
+- **Phase 1 (read-only) — implemented.** 23 tools (17 original + 6 accounting-engine
+  tools), 3 resources, 1 prompt.
 - **Phase 2 (write tools) — implemented.** `save_strategy` / `update_strategy` /
   `delete_strategy` / `update_settings`, gated behind `HEIMDALL_MCP_ENABLE_WRITE_TOOLS`
   (default **off**), every accepted mutation recorded to an append-only audit log
@@ -112,6 +113,17 @@ With no token set, only stdio is available. The token lives in `backend/.env` on
 | `optimize_portfolio` / `get_optimize_result` | Sleeve-weight optimization (job) + poll |
 | `run_strategy` | Fast synchronous per-rebalance-day weights (small universes) |
 | `get_tear_sheet` | One-page PDF or Excel workbook, base64-encoded |
+| `run_accounting_backtest` | Authoritative ledger-backed backtest (synchronous) using current settings; persists the run as the **latest run** (replacing previous artifacts). Returns `{ok, run_id, summary, benchmark, diagnostics, fills_count, rejected_count, events_count}`; validation errors include a clean `error_code` (e.g. both/neither `symbols`/`universe_index`) |
+| `get_latest_accounting_run` | Metadata, summary, benchmark summary and trimmed result summary for the latest stored accounting run |
+| `get_accounting_holdings` | Latest run's daily holdings, cash (operating/parked/restricted/free) and margin snapshot, optionally for a specific `date` |
+| `get_accounting_ledger` | Latest run's double-entry ledger, paginated and filterable by date range and account prefix |
+| `get_accounting_events` | Latest run's corporate-action/trade event timeline |
+| `export_accounting_fact_sheet` | Latest run export as base64 `{base64, media_type, filename}`: `pdf` fact sheet, `csv` zipped CSV bundle, or `excel` workbook |
+
+These accounting tools are read-only / compute-only — they never place or stage orders. Only
+the latest accounting run is retained (`backend/data/accounting_runs.sqlite`); re-run
+`run_accounting_backtest` to replace it. The read/export tools report a clear "no accounting
+run yet" error until one has been saved.
 
 To backtest a portfolio you've saved in the UI: `list_portfolios` to find its id, then
 `run_saved_portfolio_backtest(portfolio_id, start, end)` and poll with
@@ -232,8 +244,9 @@ non-Docker development; the two are interchangeable since both run the same code
 ## Testing
 
 ```bash
-cd backend && .venv/Scripts/python -m pytest tests/test_mcp_tools.py -q
+cd backend && .venv/Scripts/python -m pytest tests/test_mcp_tools.py tests/test_mcp_accounting_tools.py -q
 ```
 
 The tests drive tools directly through `FastMCP.call_tool` against the same `FakeFeed`
-fixtures the API tests use, so they're hermetic and fast (no real Norgate/DuckDB dependency).
+fixtures the API tests use, and the accounting tools against a synthetic in-memory source with
+an isolated run store, so they're hermetic and fast (no real Norgate/DuckDB dependency).

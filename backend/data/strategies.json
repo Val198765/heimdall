@@ -38,10 +38,8 @@
     "id": "example_cash_parking",
     "name": "Cash Parking / Sweep Demo",
     "code": "# Cash-parking demo: hold no securities so the ledger sweeps idle cash into parked cash\n# earning the policy rate minus the parking spread (SOFR/CORRA proxy from Settings).\nREBALANCE_FREQUENCY = \"daily\"\n\n\ndef on_rebalance(snapshot):\n    return {}\n",
-    "symbols": [
-      "RY.ca"
-    ],
-    "universe_index": null
+    "symbols": null,
+    "universe_index": "S&P TSX 60"
   },
   {
     "id": "example_liquidity_filtered",

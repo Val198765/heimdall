@@ -220,6 +220,59 @@ export function AccountingResultPanel({ result }: { result: AccountingResult | n
             ))}
           </div>
 
+          <section className="panel p-3">
+            <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+              <span className="panel-label">Ex-post risk &amp; return statistics</span>
+              <span className="text-[10.5px]" style={{ color: "var(--text-muted)" }}>
+                Daily returns, annualized with 252 trading days, risk-free 0%, net of modelled costs
+              </span>
+            </div>
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+              <table className="tabular w-full text-[11.5px]">
+                <tbody>
+                  {([
+                    ["Annualized return", fmtPct(result.summary.annualized_return)],
+                    ["Annualized volatility", fmtPct(result.summary.annualized_vol)],
+                    ["Sharpe ratio", fmtNum(result.summary.sharpe)],
+                    ["Sortino ratio", fmtNum(result.summary.sortino)],
+                    ["Calmar ratio", fmtNum(result.summary.calmar)],
+                    ["Omega ratio", fmtNum(result.summary.omega)],
+                    ["Max drawdown", fmtPct(result.summary.max_drawdown)],
+                    ["Max drawdown duration (days)", fmtNum(result.summary.max_drawdown_duration_days, 0)],
+                    ["Ulcer index", fmtPct(result.summary.ulcer_index)],
+                    ["Positive day rate", fmtPct(result.summary.positive_day_rate)],
+                  ] as [string, string][]).map(([label, value]) => (
+                    <tr key={label} style={{ borderBottom: "1px solid var(--border)" }}>
+                      <td className="py-0.5">{label}</td>
+                      <td className="py-0.5 text-right">{value}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <table className="tabular w-full text-[11.5px]">
+                <tbody>
+                  {([
+                    ["VaR 95% (daily, historical)", fmtPct(result.summary.historical_var_95)],
+                    ["CVaR 95% (daily, historical)", fmtPct(result.summary.historical_cvar_95)],
+                    ["Skewness (daily)", fmtNum(result.summary.skewness)],
+                    ["Excess kurtosis (daily)", fmtNum(result.summary.kurtosis)],
+                    ["Best day", fmtPct(result.summary.best_day)],
+                    ["Worst day", fmtPct(result.summary.worst_day)],
+                    ["Trading days", String(result.summary.trading_days ?? result.nav.length)],
+                    ["Fills", String(result.summary.fills ?? 0)],
+                    ["Rejected / residual orders", `${result.summary.rejected ?? 0} / ${result.summary.residuals ?? 0}`],
+                    ["Ledger balanced", result.trial_balance.balanced ? "Yes" : "No"],
+                  ] as [string, string][]).map(([label, value]) => (
+                    <tr key={label} style={{ borderBottom: "1px solid var(--border)" }}>
+                      <td className="py-0.5">{label}</td>
+                      <td className="py-0.5 text-right">{value}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
           {sleeves.length > 0 && (
             <section className="panel p-3">
               <div className="panel-label mb-2">
@@ -264,7 +317,7 @@ export function AccountingResultPanel({ result }: { result: AccountingResult | n
                   Benchmark comparison — {result.benchmark.name} ({result.benchmark.symbol})
                 </span>
                 <span className="text-[10.5px]" style={{ color: "var(--text-muted)" }}>
-                  Point-in-time index universe · {result.benchmark.kind.replaceAll("_", " ")} · returns shown vs risk-free 0%
+                  PIT index benchmark · {result.benchmark.kind.replaceAll("_", " ")} · Norgate membership/price data (no daily constituent weights) · rf 0%
                 </span>
               </div>
               <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
@@ -285,8 +338,15 @@ export function AccountingResultPanel({ result }: { result: AccountingResult | n
                         ["Annualized volatility", result.summary.annualized_vol, result.benchmark.metrics.annualized_vol, null, true],
                         ["Sharpe", result.summary.sharpe, result.benchmark.metrics.sharpe, null, false],
                         ["Sortino", result.summary.sortino, result.benchmark.metrics.sortino, null, false],
-                        ["Max drawdown", result.summary.max_drawdown, result.benchmark.metrics.max_drawdown, null, true],
                         ["Calmar", result.summary.calmar, result.benchmark.metrics.calmar, null, false],
+                        ["Omega", result.summary.omega, result.benchmark.metrics.omega, null, false],
+                        ["Max drawdown", result.summary.max_drawdown, result.benchmark.metrics.max_drawdown, null, true],
+                        ["Max drawdown duration (days)", result.summary.max_drawdown_duration_days, result.benchmark.metrics.max_drawdown_duration_days, null, false],
+                        ["Ulcer index", result.summary.ulcer_index, result.benchmark.metrics.ulcer_index, null, true],
+                        ["VaR 95% (daily)", result.summary.historical_var_95, result.benchmark.metrics.historical_var_95, null, true],
+                        ["CVaR 95% (daily)", result.summary.historical_cvar_95, result.benchmark.metrics.historical_cvar_95, null, true],
+                        ["Positive day rate", result.summary.positive_day_rate, result.benchmark.metrics.positive_day_rate, null, true],
+                        ["Best day", result.summary.best_day, result.benchmark.metrics.best_day, null, true],
                       ] as [string, number | null | undefined, number | null | undefined, number | null | undefined, boolean][]).map(([label, port, bm, active, isPct]) => (
                         <tr key={label} style={{ borderTop: "1px solid var(--border)" }}>
                           <td className="py-1">{label}</td>
@@ -319,8 +379,16 @@ export function AccountingResultPanel({ result }: { result: AccountingResult | n
                         ["Appraisal ratio", result.benchmark.comparison.appraisal_ratio, false],
                         ["Up capture", result.benchmark.comparison.up_capture, false],
                         ["Down capture", result.benchmark.comparison.down_capture, false],
+                        ["Treynor ratio", result.benchmark.comparison.treynor_ratio, false],
+                        ["M2 absolute", result.benchmark.comparison.m2_absolute, true],
+                        ["M2 alpha", result.benchmark.comparison.m2_alpha, true],
                         ["Correlation", result.benchmark.comparison.correlation, false],
                         ["R-squared", result.benchmark.comparison.r_squared, false],
+                        ["Ulcer index", result.benchmark.comparison.ulcer_index, true],
+                        ["Omega ratio", result.benchmark.comparison.omega, false],
+                        ["Skewness", result.benchmark.comparison.skewness, false],
+                        ["Excess kurtosis", result.benchmark.comparison.kurtosis, false],
+                        ["Benchmark Sharpe", result.benchmark.comparison.benchmark_sharpe, false],
                       ] as [string, number | null | undefined, boolean][]).map(([label, value, isPct]) => (
                         <tr key={label} style={{ borderTop: "1px solid var(--border)" }}>
                           <td className="py-1">{label}</td>

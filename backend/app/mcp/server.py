@@ -38,7 +38,10 @@ def build_mcp() -> FastMCP:
         "Heimdall quant portfolio terminal -- access to its local data cache, "
         "saved strategies/portfolios, backtests, optimizations, reports, and live reads. "
         "Use run_backtest/run_portfolio_backtest/optimize_portfolio to start heavy compute "
-        "and poll with the matching *_result tool. Reports come back base64-encoded."
+        "and poll with the matching *_result tool. Use run_accounting_backtest for the "
+        "authoritative ledger-backed backtest, then read the latest run with "
+        "get_latest_accounting_run/get_accounting_holdings/get_accounting_ledger/"
+        "get_accounting_events/export_accounting_fact_sheet. Reports come back base64-encoded."
     )
     if settings.mcp_enable_write_tools:
         instructions += (

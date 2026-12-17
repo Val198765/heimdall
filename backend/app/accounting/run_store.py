@@ -256,6 +256,28 @@ def get_run(run_id: str) -> dict[str, Any] | None:
         conn.close()
 
 
+def latest_run_id() -> str | None:
+    """Return the id of the stored latest run, or None if no run has been saved yet."""
+    if not RUNS_DB_PATH.exists():
+        return None
+    conn = _connect()
+    try:
+        row = conn.execute(
+            "SELECT run_id FROM runs ORDER BY created_at DESC, rowid DESC LIMIT 1"
+        ).fetchone()
+        return row[0] if row is not None else None
+    finally:
+        conn.close()
+
+
+def get_latest_run() -> dict[str, Any] | None:
+    """Return the full stored latest run (same shape as `get_run`), or None if absent."""
+    run_id = latest_run_id()
+    if run_id is None:
+        return None
+    return get_run(run_id)
+
+
 def get_holdings(run_id: str, date_str: str | None = None) -> dict[str, Any]:
     if not RUNS_DB_PATH.exists():
         return {"dates": [], "date": None, "positions": [], "cash": [], "margin": {}}

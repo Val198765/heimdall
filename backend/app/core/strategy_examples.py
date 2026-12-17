@@ -288,7 +288,7 @@ STRATEGY_EXAMPLES: list[dict[str, Any]] = [
         "name": "Cash Parking / Sweep Demo",
         "description": "Holds cash so the ledger sweeps into parked cash and accrues policy-rate interest.",
         "code": CASH_PARKING,
-        "symbols": ["RY.ca"],
+        "universe_index": "S&P TSX 60",
     },
     {
         "id": "example_liquidity_filtered",

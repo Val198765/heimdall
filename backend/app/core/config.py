@@ -49,6 +49,14 @@ class Settings(BaseSettings):
     agent_base_url: str = "https://api.openai.com/v1"
     agent_model: str = "gpt-4o-mini"
 
+    # Background EOD NAV snapshot scheduler (app/core/nav_snapshot.py). Runs on weekdays at/after
+    # `nav_snapshot_time_utc` (UTC HH:MM; 21:05 UTC is after the US close in EST and EDT) and
+    # records one `final=True` NAV row per day via the same IBKR account read the API uses.
+    # Disabled under pytest by main.py regardless; also skipped if this flag is false.
+    nav_snapshot_enabled: bool = True
+    nav_snapshot_time_utc: str = "21:05"
+    nav_snapshot_check_interval_seconds: int = 60
+
     # Legacy Parquet cache auto-sync loop (app/core/auto_sync.py). Default FALSE: market data is
     # fetched per-run in memory through Norgate's NDU HTTP API (no persistent vendor-data cache).
     # The legacy sync script remains available for the old research engine, but is opt-in only.

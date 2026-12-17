@@ -12,7 +12,7 @@ import csv
 import io
 import uuid
 from dataclasses import dataclass
-from datetime import date
+from datetime import UTC, date, datetime
 
 from fastapi import APIRouter, Query, Response
 from pydantic import BaseModel
@@ -31,6 +31,7 @@ from app.live.ex_post_performance import ExPostPerformanceResult, compute_ex_pos
 from app.live.execution import IBKRExecutionAdapter, PaperGuardError
 from app.live.pnl_drivers import PnlDriver, PnlDriversResult, compute_yesterday_drivers
 from app.live.rebalance import RebalanceStats, TradeInstruction
+from app.live.reconciliation import ReconciliationReport, build_reconciliation_report
 from app.live.contracts import parse_futures_symbol
 from app.live.target_weights import compute_live_target_portfolio, latest_close_prices
 
@@ -254,6 +255,49 @@ def get_open_orders() -> OrdersResponse:
             )
             for o in orders
         ],
+    )
+
+
+@router.get("/reconciliation", response_model=ReconciliationReport)
+def get_reconciliation() -> ReconciliationReport:
+    """Read-only preview comparing the actual IBKR paper account against the local blotter.
+
+    Fetches only `get_account()` + `list_open_orders()` (read-only broker calls) plus the local
+    blotter log; never places, modifies, or cancels orders. Position differences are marked
+    informational because prior/external holdings are expected; order-status/fill gaps surface
+    as warning checks. Execution/commission reports are deliberately not fetched (see
+    `live/reconciliation.py`'s limitation note)."""
+    adapter = IBKRExecutionAdapter()
+    try:
+        account = adapter.get_account()
+    except Exception as exc:  # noqa: BLE001 - surface connection/broker errors to the caller
+        return ReconciliationReport(
+            ok=False,
+            as_of=datetime.now(UTC).isoformat(),
+            error=safe_error_message(exc, "live"),
+        )
+
+    open_orders = []
+    open_orders_error: str | None = None
+    try:
+        open_orders = adapter.list_open_orders()
+    except Exception as exc:  # noqa: BLE001 - degrade gracefully with a warning check
+        open_orders_error = safe_error_message(exc, "live")
+
+    try:
+        entries = load_blotter()
+    except Exception as exc:  # noqa: BLE001 - surface corrupt blotter errors to the caller
+        return ReconciliationReport(
+            ok=False,
+            as_of=datetime.now(UTC).isoformat(),
+            error=safe_error_message(exc, "live"),
+        )
+
+    return build_reconciliation_report(
+        account=account,
+        blotter_entries=entries,
+        open_orders=open_orders,
+        open_orders_error=open_orders_error,
     )
 
 

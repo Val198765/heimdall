@@ -22,6 +22,7 @@ from app.api.strategy_library import router as strategy_library_router
 from app.api.symbols import router as symbols_router
 from app.api.universes import router as universes_router
 from app.api.weighting_library import router as weighting_library_router
+from app.core import nav_snapshot
 from app.core.config import settings
 from app.data.ndu_control import auto_start_ndu_if_needed
 
@@ -32,10 +33,26 @@ async def lifespan(app: FastAPI):
     # under pytest so hermetic tests never launch host applications or wait on the NDU socket.
     if settings.ndu_auto_start and "PYTEST_CURRENT_TEST" not in os.environ:
         threading.Thread(target=auto_start_ndu_if_needed, daemon=True, name="ndu-autostart").start()
+
+    # Background EOD NAV snapshot scheduler: captures a final NAV row once per weekday after the
+    # configured UTC cutoff even if nobody has the UI open. Skipped under pytest and when
+    # HEIMDALL_NAV_SNAPSHOT_ENABLED=false; errors inside the loop are caught/logged there.
+    nav_snapshot_stop = threading.Event()
+    nav_snapshot_thread: threading.Thread | None = None
+    if settings.nav_snapshot_enabled and "PYTEST_CURRENT_TEST" not in os.environ:
+        nav_snapshot_thread = threading.Thread(
+            target=nav_snapshot.run_loop,
+            args=(nav_snapshot_stop,),
+            daemon=True,
+            name="nav-snapshot",
+        )
+        nav_snapshot_thread.start()
     try:
         yield
     finally:
-        pass
+        nav_snapshot_stop.set()
+        if nav_snapshot_thread is not None:
+            nav_snapshot_thread.join(timeout=2.0)
 
 
 app = FastAPI(title=settings.app_name, lifespan=lifespan)

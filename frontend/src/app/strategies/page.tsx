@@ -39,8 +39,8 @@ export default function StrategiesPage() {
   const [library, setLibrary] = useState<SavedStrategy[]>([]);
   const [saveStatus, setSaveStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
 
-  const [universeMode, setUniverseMode] = useState<"symbols" | "index">("symbols");
-  const [symbols, setSymbols] = useState("RY.ca,BMO.ca,CNR.ca");
+  const [universeMode, setUniverseMode] = useState<"symbols" | "index">("index");
+  const [symbols, setSymbols] = useState("");
   const [universeIndex, setUniverseIndex] = useState("S&P TSX 60");
   const [start, setStart] = useState("2025-06-02");
   const [end, setEnd] = useState("2026-12-15");
@@ -198,19 +198,27 @@ export default function StrategiesPage() {
                 value={universeMode}
                 onChange={(e) => setUniverseMode(e.target.value as "symbols" | "index")}
               >
-                <option value="symbols">Fixed symbol list</option>
-                <option value="index">Point-in-time index</option>
+                <option value="index">Point-in-time index universe (whole index + benchmark)</option>
+                <option value="symbols">Fixed symbols (advanced / custom)</option>
               </select>
             </label>
             {universeMode === "symbols" ? (
               <label className="block">
-                <span className="panel-label mb-1 block">Symbols</span>
+                <span className="panel-label mb-1 block">Symbols (advanced / custom list)</span>
                 <SymbolTypeahead value={symbols} onChange={setSymbols} />
+                <span className="mt-1 block text-[10px] leading-snug" style={{ color: "var(--text-muted)" }}>
+                  Usually leave this on the point-in-time index universe. Fixed tickers are for
+                  custom use cases or names embedded in strategy code, not the default workflow.
+                </span>
               </label>
             ) : (
               <label className="block">
-                <span className="panel-label mb-1 block">Index</span>
+                <span className="panel-label mb-1 block">Index / benchmark</span>
                 <UniversePicker value={universeIndex} onChange={setUniverseIndex} />
+                <span className="mt-1 block text-[10px] leading-snug" style={{ color: "var(--text-muted)" }}>
+                  Runs over the whole point-in-time index universe and automatically compares
+                  performance against the index&apos;s price/total-return series.
+                </span>
               </label>
             )}
             <div className="grid grid-cols-2 gap-2">

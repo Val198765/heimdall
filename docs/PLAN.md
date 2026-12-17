@@ -16,15 +16,16 @@ work queue and changelog here whenever a session ships, uncovers or re-prioritis
 | Norgate Data Updater (NDU) | ✅ Connected | Windows host NDU at `:38889`; host auto-start supervisor at `:38890` |
 | IBKR paper account | ✅ Connected | `/api/live/account` connected (paper account), auto-login with current image; no 2FA needed |
 | Accounting engine | ✅ Authoritative | double-entry ledger, whole shares / integer futures, auction fills, ADV caps, FX/margin, shorts + 102% collateral, borrow fees, short dividends, cash parking, futures rolls, events |
-| Strategy Console | ✅ Shipped | minimal code/universe/dates, saved strategy library (11 seeded examples), no run-history UI; result tabs Summary / Daily Holdings / Events / Ledger / Trades |
+| Strategy Console | ✅ Shipped | minimal code/universe/dates, saved strategy library (11 seeded examples), no run-history UI; defaults to point-in-time index universe + index benchmark (fixed tickers marked advanced); full ex-post stats table (Sharpe/Sortino/Calmar/Omega/drawdown/ulcer/VaR/CVaR/skew/kurtosis/etc.) + expanded benchmark comparison; result tabs Summary / Daily Holdings / Events / Ledger / Trades |
 | Portfolio Builder / Risk & Optimization | ✅ Shipped | ledger-backed sleeves, optimization and re-simulation; same cash/short/futures settings |
 | Exports | ✅ Shipped | CSV zip, Excel workbook, institutional PDF fact sheet (benchmark, monthly returns, charts, composition, cash definitions, costs, methodology, simulated disclaimer) |
 | Index benchmark comparison | ✅ Shipped | `universe_index` runs attach Norgate index level series (e.g. `$SPTSX60TR.ca`) + ex-post IR/TE/alpha/beta/capture metrics; shown in UI and PDF |
-| Live paper trading | ✅ Core shipped / ⚠️ verify orders | unified accounting signal path, Settings/overrides, shorts, futures multipliers, MKT for futures/FX, symbol normalisation (`.ca`, share classes, dated futures), TSE routing; **no paper orders submitted yet** (previews only) |
+| Live paper trading | ✅ Core shipped / ⚠️ verify orders | unified accounting signal path, Settings/overrides, shorts, futures multipliers, MKT for futures/FX, symbol normalisation (`.ca`, share classes, dated futures), TSE routing; **no paper orders submitted yet** (previews only); read-only `GET /api/live/reconciliation` compares broker account/open orders with blotter |
 | Cash clarity | ✅ Shipped | API/UI/report define Operating (total), Restricted collateral, Unrestricted operating, Parked (swept), Free/available, Total cash, Base value |
 | Strategies runtime sandbox | ✅ Fixed / ⚠️ bounded | guarded NumPy/Pandas internal imports; empty weights = 100% cash allowed; strategy timeout exists, no hard process kill for a hung call |
-| MCP / AI assistant | ⚠️ Legacy/partial | existing MCP/agent tools mostly target the legacy backtest engine and do not expose the new accounting runs/benchmarks/ledger tools |
-| Backend verification | ✅ 655 tests pass | `backend/.venv/Scripts/python.exe -m pytest -q`; ruff clean |
+| MCP / AI assistant | ✅ Accounting tools added | 6 read-only MCP tools now cover run accounting backtest, latest run, holdings, ledger, events and fact-sheet export; legacy research tools still exist for the old fast engine |
+| Scheduled EOD NAV snapshot | ✅ Shipped | `core/nav_snapshot.py` daemon thread captures a final weekday snapshot at 21:05 UTC (configurable via `HEIMDALL_NAV_SNAPSHOT_*`); dedupes per UTC day, safe under tests / broker errors |
+| Backend verification | ✅ 677 tests pass | `backend/.venv/Scripts/python.exe -m pytest -q`; ruff clean |
 | Frontend verification | ✅ Clean | `npx tsc --noEmit`, `npm run lint`, `npm run build` |
 
 ### Startup after a reboot
@@ -92,22 +93,31 @@ cd frontend && npx tsc --noEmit -p tsconfig.json && npm run lint && npm run buil
   price/total-return series and current fundamentals — **no daily index constituent weights**.
   Index-level benchmark comparison is implemented; weighted index attribution needs another data
   source.
+- Current session (pending commit) — **Strategy ex-post + benchmark + agents' work**
+  - Strategy Console ex-post metrics expanded in API/UI/PDF: Omega, VaR/CVaR, skewness/kurtosis,
+    drawdown duration, ulcer index, positive-day rate, best/worst day; benchmark table expanded;
+    Strategy Console defaults to PIT index universe and labels fixed symbols as advanced/custom;
+    Cash Parking example now uses the index universe instead of a single ticker.
+  - MCP accounting tools (agent): `run_accounting_backtest`, `get_latest_accounting_run`,
+    `get_accounting_holdings`, `get_accounting_ledger`, `get_accounting_events`,
+    `export_accounting_fact_sheet` + docs `docs/MCP.md`.
+  - Live reliability (agent): backend EOD NAV snapshot scheduler + `GET /api/live/reconciliation`
+    read-only broker-vs-blotter reconciliation with checks/limitations + tests.
 
 ---
 
 ## 3. Work queue — what needs to be done now
 
 ### P0 — Close the live-to-ledger loop
-- [ ] **Broker-vs-ledger trade reconciliation**: pull IBKR executions/commissions (or parse
-      paper account activity/flex report) and reconcile actual fills/commissions vs blotter and
-      ledger expectations; surface mismatches. No paper orders have been submitted yet, so run
-      one small smoke rebalance on paper before reconciling.
+- [~] **Broker-vs-blotter reconciliation preview**: `GET /api/live/reconciliation` shipped
+      (read-only account/open-orders vs blotter checks + limitations). **Still open:** pull IBKR
+      executions/commission reports (or paper activity/Flex) and reconcile actual fills and
+      commissions vs blotter/ledger expectations.
 - [ ] **Verify live submission path end-to-end on paper** with a tiny book (equity first; then
       check futures/FX MKT orders if desired), including margin gate, blotter persistence, and
       pending-action confirm flow.
-- [ ] **Backend-side EOD NAV snapshot job** (still open from 2026-08-14): `/live` NAV history is
-      currently captured only when `/live/account` is polled; add a scheduled backend job so a
-      day with no open browser still gets a closing mark.
+- [x] **Backend-side EOD NAV snapshot job**: daemon thread captures one `final` weekday snapshot
+      at 21:05 UTC (configurable), independent of UI polling; deduped per UTC day.
 
 ### P1 — Product consistency / UX follow-ups
 - [ ] **UX/defaults audit (#19 in `FUTURE_IDEAS.md`)**
@@ -116,9 +126,9 @@ cd frontend && npx tsc --noEmit -p tsconfig.json && npm run lint && npm run buil
   - add clear warning/coupling for `max_gross_leverage > 1.0` with `allow_revolver=false` under
     Reg T (currently easy to select a self-liquidating combo)
   - simplify redundant controls across Strategy Console / Portfolio / Risk / Settings
-- [ ] **MCP / assistant accounting tools**: expose accounting engine runs (with run_id latest
-      artifacts), benchmark metrics, holdings/ledger/events and fact-sheet export; retire or
-      clearly mark legacy-engine-only MCP tools. Keep human-confirm gate for live actions.
+- [x] **MCP / assistant accounting tools**: six read-only accounting tools shipped with tests and
+      `docs/MCP.md` updates. Remaining polish: clearly mark legacy-engine-only research tools in
+      docs/UI and consider adding a strategy-run convenience tool for index universes.
 - [ ] **Better Norgate data coverage status** in UI for trial/real entitlement mismatches
       (e.g. held US names without vendor coverage currently fall back to broker marks).
 - [ ] Decide whether to offer an **equal-weight PIT index composition approximation** in UI

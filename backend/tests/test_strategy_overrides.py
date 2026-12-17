@@ -133,5 +133,8 @@ def test_example_strategies_are_normal_library_entries(client: TestClient, tmp_p
     assert len(strategies) >= 8
     assert any(s["name"] == "Long/Short Low Volatility (Dollar-Neutral)" for s in strategies)
     assert any(s["name"].startswith("ES Futures Trend") for s in strategies)
+    cash_parking = next(s for s in strategies if s["name"] == "Cash Parking / Sweep Demo")
+    assert cash_parking["universe_index"] == "S&P TSX 60"
+    assert cash_parking["symbols"] is None
     # No separate examples endpoint/silo in the API.
     assert client.get("/api/strategy-library/examples").status_code == 405 or client.get("/api/strategy-library/examples").status_code == 404

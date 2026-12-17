@@ -251,7 +251,7 @@ def plan_target_orders(
         if symbol not in prices_local:
             if abs(weight) < 1e-12 and current == 0:
                 continue
-            side = "BUY" if weight * nav >= 0 else "SELL"
+            side = "BUY" if weight_dec * nav >= 0 else "SELL"
             rejected.append(
                 RejectedOrder(symbol, side, Decimal("0"), "no_price", day, weight)
             )

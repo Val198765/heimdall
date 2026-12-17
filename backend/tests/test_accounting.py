@@ -552,3 +552,14 @@ def test_simulator_delisting_liquidation_after_grace_period():
     assert result.exposure.iloc[-1]["securities"] == pytest.approx(0.0)
     assert result.exposure.iloc[-1]["cash"] == pytest.approx(90_000.0, abs=0.01)
     assert result.final_trial_balance["balanced"] is True
+
+
+def test_plan_target_orders_missing_price_does_not_raise_decimal_type_error():
+    instruments = InstrumentMaster({"AAA": _equity("AAA")})
+    # Weight on a symbol with no price available on the day: must record a clean rejection
+    # (this used to raise TypeError: unsupported operand float * Decimal).
+    orders, rejected = plan_target_orders(
+        {"AAA": 0.5}, {}, 100_000, {}, {"USD": 1.0}, instruments, day=date(2025, 1, 6)
+    )
+    assert orders == []
+    assert any(r.symbol == "AAA" and r.reason == "no_price" for r in rejected)

@@ -315,3 +315,44 @@ def test_accounting_portfolio_and_optimize_routes_use_settings(client, monkeypat
     })
     assert resp.status_code == 200
     assert resp.json()["ok"] is True
+
+
+def test_accounting_job_start_and_poll_reports_progress_phase(client, monkeypatch):
+    from app.api import accounting as acc_api
+    import time
+    from app.accounting.simulator import SimulationResult
+    from app.accounting.ledger import Ledger
+
+    def fake_run(req, progress_cb=None, source=None):
+        if progress_cb:
+            progress_cb(2, 5, "Fetching price history")
+            progress_cb(5, 5, "Simulating ledger")
+        nav = pd.Series([100.0, 101.0], index=pd.to_datetime(["2025-01-02", "2025-01-03"]))
+        return SimulationResult(
+            nav=nav, returns=nav.pct_change().fillna(0), ledger=Ledger("CAD"), fills=[],
+            rejected=[], residual_orders=[], exposure=pd.DataFrame(),
+            cash_by_currency=pd.DataFrame(), cost_totals={},
+            final_trial_balance={"base_currency": "CAD", "rows": [], "total_debit": 0,
+                                 "total_credit": 0, "balanced": True},
+            diagnostics={}, events=[],
+        )
+
+    monkeypatch.setattr(acc_api, "run_accounting_backtest", fake_run)
+    resp = client.post("/api/accounting/backtest/start", json={
+        "code": "def on_rebalance(s):\n    return {}",
+        "symbols": ["AAA"], "start": "2025-01-02", "end": "2025-01-10",
+    })
+    assert resp.status_code == 200
+    job_id = resp.json()["job_id"]
+    body = None
+    for _ in range(100):
+        r = client.get(f"/api/accounting/jobs/{job_id}")
+        assert r.status_code == 200
+        body = r.json()
+        if body["status"] != "running":
+            break
+        time.sleep(0.01)
+    assert body["status"] == "done"
+    assert body["phase"] == "Simulating ledger"
+    assert body["completed"] == 5 and body["total"] == 5
+    assert body["result"]["ok"] is True

@@ -10,6 +10,7 @@ dividend, split, interest accrual and FX conversion flows through the double-ent
 
 from __future__ import annotations
 
+import inspect
 from bisect import bisect_right
 from dataclasses import dataclass, field
 from datetime import date, timedelta
@@ -30,6 +31,11 @@ from app.core.settings_store import (
     EngineSettings,
     default_simulation_config,
     load_settings,
+)
+from app.core.strategy_overrides import (
+    StrategyOverrides,
+    apply_overrides_to_settings_dict,
+    parse_strategy_overrides,
 )
 from app.data.norgate_live_source import (
     NorgateLiveSource,
@@ -178,6 +184,7 @@ class AccountingBacktestRequestData:
     delisting_haircut_bps: float = 1000.0
     max_gross_leverage: float | None = None
     min_cash_pct: float = 0.0
+    applied_strategy_settings: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_settings(
@@ -192,7 +199,18 @@ class AccountingBacktestRequestData:
         lookback_days: int = 0,
         rebalance_frequency: str | None = None,
     ) -> "AccountingBacktestRequestData":
-        sim = default_simulation_config(settings)
+        overrides = parse_strategy_overrides(code)
+        effective = settings
+        if overrides.settings:
+            effective = EngineSettings.model_validate(
+                apply_overrides_to_settings_dict(settings.model_dump(), overrides)
+            )
+        sim = default_simulation_config(effective)
+        effective_lookback = max(
+            lookback_days,
+            overrides.warmup_days or 0,
+            overrides.lookback_days or 0,
+        )
         return cls(
             code=code,
             start=start,
@@ -201,8 +219,12 @@ class AccountingBacktestRequestData:
             universe_index=universe_index,
             base_currency=sim.base_currency,
             initial_capital=sim.initial_capital,
-            lookback_days=lookback_days,
-            rebalance_frequency=rebalance_frequency or settings.rebalance_frequency,
+            lookback_days=effective_lookback,
+            rebalance_frequency=(
+                overrides.rebalance_frequency
+                or rebalance_frequency
+                or effective.rebalance_frequency
+            ),
             execution=sim.execution,
             cash_parking_spread=sim.cash_parking_spread,
             margin_spread=sim.margin_spread,
@@ -210,14 +232,15 @@ class AccountingBacktestRequestData:
             allow_margin=sim.allow_margin,
             mer_annual=sim.mer_annual,
             default_policy_rate=sim.default_policy_rate,
-            policy_rate_symbols=dict(settings.policy_rate_symbols),
-            fx_symbols=dict(settings.fx_symbols),
-            max_workers=max(1, int(settings.norgate_max_workers)),
+            policy_rate_symbols=dict(effective.policy_rate_symbols),
+            fx_symbols=dict(effective.fx_symbols),
+            max_workers=max(1, int(effective.norgate_max_workers)),
             auto_repay_margin=sim.auto_repay_margin,
             delisting_grace_sessions=sim.delisting_grace_sessions,
             delisting_haircut_bps=sim.delisting_haircut_bps,
-            max_gross_leverage=settings.max_gross_leverage,
-            min_cash_pct=settings.min_cash_pct,
+            max_gross_leverage=effective.max_gross_leverage,
+            min_cash_pct=effective.min_cash_pct,
+            applied_strategy_settings=overrides.as_dict(),
         )
 
 
@@ -231,6 +254,28 @@ class _PreparedUniverse:
     membership_frame: pd.DataFrame | None
 
 
+def _invoke_source(fn, *args, progress_cb=None, minimal=None, **kwargs):
+    """Call a NorgateLiveSource method, passing progress/minimal kwargs only if supported
+    (keeps lightweight test doubles working without boilerplate)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if progress_cb is not None and "progress_cb" in params:
+        kwargs["progress_cb"] = progress_cb
+    if minimal is not None and "minimal" in params:
+        kwargs["minimal"] = minimal
+    return fn(*args, **kwargs)
+
+
+def _emit(cb, done: int, total: int, phase: str) -> None:
+    if cb is not None:
+        try:
+            cb(int(done), int(total), phase)
+        except Exception:
+            pass
+
+
 def _prepare_universe(
     source: NorgateLiveSource,
     *,
@@ -239,6 +284,7 @@ def _prepare_universe(
     start: date,
     end: date,
     fetch_start: date,
+    progress_cb=None,
 ) -> _PreparedUniverse:
     if universe_index:
         roster = source.index_roster(universe_index)
@@ -246,12 +292,16 @@ def _prepare_universe(
         roster = list(symbols or [])
     if not roster:
         raise ValueError("Universe resolved to zero symbols")
-    raw_bars = source.load_bars_bulk(roster, fetch_start, end)
+    raw_bars = _invoke_source(
+        source.load_bars_bulk, roster, fetch_start, end, progress_cb=progress_cb
+    )
     raw_bars = {s: df for s, df in raw_bars.items() if df is not None and not df.empty}
     if not raw_bars:
         raise ValueError("Norgate returned no price data for the requested universe/window")
     signal_bars = {s: strategy_signal_bars(df) for s, df in raw_bars.items()}
-    instruments = source.load_instruments_bulk(roster)
+    instruments = _invoke_source(
+        source.load_instruments_bulk, roster, minimal=True, progress_cb=progress_cb
+    )
     instruments = {
         s: inst for s, inst in instruments.items() if s in raw_bars and inst is not None
     }
@@ -262,8 +312,10 @@ def _prepare_universe(
     membership: dict[date, set[str]] | None = None
     membership_frame = None
     if universe_index:
-        membership = source.load_index_membership(
-            universe_index, roster, fetch_start, end
+        membership = _invoke_source(
+            source.load_index_membership,
+            universe_index, roster, fetch_start, end,
+            progress_cb=progress_cb,
         )
         membership_frame = membership_map_to_frame(membership, roster)
     return _PreparedUniverse(
@@ -286,6 +338,7 @@ def _strategy_weights(
     end: date,
     lookback_days: int,
     rebalance_freq: str,
+    progress_cb=None,
 ) -> tuple[dict[pd.Timestamp, dict[str, float]], list[pd.Timestamp], Any]:
     feed = InMemorySignalFeed(
         prepared.signal_bars,
@@ -302,6 +355,7 @@ def _strategy_weights(
         universe_index=universe_index,
         lookback_days=lookback_days,
         enforce_membership_eligibility=True,
+        progress_cb=progress_cb,
     )
     if not records:
         raise ValueError("Strategy produced no rebalance records")
@@ -319,6 +373,7 @@ def _load_fx_and_rates(
     end: date,
     fx_symbols: Mapping[str, str],
     policy_rate_symbols: Mapping[str, str],
+    progress_cb=None,
 ) -> tuple[dict[str, pd.Series], dict[str, pd.Series], dict[str, str], dict[str, str]]:
     currencies = {inst.currency for inst in instruments.values()} - {base}
     fx_rates: dict[str, pd.Series] = {}
@@ -326,7 +381,9 @@ def _load_fx_and_rates(
     if currencies:
         pairs = {ccy: fx_symbols.get(ccy) or default_fx_symbol(ccy, base) for ccy in sorted(currencies)}
         used_fx = pairs
-        fx_rates = source.load_fx_series(pairs, start, end)
+        fx_rates = _invoke_source(
+            source.load_fx_series, pairs, start, end, progress_cb=progress_cb
+        )
         missing = sorted(ccy for ccy in currencies if ccy not in fx_rates or fx_rates[ccy].empty)
         if missing:
             raise ValueError(
@@ -386,6 +443,7 @@ def run_accounting_backtest(
     request: AccountingBacktestRequestData,
     *,
     source: NorgateLiveSource | None = None,
+    progress_cb=None,
 ) -> SimulationResult:
     if bool(request.symbols) == bool(request.universe_index):
         raise ValueError("Provide exactly one of `symbols` or `universe_index`")
@@ -408,6 +466,7 @@ def run_accounting_backtest(
         start=request.start,
         end=request.end,
         fetch_start=fetch_start,
+        progress_cb=progress_cb,
     )
     weights_by_signal, trading_days, run_diag = _strategy_weights(
         request.code,
@@ -418,6 +477,7 @@ def run_accounting_backtest(
         end=request.end,
         lookback_days=lookback_days,
         rebalance_freq=rebalance_freq,
+        progress_cb=progress_cb,
     )
     if request.max_gross_leverage is not None:
         weights_by_signal = {
@@ -432,6 +492,7 @@ def run_accounting_backtest(
         end=request.end,
         fx_symbols=request.fx_symbols,
         policy_rate_symbols=request.policy_rate_symbols,
+        progress_cb=progress_cb,
     )
     sim_cfg = _simulation_config(
         base,
@@ -455,6 +516,7 @@ def run_accounting_backtest(
         fx_rates=fx_rates,
         policy_rates=policy_rates,
         index_membership=membership_lookup_from_map(prepared.membership),
+        progress_cb=progress_cb,
     )
     if run_diag is not None:
         result.diagnostics["strategy_runner"] = {
@@ -468,6 +530,8 @@ def run_accounting_backtest(
         ccy for ccy in request.policy_rate_symbols if ccy.upper() not in used_rates
     ]
     result.diagnostics["fx_symbols_used"] = used_fx
+    if request.applied_strategy_settings:
+        result.diagnostics["strategy_settings_overrides"] = request.applied_strategy_settings
     return result
 
 
@@ -511,6 +575,7 @@ class MultiSleeveRequestData:
     risk_aversion: float = 5.0
     target_tracking_error: float = 0.10
     bounds: dict[str, tuple[float, float]] = field(default_factory=dict)
+    applied_sleeve_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     @classmethod
     def from_settings(
@@ -527,13 +592,41 @@ class MultiSleeveRequestData:
         target_tracking_error: float = 0.10,
         bounds: dict[str, tuple[float, float]] | None = None,
     ) -> "MultiSleeveRequestData":
-        sim = default_simulation_config(settings)
+        # Parse per-sleeve overrides.  For a single-sleeve book the strategy's full settings
+        # overrides apply to that run (without touching global Settings).  For multi-sleeve
+        # books the book-level execution/cash config stays the global Settings; each sleeve
+        # still controls its own signal timing (frequency / warmup / lookback) in code.
+        parsed: dict[str, StrategyOverrides] = {}
+        applied: dict[str, dict[str, Any]] = {}
+        for sleeve in sleeves:
+            ov = parse_strategy_overrides(sleeve.code)
+            parsed[sleeve.name] = ov
+            if not ov.is_empty():
+                applied[sleeve.name] = ov.as_dict()
+        effective = settings
+        extra_lookback = max(
+            [lookback_days]
+            + [ov.warmup_days or 0 for ov in parsed.values()]
+            + [ov.lookback_days or 0 for ov in parsed.values()]
+        )
+        if len(sleeves) == 1:
+            only = parsed.get(sleeves[0].name)
+            if only is not None and only.settings:
+                effective = EngineSettings.model_validate(
+                    apply_overrides_to_settings_dict(settings.model_dump(), only)
+                )
+        sim = default_simulation_config(effective)
+        single_freq = None
+        if len(sleeves) == 1:
+            single_freq = parsed[sleeves[0].name].rebalance_frequency
         return cls(
             sleeves=sleeves,
             start=start,
             end=end,
-            lookback_days=lookback_days,
-            rebalance_frequency=rebalance_frequency or settings.rebalance_frequency,
+            lookback_days=extra_lookback,
+            rebalance_frequency=(
+                single_freq or rebalance_frequency or effective.rebalance_frequency
+            ),
             base_currency=sim.base_currency,
             initial_capital=sim.initial_capital,
             execution=sim.execution,
@@ -543,18 +636,19 @@ class MultiSleeveRequestData:
             allow_margin=sim.allow_margin,
             mer_annual=sim.mer_annual,
             default_policy_rate=sim.default_policy_rate,
-            policy_rate_symbols=dict(settings.policy_rate_symbols),
-            fx_symbols=dict(settings.fx_symbols),
-            max_workers=max(1, int(settings.norgate_max_workers)),
+            policy_rate_symbols=dict(effective.policy_rate_symbols),
+            fx_symbols=dict(effective.fx_symbols),
+            max_workers=max(1, int(effective.norgate_max_workers)),
             auto_repay_margin=sim.auto_repay_margin,
             delisting_grace_sessions=sim.delisting_grace_sessions,
             delisting_haircut_bps=sim.delisting_haircut_bps,
-            max_gross_leverage=settings.max_gross_leverage,
-            min_cash_pct=settings.min_cash_pct,
+            max_gross_leverage=effective.max_gross_leverage,
+            min_cash_pct=effective.min_cash_pct,
             optimize_mode=optimize_mode,
             risk_aversion=risk_aversion,
             target_tracking_error=target_tracking_error,
             bounds=dict(bounds or {}),
+            applied_sleeve_overrides=applied,
         )
 
 
@@ -604,6 +698,7 @@ def _run_sleeves_and_combine(
     *,
     source: NorgateLiveSource,
     optimize: bool,
+    progress_cb=None,
 ) -> tuple[SimulationResult, dict[str, Any]]:
     if not request.sleeves:
         raise ValueError("At least one sleeve is required")
@@ -611,13 +706,17 @@ def _run_sleeves_and_combine(
     base = request.base_currency.upper()
 
     warmups: list[int] = []
-    compiled: list[tuple[Any, int, str | None]] = []
+    compiled: list[tuple[Any, int, str | None, StrategyOverrides]] = []
     for sleeve in request.sleeves:
         if bool(sleeve.symbols) == bool(sleeve.universe_index):
             raise ValueError(f"Sleeve {sleeve.name!r}: provide exactly one of symbols/universe_index")
         _fn, warmup, freq, _grid, _margin = compile_on_rebalance(sleeve.code)
-        compiled.append((sleeve, warmup, freq))
-        warmups.append(warmup)
+        ov = parse_strategy_overrides(sleeve.code)
+        effective_warmup = max(
+            warmup, ov.warmup_days or 0, ov.lookback_days or 0
+        )
+        compiled.append((sleeve, effective_warmup, freq, ov))
+        warmups.append(effective_warmup)
     lookback_days = max([request.lookback_days, *warmups] or [0])
     fetch_start = request.start - timedelta(days=lookback_days)
 
@@ -629,8 +728,12 @@ def _run_sleeves_and_combine(
     membership_for_execution = None
     membership_index_used: str | None = None
     all_universes_same_index = True
+    prepared_by_sleeve: list[_PreparedUniverse] = []
 
-    for sleeve, _warmup, code_freq in compiled:
+    for sleeve, _warmup, code_freq, sleeve_ov in compiled:
+        def sleeve_progress(done, total, phase, _name=sleeve.name, _cb=progress_cb):
+            _emit(_cb, done, total, f"{_name}: {phase}")
+
         key = (
             ("index", sleeve.universe_index)
             if sleeve.universe_index
@@ -645,8 +748,10 @@ def _run_sleeves_and_combine(
                 start=request.start,
                 end=request.end,
                 fetch_start=fetch_start,
+                progress_cb=sleeve_progress,
             )
             universe_cache[key] = prepared
+        prepared_by_sleeve.append(prepared)
         all_raw_bars.update(prepared.raw_bars)
         all_instruments.update(prepared.instruments)
         if sleeve.universe_index and membership_index_used is None:
@@ -654,7 +759,12 @@ def _run_sleeves_and_combine(
             membership_for_execution = prepared.membership
         elif sleeve.universe_index != membership_index_used:
             all_universes_same_index = False
-        freq = request.rebalance_frequency or code_freq or settings.rebalance_frequency
+        freq = (
+            sleeve_ov.rebalance_frequency
+            or (request.rebalance_frequency if len(request.sleeves) == 1 else None)
+            or code_freq
+            or settings.rebalance_frequency
+        )
         w, days, diag = _strategy_weights(
             sleeve.code,
             prepared,
@@ -664,6 +774,7 @@ def _run_sleeves_and_combine(
             end=request.end,
             lookback_days=lookback_days,
             rebalance_freq=freq,
+            progress_cb=sleeve_progress,
         )
         sleeve_weights.append(w)
         sleeve_diags.append(
@@ -702,6 +813,7 @@ def _run_sleeves_and_combine(
         end=request.end,
         fx_symbols=request.fx_symbols,
         policy_rate_symbols=request.policy_rate_symbols,
+        progress_cb=progress_cb,
     )
 
     if optimize and request.optimize_mode in ("risk_aversion", "target_te"):
@@ -709,15 +821,17 @@ def _run_sleeves_and_combine(
         sleeve_returns: dict[str, pd.Series] = {}
         sleeve_results: dict[str, SimulationResult] = {}
         for i, sleeve in enumerate(request.sleeves):
+            prep_i = prepared_by_sleeve[i]
             combined_one, days = _combine_sleeves([sleeve_weights[i]], [1.0])
             res = AccountingBacktestEngine(sim_cfg).run(
                 weights_by_signal=combined_one,
                 trading_days=days,
-                bars_by_symbol=all_raw_bars,
-                instruments=InstrumentMaster(all_instruments),
+                bars_by_symbol=prep_i.raw_bars,
+                instruments=InstrumentMaster(prep_i.instruments),
                 fx_rates=fx_rates,
                 policy_rates=policy_rates,
-                index_membership=membership_lookup_from_map(membership_for_execution),
+                index_membership=membership_lookup_from_map(prep_i.membership),
+                progress_cb=(lambda done, total, phase, _n=sleeve.name: _emit(progress_cb, done, total, f"Simulating sleeve {_n}")) if progress_cb else None,
             )
             sleeve_results[sleeve.name] = res
             sleeve_returns[sleeve.name] = res.returns.dropna()
@@ -729,6 +843,7 @@ def _run_sleeves_and_combine(
             s.name: request.bounds.get(s.name, (0.0, 1.0)) for s in request.sleeves
         }
         max_gross = request.max_gross_leverage if request.max_gross_leverage is not None else 1.0
+        _emit(progress_cb, 0, 1, "Optimizing sleeve allocations")
         if request.optimize_mode == "target_te":
             solved = risk_budgeted_weights(
                 mu, cov, bounds, max_gross, float(request.target_tracking_error)
@@ -738,6 +853,7 @@ def _run_sleeves_and_combine(
                 mu, cov, bounds, max_gross, float(request.risk_aversion)
             )
         allocations = [float(solved.get(s.name, 0.0)) for s in request.sleeves]
+        _emit(progress_cb, 1, 1, "Optimizing sleeve allocations")
         optimization_meta = {
             "optimize_mode": request.optimize_mode,
             "solved_sleeve_weights": {n: float(v) for n, v in solved.items()},
@@ -768,6 +884,7 @@ def _run_sleeves_and_combine(
         fx_rates=fx_rates,
         policy_rates=policy_rates,
         index_membership=membership_lookup_from_map(membership_for_execution),
+        progress_cb=(lambda done, total, phase: _emit(progress_cb, done, total, "Simulating blended portfolio")) if progress_cb else None,
     )
     meta = {
         "sleeves": [
@@ -783,23 +900,35 @@ def _run_sleeves_and_combine(
     result.diagnostics["portfolio"] = meta
     result.diagnostics["policy_rate_symbols_used"] = used_rates
     result.diagnostics["fx_symbols_used"] = used_fx
+    if request.applied_sleeve_overrides:
+        result.diagnostics["strategy_settings_overrides"] = request.applied_sleeve_overrides
     return result, meta
 
 
 def run_accounting_portfolio(
-    request: MultiSleeveRequestData, *, source: NorgateLiveSource | None = None
+    request: MultiSleeveRequestData,
+    *,
+    source: NorgateLiveSource | None = None,
+    progress_cb=None,
 ) -> SimulationResult:
     source = source or NorgateLiveSource(max_workers=request.max_workers)
-    result, _meta = _run_sleeves_and_combine(request, source=source, optimize=False)
+    result, _meta = _run_sleeves_and_combine(
+        request, source=source, optimize=False, progress_cb=progress_cb
+    )
     return result
 
 
 def run_accounting_optimize(
-    request: MultiSleeveRequestData, *, source: NorgateLiveSource | None = None
+    request: MultiSleeveRequestData,
+    *,
+    source: NorgateLiveSource | None = None,
+    progress_cb=None,
 ) -> SimulationResult:
     source = source or NorgateLiveSource(max_workers=request.max_workers)
     if request.optimize_mode == "blend":
         request.optimize_mode = "risk_aversion"
-    result, meta = _run_sleeves_and_combine(request, source=source, optimize=True)
+    result, meta = _run_sleeves_and_combine(
+        request, source=source, optimize=True, progress_cb=progress_cb
+    )
     result.diagnostics["optimization"] = meta
     return result

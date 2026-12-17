@@ -47,7 +47,7 @@ class EngineSettings(BaseModel):
     fx_symbols: dict[str, str] = {}
     delisting_grace_sessions: int = 5
     delisting_haircut_bps: float = 1000.0
-    norgate_max_workers: int = 8
+    norgate_max_workers: int = 12
     # Flat fallback annual rate used both for Sharpe/Sortino (risk-free rate) and as the
     # financing base rate (SOFR/T-bill proxy) -- the same synced historical short-rate series
     # (`app/core/risk_free_rates.py`, once `scripts/sync_risk_free_rates.py` has run) replaces

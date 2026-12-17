@@ -61,7 +61,7 @@ type SymbolSnapshot = {
   splits: { date: string; factor: number }[];
 };
 
-type IndexMember = { symbol: string; name: string };
+type IndexMember = { symbol: string; name: string; date?: string };
 type IndexDetails = {
   name: string;
   as_of: string;
@@ -751,8 +751,10 @@ export default function ResearchPage() {
                       {indexData.changes.added.length === 0 ? (
                         <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>None</span>
                       ) : indexData.changes.added.map((m) => (
-                        <button key={m.symbol} className="block w-full truncate text-left text-[11px] hover:underline" onClick={() => void loadSymbol(m.symbol)}>
-                          {m.symbol} <span style={{ color: "var(--text-muted)" }}>{m.name}</span>
+                        <button key={m.symbol} className="flex w-full items-baseline gap-1.5 truncate text-left text-[11px] hover:underline" onClick={() => void loadSymbol(m.symbol)}>
+                          <span className="tabular shrink-0" style={{ color: "var(--text-muted)" }}>{m.date}</span>
+                          <span className="shrink-0">{m.symbol}</span>
+                          <span className="truncate" style={{ color: "var(--text-muted)" }}>{m.name}</span>
                         </button>
                       ))}
                     </div>
@@ -765,8 +767,10 @@ export default function ResearchPage() {
                       {indexData.changes.removed.length === 0 ? (
                         <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>None</span>
                       ) : indexData.changes.removed.map((m) => (
-                        <button key={m.symbol} className="block w-full truncate text-left text-[11px] hover:opacity-80" onClick={() => void loadSymbol(m.symbol)}>
-                          {m.symbol} <span style={{ color: "var(--text-muted)" }}>{m.name}</span>
+                        <button key={m.symbol} className="flex w-full items-baseline gap-1.5 truncate text-left text-[11px] hover:opacity-80" onClick={() => void loadSymbol(m.symbol)}>
+                          <span className="tabular shrink-0" style={{ color: "var(--text-muted)" }}>{m.date}</span>
+                          <span className="shrink-0">{m.symbol}</span>
+                          <span className="truncate" style={{ color: "var(--text-muted)" }}>{m.name}</span>
                         </button>
                       ))}
                     </div>

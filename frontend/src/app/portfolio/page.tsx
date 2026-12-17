@@ -3,8 +3,9 @@
 import { useEffect, useState } from "react";
 import { apiDelete, apiGet, apiPost, apiPut } from "@/lib/api";
 import type { AccountingResult } from "@/lib/accounting";
-import { EMPTY_ACCOUNTING_RESULT } from "@/lib/accounting";
+import { runAccountingJob, type JobProgress } from "@/lib/accounting";
 import { AccountingResultPanel } from "../components/AccountingResultPanel";
+import { ProgressBar } from "../components/ProgressBar";
 
 type SavedStrategy = {
   id: string;
@@ -51,6 +52,7 @@ export default function PortfolioPage() {
   const [end, setEnd] = useState("2026-12-15");
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<AccountingResult | null>(null);
+  const [progress, setProgress] = useState<JobProgress | null>(null);
   const [saveStatus, setSaveStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
 
   const refresh = () => {
@@ -107,22 +109,26 @@ export default function PortfolioPage() {
   const run = async () => {
     setRunning(true);
     setResult(null);
+    setProgress(null);
     try {
-      const res = await apiPost<AccountingResult>("/accounting/portfolio/run", {
-        sleeves: sleeves.map((s) => ({
-          name: s.name,
-          code: s.code,
-          symbols: s.symbols,
-          universe_index: s.universe_index,
-          weight: s.weight,
-        })),
-        start,
-        end,
-      });
+      const res = await runAccountingJob(
+        "/accounting/portfolio/start",
+        {
+          sleeves: sleeves.map((s) => ({
+            name: s.name,
+            code: s.code,
+            symbols: s.symbols,
+            universe_index: s.universe_index,
+            weight: s.weight,
+          })),
+          start,
+          end,
+        },
+        setProgress,
+      );
       setResult(res);
-    } catch (e) {
-      setResult(EMPTY_ACCOUNTING_RESULT(String(e)));
     } finally {
+      setProgress(null);
       setRunning(false);
     }
   };
@@ -294,6 +300,7 @@ export default function PortfolioPage() {
             {running ? "Running ledger portfolio…" : "Run Portfolio Backtest"}
           </button>
         </div>
+        {running && <div className="mt-3"><ProgressBar progress={progress} /></div>}
       </section>
 
       {result && <AccountingResultPanel result={result} />}

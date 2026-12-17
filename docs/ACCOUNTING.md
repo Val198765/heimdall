@@ -222,3 +222,32 @@ Orders remain MOC, paper ports only; broker-vs-ledger reconciliation is still ne
   revaluation goes to unrealised gain; cash FX translation is separate).
 - Listing/expiry enforcement for futures rolls (target specific contract symbols now).
 - Sandboxed strategy worker + frontend integration for the accounting endpoint.
+
+## Progress, index change dates, strategy examples & overrides
+
+- Background job endpoints (`POST /api/accounting/{backtest,portfolio,optimize}/start` ->
+  `{job_id}`, `GET /api/accounting/jobs/{job_id}`) report `{status, completed, total, phase}` and
+  the UI shows a progress bar. Phases: Fetching price history, Fetching instrument metadata,
+  Fetching index membership, Running strategy, Simulating ledger / sleeve / blended portfolio,
+  Optimizing sleeve allocations. Large universes benefit from raising "Norgate parallel fetch
+  workers" in Settings; metadata fetches for accounting skip display-only fields and universe
+  data is shared across sleeves in a portfolio/optimization run.
+- Research Lab index additions/removals now include the effective session `date` for each name.
+- The saved strategy library starts empty; `GET /api/strategy-library/examples` serves simple
+  examples (Equal Weight, Top-N Momentum, 200-Day Trend Filter, Low Volatility) loadable from
+  the Strategy Console.
+- Strategy code can override Settings for that run only: declare
+  `STRATEGY_SETTINGS = {"max_gross_leverage": 1.2, "min_cash_pct": 0.05, "slippage_bps": 8,
+  "rebalance_frequency": "monthly", "warmup_days": 150}` or top-level uppercase constants
+  (`MAX_GROSS_LEVERAGE = 1.2`, `MIN_CASH_PCT = 0.05`). Global Settings stay untouched. Single
+  strategy runs honor all allowed fields; multi-sleeve books use global book-level execution/
+  cash settings while each sleeve controls its own frequency/warmup.
+
+## IB Gateway / credentials
+
+The fast dev stack runs backend + frontend natively on Windows; IB Gateway is a separate
+process. Run the installed Gateway manually (`scripts/setup/start_ibgateway.ps1` launches
+`C:\Jts\ibgateway\...\ibgateway.exe` for manual login on paper API port 4002) or use the
+Docker compose `ibgateway` + `novnc` services. IBKR credentials cannot be stored as a one-way
+hash because IBC/Gateway must replay the actual password to IBKR; use manual login, an OS
+credential manager/password manager, or the gitignored `.env` for the containerized IBC setup.

@@ -17,6 +17,7 @@ from app.accounting.service import (
     run_accounting_portfolio,
 )
 from app.accounting.store import LedgerStore
+from app.core.jobs import create_job, get_job, run_in_background
 from app.core.safe_errors import safe_error_message
 from app.core.settings_store import load_settings
 from app.data.norgate_live_source import NorgateLiveSource
@@ -106,6 +107,15 @@ class AccountingBacktestResponse(BaseModel):
     trial_balance: dict = {}
     accounting_identity: dict = {}
     diagnostics: dict = {}
+
+
+class AccountingJobResponse(BaseModel):
+    status: str
+    completed: int = 0
+    total: int = 0
+    phase: str = ""
+    result: AccountingBacktestResponse | None = None
+    error: str | None = None
 
 
 def _serialize_result(result) -> AccountingBacktestResponse:
@@ -198,11 +208,9 @@ def _run_response(result) -> AccountingBacktestResponse:
     return _serialize_result(result)
 
 
-@router.post("/backtest/run", response_model=AccountingBacktestResponse)
-def run_accounting_backtest_route(request: AccountingBacktestRequest) -> AccountingBacktestResponse:
-    settings = load_settings()
-    data = AccountingBacktestRequestData.from_settings(
-        settings,
+def _build_backtest_data(request: AccountingBacktestRequest) -> AccountingBacktestRequestData:
+    return AccountingBacktestRequestData.from_settings(
+        load_settings(),
         code=request.code,
         symbols=request.symbols,
         universe_index=request.universe_index,
@@ -211,13 +219,109 @@ def run_accounting_backtest_route(request: AccountingBacktestRequest) -> Account
         lookback_days=request.lookback_days,
         rebalance_frequency=request.rebalance_frequency,
     )
+
+
+def _build_portfolio_data(request: PortfolioRunRequest, *, optimize: bool = False,
+                          request_opt: OptimizeRequest | None = None) -> MultiSleeveRequestData:
+    bounds = {}
+    if request_opt is not None:
+        bounds = {
+            name: (float(pair[0]), float(pair[1]))
+            for name, pair in request_opt.bounds.items()
+            if len(pair) == 2
+        }
+    return MultiSleeveRequestData.from_settings(
+        load_settings(),
+        sleeves=_to_sleeves(request.sleeves),
+        start=request.start,
+        end=request.end,
+        lookback_days=request.lookback_days,
+        rebalance_frequency=request.rebalance_frequency,
+        optimize_mode=request_opt.optimize_mode if request_opt is not None else "blend",
+        risk_aversion=request_opt.risk_aversion if request_opt is not None else 5.0,
+        target_tracking_error=request_opt.target_tracking_error if request_opt is not None else 0.10,
+        bounds=bounds,
+    )
+
+
+def _job_response(job_id: str) -> AccountingJobResponse:
+    job = get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"unknown job {job_id!r}")
+    return AccountingJobResponse(
+        status=job.status,
+        completed=job.completed,
+        total=job.total,
+        phase=job.phase,
+        result=job.result if isinstance(job.result, AccountingBacktestResponse) else None,
+        error=job.error,
+    )
+
+
+def _start_accounting_job(work) -> dict:
+    job = create_job()
+
+    def runner(progress_cb):
+        try:
+            return work(progress_cb)
+        except Exception as exc:  # noqa: BLE001 - surface job errors through job status
+            return AccountingBacktestResponse(
+                ok=False, error=safe_error_message(exc, "accounting_job")
+            )
+
+    run_in_background(job, runner)
+    return {"job_id": job.id}
+
+
+@router.post("/backtest/run", response_model=AccountingBacktestResponse)
+def run_accounting_backtest_route(request: AccountingBacktestRequest) -> AccountingBacktestResponse:
+    settings = load_settings()
     try:
+        data = AccountingBacktestRequestData.from_settings(
+            settings,
+            code=request.code,
+            symbols=request.symbols,
+            universe_index=request.universe_index,
+            start=request.start,
+            end=request.end,
+            lookback_days=request.lookback_days,
+            rebalance_frequency=request.rebalance_frequency,
+        )
         result = run_accounting_backtest(data)
     except Exception as exc:  # noqa: BLE001 - surface errors cleanly, same as /backtest/run
         return AccountingBacktestResponse(
             ok=False, error=safe_error_message(exc, "accounting_backtest")
         )
     return _serialize_result(result)
+
+
+@router.post("/backtest/start")
+def start_accounting_backtest_route(request: AccountingBacktestRequest) -> dict:
+    def work(progress_cb):
+        data = _build_backtest_data(request)
+        return _serialize_result(run_accounting_backtest(data, progress_cb=progress_cb))
+    return _start_accounting_job(work)
+
+
+@router.post("/portfolio/start")
+def start_portfolio_backtest_route(request: PortfolioRunRequest) -> dict:
+    def work(progress_cb):
+        data = _build_portfolio_data(request)
+        return _serialize_result(run_accounting_portfolio(data, progress_cb=progress_cb))
+    return _start_accounting_job(work)
+
+
+@router.post("/optimize/start")
+def start_optimize_route(request: OptimizeRequest) -> dict:
+    def work(progress_cb):
+        data = _build_portfolio_data(request, optimize=True, request_opt=request)
+        return _serialize_result(run_accounting_optimize(data, progress_cb=progress_cb))
+    return _start_accounting_job(work)
+
+
+@router.get("/jobs/{job_id}", response_model=AccountingJobResponse)
+def get_accounting_job(job_id: str) -> AccountingJobResponse:
+    return _job_response(job_id)
 
 
 def _to_sleeves(sleeves: list[SleeveInput]) -> list[SleeveRequestData]:
@@ -233,16 +337,16 @@ def _to_sleeves(sleeves: list[SleeveInput]) -> list[SleeveRequestData]:
 @router.post("/portfolio/run", response_model=AccountingBacktestResponse)
 def run_portfolio_backtest_route(request: PortfolioRunRequest) -> AccountingBacktestResponse:
     settings = load_settings()
-    data = MultiSleeveRequestData.from_settings(
-        settings,
-        sleeves=_to_sleeves(request.sleeves),
-        start=request.start,
-        end=request.end,
-        lookback_days=request.lookback_days,
-        rebalance_frequency=request.rebalance_frequency,
-        optimize_mode="blend",
-    )
     try:
+        data = MultiSleeveRequestData.from_settings(
+            settings,
+            sleeves=_to_sleeves(request.sleeves),
+            start=request.start,
+            end=request.end,
+            lookback_days=request.lookback_days,
+            rebalance_frequency=request.rebalance_frequency,
+            optimize_mode="blend",
+        )
         result = run_accounting_portfolio(data)
     except Exception as exc:  # noqa: BLE001
         return AccountingBacktestResponse(
@@ -259,19 +363,19 @@ def run_optimize_route(request: OptimizeRequest) -> AccountingBacktestResponse:
         for name, pair in request.bounds.items()
         if len(pair) == 2
     }
-    data = MultiSleeveRequestData.from_settings(
-        settings,
-        sleeves=_to_sleeves(request.sleeves),
-        start=request.start,
-        end=request.end,
-        lookback_days=request.lookback_days,
-        rebalance_frequency=request.rebalance_frequency,
-        optimize_mode=request.optimize_mode,
-        risk_aversion=request.risk_aversion,
-        target_tracking_error=request.target_tracking_error,
-        bounds=bounds,
-    )
     try:
+        data = MultiSleeveRequestData.from_settings(
+            settings,
+            sleeves=_to_sleeves(request.sleeves),
+            start=request.start,
+            end=request.end,
+            lookback_days=request.lookback_days,
+            rebalance_frequency=request.rebalance_frequency,
+            optimize_mode=request.optimize_mode,
+            risk_aversion=request.risk_aversion,
+            target_tracking_error=request.target_tracking_error,
+            bounds=bounds,
+        )
         result = run_accounting_optimize(data)
     except Exception as exc:  # noqa: BLE001
         return AccountingBacktestResponse(

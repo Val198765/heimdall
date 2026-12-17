@@ -394,3 +394,17 @@ Execution, cash, leverage, currency and delisting defaults now come from `GET/PU
 - `POST /api/accounting/portfolio/run` — `{sleeves:[{name,code,symbols|universe_index,weight}], start, end}` -> blend sleeve target weights and run one ledger simulation.
 - `POST /api/accounting/optimize` — same as portfolio plus `optimize_mode` (`risk_aversion` or `target_te`), `risk_aversion`, `target_tracking_error`, optional per-sleeve `bounds`; sleeve returns come from the ledger engine, then the optimized blend is re-simulated.
 - Local market-data cache/sync endpoints (`/data-status/auto-sync*`) are removed; `/data-coverage` is a static empty compatibility shape.
+
+## Accounting background jobs / progress
+
+- `POST /api/accounting/backtest/start`, `/accounting/portfolio/start`, `/accounting/optimize/start` — same request bodies as their synchronous counterparts; returns `{job_id}` and runs on the shared bounded background-job pool.
+- `GET /api/accounting/jobs/{job_id}` — `{status, completed, total, phase, result, error}`; `phase` reports the current stage (fetching price history, instrument metadata, index membership, running strategy, simulating ledger / sleeve, optimizing sleeve allocations, simulating blended portfolio). The UI shows a progress bar while polling.
+
+## Index membership change dates
+
+`GET /api/research/indices/{name}?start=&end=` returns `changes.added` and `changes.removed` entries with `{symbol, name, date}` where `date` is the first session in the window where membership flipped.
+
+## Strategy examples & per-strategy settings
+
+- `GET /api/strategy-library/examples` returns simple example strategies; the library starts empty.
+- Strategy code may declare `STRATEGY_SETTINGS = {...}` (or uppercase top-level constants such as `MAX_GROSS_LEVERAGE = 1.5`, `MIN_CASH_PCT = 0.05`) to override Settings for that run only; global Settings are not modified. Single-strategy runs honor all allowed fields; multi-sleeve books use global book-level execution/cash settings while each sleeve may set its own rebalance frequency / warmup.

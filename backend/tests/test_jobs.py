@@ -141,3 +141,25 @@ def test_job_records_resource_diagnostics():
     assert current.diagnostics is not None
     assert "wall_seconds" in current.diagnostics
     assert "stages" in current.diagnostics
+
+
+def test_job_records_phase_from_progress_callback():
+    from app.core.jobs import create_job, get_job, run_in_background
+    import time
+
+    def work(progress):
+        progress(1, 4, "Fetching price history")
+        progress(4, 4, "Simulating ledger")
+        return "done"
+
+    job = create_job()
+    run_in_background(job, work)
+    for _ in range(100):
+        cur = get_job(job.id)
+        if cur and cur.status != "running":
+            break
+        time.sleep(0.01)
+    cur = get_job(job.id)
+    assert cur is not None and cur.status == "done"
+    assert cur.phase == "Simulating ledger"
+    assert cur.completed == 4 and cur.total == 4

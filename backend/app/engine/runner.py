@@ -181,6 +181,7 @@ def run_strategy_code(
     universe_index: str | None = None,
     lookback_days: int = 0,
     enforce_membership_eligibility: bool = False,
+    progress_cb=None,
 ) -> tuple[list[dict[str, Any]], RunDiagnostics]:
     """Calls the compiled `on_rebalance` once per trading day in [start, end] with data
     available up to and including that day. Returns `([{date, weights}, ...], RunDiagnostics)`.
@@ -286,6 +287,11 @@ def run_strategy_code(
             prev_weights = weights
 
         results.append({"date": str(as_of_date), "weights": weights})
+        if progress_cb is not None:
+            try:
+                progress_cb(i + 1, len(trading_days), "Running strategy")
+            except Exception:
+                pass
 
     empty_weight_days = sum(1 for r in results if not r["weights"])
     if results and empty_weight_days == len(results):

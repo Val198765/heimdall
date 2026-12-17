@@ -34,6 +34,7 @@ type EngineSettings = {
   fx_symbols: Record<string, string>;
   delisting_grace_sessions: number;
   delisting_haircut_bps: number;
+  norgate_max_workers: number;
   [key: string]: unknown;
 };
 
@@ -217,6 +218,18 @@ export default function SettingsPage() {
               </button>
             )}
           </div>
+        </div>
+        <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-3">
+          <Field label="Norgate parallel fetch workers" hint="Higher = faster large index loads (local NDU HTTP API)">
+            <input
+              className="input"
+              type="number"
+              min="1"
+              max="32"
+              value={settings.norgate_max_workers ?? 8}
+              onChange={(e) => num("norgate_max_workers", e.target.value)}
+            />
+          </Field>
         </div>
         <p className="mt-2 text-[10.5px]" style={{ color: "var(--text-muted)" }}>
           Market data is requested from Norgate per run into memory and discarded. Only strategy

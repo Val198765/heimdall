@@ -412,19 +412,43 @@ class ResearchService:
         if include_changes and start is not None and end is not None and start < end:
             frame = self._membership_frame(index_name, roster, start, end)
             if frame is not None and not frame.empty:
-                first = frame.iloc[0]
-                last = frame.iloc[-1]
-                added_set = [s for s in frame.columns if not bool(first.get(s, False)) and bool(last.get(s, False))]
-                removed_set = [s for s in frame.columns if bool(first.get(s, False)) and not bool(last.get(s, False))]
+                first_date = pd.Timestamp(frame.index[0]).date().isoformat()
+                last_date = pd.Timestamp(frame.index[-1]).date().isoformat()
+                # Each addition/removal carries the actual effective session date: the first
+                # day in the window where the membership flag flipped relative to the window
+                # start.  (For names that entered and left again inside the window, the
+                # relevant transition nearest the change is the first flip.)
+                date_by_col = {
+                    pd.Timestamp(ts).date().isoformat(): ts for ts in frame.index
+                }
+                iso_dates = list(date_by_col)
+                added_items = []
+                removed_items = []
+                added_set = []
+                removed_set = []
+                for sym in frame.columns:
+                    flags = frame[sym].astype(bool).to_numpy()
+                    if not flags[0] and flags[-1]:
+                        added_set.append(sym)
+                        flip_idx = next(i for i, v in enumerate(flags) if bool(v))
+                        added_items.append({
+                            "symbol": sym, "name": name_map.get(sym, ""),
+                            "date": iso_dates[flip_idx],
+                        })
+                    elif flags[0] and not flags[-1]:
+                        removed_set.append(sym)
+                        flip_idx = next(i for i, v in enumerate(flags) if not bool(v))
+                        removed_items.append({
+                            "symbol": sym, "name": name_map.get(sym, ""),
+                            "date": iso_dates[flip_idx],
+                        })
+                added_items.sort(key=lambda x: (x["date"], x["symbol"]))
+                removed_items.sort(key=lambda x: (x["date"], x["symbol"]))
                 changes = {
-                    "start": pd.Timestamp(frame.index[0]).date().isoformat(),
-                    "end": pd.Timestamp(frame.index[-1]).date().isoformat(),
-                    "added": [
-                        {"symbol": s, "name": name_map.get(s, "")} for s in sorted(added_set)
-                    ][:200],
-                    "removed": [
-                        {"symbol": s, "name": name_map.get(s, "")} for s in sorted(removed_set)
-                    ][:200],
+                    "start": first_date,
+                    "end": last_date,
+                    "added": added_items[:200],
+                    "removed": removed_items[:200],
                     "added_count": len(added_set),
                     "removed_count": len(removed_set),
                 }

@@ -40,6 +40,15 @@ _COLUMN_MAP = {
 }
 
 
+def _emit(progress_cb, done: int, total: int, phase: str) -> None:
+    if progress_cb is None:
+        return
+    try:
+        progress_cb(int(done), int(total), phase)
+    except Exception:
+        pass
+
+
 def _norm_date(value: Any) -> str:
     if isinstance(value, datetime):
         return value.date().isoformat()
@@ -104,6 +113,7 @@ class NorgateLiveSource:
         if api_url is not None:
             settings.norgate_api_url = api_url
         _apply_norgate_api_url_override()
+        self._instrument_cache: dict[tuple[str, bool], Instrument] = {}
 
     # -- low-level helpers -----------------------------------------------------------------
     @staticmethod
@@ -225,6 +235,7 @@ class NorgateLiveSource:
         start: date,
         end: date,
         log: list[dict[str, Any]] | None = None,
+        progress_cb=None,
     ) -> dict[str, pd.DataFrame]:
         """Fetch many symbols concurrently into an in-memory dict.  Nothing is written to disk."""
         symbols = list(dict.fromkeys(symbols))
@@ -234,14 +245,18 @@ class NorgateLiveSource:
         def one(sym: str) -> tuple[str, pd.DataFrame]:
             return sym, self.fetch_bars(sym, start, end)
 
+        total = len(symbols)
+        _emit(progress_cb, 0, total, "Fetching price history")
         if self.max_workers == 1 or len(symbols) <= 1:
-            for sym in symbols:
+            for i, sym in enumerate(symbols, 1):
                 try:
                     s, df = one(sym)
                     results[s] = df
                 except Exception as exc:
                     errors.append((sym, f"{type(exc).__name__}: {exc}"))
+                _emit(progress_cb, i, total, "Fetching price history")
         else:
+            done = 0
             with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
                 futures = {pool.submit(one, sym): sym for sym in symbols}
                 for fut in as_completed(futures):
@@ -251,19 +266,27 @@ class NorgateLiveSource:
                         results[s] = df
                     except Exception as exc:
                         errors.append((sym, f"{type(exc).__name__}: {exc}"))
+                    done += 1
+                    _emit(progress_cb, done, total, "Fetching price history")
         for sym, err in errors:
             self._log(log, "warning", f"bars fetch failed for {sym}: {err}")
         self._log(log, "info", f"loaded {len(results)} symbol series in memory")
         return results
 
     # -- metadata --------------------------------------------------------------------------
-    def fetch_instrument(self, symbol: str) -> Instrument:
+    def fetch_instrument(self, symbol: str, *, minimal: bool = False) -> Instrument:
         """Read Norgate's security/futures metadata and map it to an Instrument.
 
-        Raises ValueError for unknown symbols or unsupported instrument types (e.g. index or
-        economic series) instead of silently returning a fake USD equity.
+        Raises ValueError for unknown symbols or unsupported instrument types.  `minimal=True`
+        skips display-only fields (name/domicile) to cut per-symbol NDU HTTP calls during large
+        universe backtests; results are memoised in this process's memory only.
         """
         import norgatedata
+
+        cache_key = (symbol, bool(minimal))
+        cached = self._instrument_cache.get(cache_key)
+        if cached is not None:
+            return cached
 
         def safe(fn, default=None):
             try:
@@ -298,37 +321,60 @@ class NorgateLiveSource:
             "asset_class": asset_class,
             "currency": currency,
             "exchange": safe(norgatedata.exchange_name, "") or "",
-            "name": safe(norgatedata.security_name, "") or "",
-            "domicile": safe(norgatedata.domicile, "") or "",
+            "name": "" if minimal else (safe(norgatedata.security_name, "") or ""),
+            "domicile": "" if minimal else (safe(norgatedata.domicile, "") or ""),
         }
         if is_future:
+            margin = safe(norgatedata.margin, 0) or 0
             meta.update(
                 point_value=safe(norgatedata.point_value, 1) or 1,
                 tick_size=safe(norgatedata.tick_size, 0.01) or 0.01,
-                initial_margin=safe(norgatedata.margin, 0) or 0,
-                maintenance_margin=safe(norgatedata.margin, 0) or 0,
+                initial_margin=margin,
+                maintenance_margin=margin,
                 futures_market=safe(norgatedata.futures_market_symbol, "") or "",
                 futures_session=safe(norgatedata.futures_market_session_symbol, "") or "",
                 last_trade_date=safe(norgatedata.first_notice_date),
                 is_continuous=symbol.startswith("&"),
             )
-            if meta["is_continuous"]:
-                meta["asset_class"] = "future"
-        return Instrument.from_norgate(symbol, meta)
+        inst = Instrument.from_norgate(symbol, meta)
+        self._instrument_cache[cache_key] = inst
+        return inst
 
     def load_instruments_bulk(
-        self, symbols: Iterable[str], log: list[dict[str, Any]] | None = None
+        self,
+        symbols: Iterable[str],
+        log: list[dict[str, Any]] | None = None,
+        *,
+        minimal: bool = False,
+        progress_cb=None,
     ) -> dict[str, Instrument]:
         symbols = list(dict.fromkeys(symbols))
+        total = len(symbols)
         out: dict[str, Instrument] = {}
-        with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
-            futures = {pool.submit(self.fetch_instrument, s): s for s in symbols}
-            for fut in as_completed(futures):
-                sym = futures[fut]
+        _emit(progress_cb, 0, total, "Fetching instrument metadata")
+
+        def one(sym: str) -> Instrument:
+            return self.fetch_instrument(sym, minimal=minimal)
+
+        if self.max_workers == 1 or len(symbols) <= 1:
+            for i, sym in enumerate(symbols, 1):
                 try:
-                    out[sym] = fut.result()
+                    out[sym] = one(sym)
                 except Exception as exc:
                     self._log(log, "warning", f"metadata fetch failed for {sym}: {exc}")
+                _emit(progress_cb, i, total, "Fetching instrument metadata")
+        else:
+            done = 0
+            with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
+                futures = {pool.submit(one, s): s for s in symbols}
+                for fut in as_completed(futures):
+                    sym = futures[fut]
+                    try:
+                        out[sym] = fut.result()
+                    except Exception as exc:
+                        self._log(log, "warning", f"metadata fetch failed for {sym}: {exc}")
+                    done += 1
+                    _emit(progress_cb, done, total, "Fetching instrument metadata")
         return out
 
     # -- point-in-time index membership ----------------------------------------------------
@@ -339,6 +385,7 @@ class NorgateLiveSource:
         start: date,
         end: date,
         log: list[dict[str, Any]] | None = None,
+        progress_cb=None,
     ) -> dict[date, set[str]]:
         """In-memory date -> member-set map for an index over [start, end].
 
@@ -371,6 +418,9 @@ class NorgateLiveSource:
             return (pd.to_numeric(m[col], errors="coerce").fillna(0) == 1).rename(sym)
 
         if wanted:
+            total = len(wanted)
+            done = 0
+            _emit(progress_cb, 0, total, "Fetching index membership")
             with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
                 futures = {pool.submit(one, s): s for s in wanted}
                 for fut in as_completed(futures):
@@ -381,6 +431,8 @@ class NorgateLiveSource:
                             frames.append(frame.to_frame())
                     except Exception as exc:
                         self._log(log, "warning", f"membership fetch failed for {sym}: {exc}")
+                    done += 1
+                    _emit(progress_cb, done, total, "Fetching index membership")
         if not frames:
             return {}
         matrix = pd.concat(frames, axis=1).fillna(False).astype(bool)
@@ -390,7 +442,8 @@ class NorgateLiveSource:
         return out
 
     def load_fx_series(
-        self, currency_pair_symbols: Mapping[str, str], start: date, end: date
+        self, currency_pair_symbols: Mapping[str, str], start: date, end: date,
+        progress_cb=None,
     ) -> dict[str, pd.Series]:
         """Load per-run FX series by Norgate symbol (e.g. {"USDCAD": "@USDCAD"}).
 
@@ -398,10 +451,12 @@ class NorgateLiveSource:
         the raw close series indexed by date; callers decide quoting convention.
         """
         out: dict[str, pd.Series] = {}
-        for ccy, sym in currency_pair_symbols.items():
+        items = list(currency_pair_symbols.items())
+        for i, (ccy, sym) in enumerate(items, 1):
             df = self.fetch_bars(sym, start, end)
             if not df.empty and "close" in df.columns:
                 out[ccy] = df["close"].astype(float)
+            _emit(progress_cb, i, len(items), "Fetching FX rates")
         return out
 
 

@@ -3,9 +3,10 @@
 import { useEffect, useState } from "react";
 import { apiDelete, apiGet, apiPost, apiPut } from "@/lib/api";
 import type { AccountingResult } from "@/lib/accounting";
-import { EMPTY_ACCOUNTING_RESULT } from "@/lib/accounting";
+import { runAccountingJob, type JobProgress } from "@/lib/accounting";
 import { AccountingResultPanel } from "../components/AccountingResultPanel";
 import { CodeEditor } from "../components/CodeEditor";
+import { ProgressBar } from "../components/ProgressBar";
 import { SymbolTypeahead } from "../components/SymbolTypeahead";
 import { UniversePicker } from "../components/UniversePicker";
 
@@ -15,6 +16,15 @@ type SavedStrategy = {
   code: string;
   symbols: string[] | null;
   universe_index: string | null;
+};
+
+type StrategyExample = {
+  id: string;
+  name: string;
+  description: string;
+  code: string;
+  symbols?: string[] | null;
+  universe_index?: string | null;
 };
 
 const DEFAULT_CODE = `# on_rebalance receives every day's snapshot (bars with history up to and
@@ -35,6 +45,7 @@ export default function StrategiesPage() {
   const [strategyName, setStrategyName] = useState("");
   const [strategyId, setStrategyId] = useState<string | null>(null);
   const [library, setLibrary] = useState<SavedStrategy[]>([]);
+  const [examples, setExamples] = useState<StrategyExample[]>([]);
   const [saveStatus, setSaveStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
 
   const [universeMode, setUniverseMode] = useState<"symbols" | "index">("symbols");
@@ -45,12 +56,14 @@ export default function StrategiesPage() {
 
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<AccountingResult | null>(null);
+  const [progress, setProgress] = useState<JobProgress | null>(null);
 
   const refreshLibrary = () => {
     apiGet<SavedStrategy[]>("/strategy-library").then(setLibrary).catch(() => setLibrary([]));
   };
   useEffect(() => {
     refreshLibrary();
+    apiGet<StrategyExample[]>("/strategy-library/examples").then(setExamples).catch(() => setExamples([]));
   }, []);
 
   const loadStrategy = (id: string) => {
@@ -76,21 +89,41 @@ export default function StrategiesPage() {
     setSaveStatus("idle");
   };
 
+  const loadExample = (exampleId: string) => {
+    const ex = examples.find((e) => e.id === exampleId);
+    if (!ex) return;
+    setStrategyId(null);
+    setStrategyName(ex.name);
+    setCode(ex.code);
+    if (ex.universe_index) {
+      setUniverseMode("index");
+      setUniverseIndex(ex.universe_index);
+    } else if (ex.symbols && ex.symbols.length > 0) {
+      setUniverseMode("symbols");
+      setSymbols(ex.symbols.join(","));
+    }
+    setSaveStatus("idle");
+  };
+
   const runBacktest = async () => {
     setRunning(true);
     setResult(null);
+    setProgress(null);
     try {
-      const res = await apiPost<AccountingResult>("/accounting/backtest/run", {
-        code,
-        symbols: universeMode === "symbols" ? symbols.split(",").map((s) => s.trim()).filter(Boolean) : null,
-        universe_index: universeMode === "index" ? universeIndex : null,
-        start,
-        end,
-      });
+      const res = await runAccountingJob(
+        "/accounting/backtest/start",
+        {
+          code,
+          symbols: universeMode === "symbols" ? symbols.split(",").map((s) => s.trim()).filter(Boolean) : null,
+          universe_index: universeMode === "index" ? universeIndex : null,
+          start,
+          end,
+        },
+        setProgress,
+      );
       setResult(res);
-    } catch (e) {
-      setResult(EMPTY_ACCOUNTING_RESULT(String(e)));
     } finally {
+      setProgress(null);
       setRunning(false);
     }
   };
@@ -150,6 +183,16 @@ export default function StrategiesPage() {
               <option value="">Load saved strategy…</option>
               {library.map((s) => (
                 <option key={s.id} value={s.id}>{s.name}</option>
+              ))}
+            </select>
+            <select
+              className="input w-52"
+              value=""
+              onChange={(e) => { if (e.target.value) loadExample(e.target.value); }}
+            >
+              <option value="">Load example…</option>
+              {examples.map((ex) => (
+                <option key={ex.id} value={ex.id}>{ex.name}</option>
               ))}
             </select>
             <button className="rounded px-2 py-1 text-[11px]" style={{ background: "var(--panel-raised)" }} onClick={newStrategy}>
@@ -217,9 +260,11 @@ export default function StrategiesPage() {
             <button className="btn-primary" onClick={() => void runBacktest()} disabled={running}>
               {running ? "Running ledger backtest…" : "Run Backtest"}
             </button>
+            {running && <ProgressBar progress={progress} />}
             <p className="text-[10.5px]" style={{ color: "var(--text-muted)" }}>
-              Historical lookback is taken from the strategy code&apos;s <code>WARMUP_DAYS</code> or the
-              date range; no separate lookback/cash/leverage knobs are needed here.
+              Historical lookback comes from <code>WARMUP_DAYS</code> (or the date range). Code can
+              also declare <code>STRATEGY_SETTINGS = &#123;&quot;max_gross_leverage&quot;: 1.2, ...&#125;</code> to
+              override Settings for this strategy only without changing the global Settings page.
             </p>
           </div>
         </section>

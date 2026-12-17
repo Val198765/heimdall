@@ -164,8 +164,12 @@ def test_index_details_point_in_time_and_changes(service):
         "S&P TSX 60", start=date(2025, 1, 2), end=date(2025, 1, 10), include_changes=True
     )
     assert changes["changes"] is not None
-    assert {m["symbol"] for m in changes["changes"]["added"]} == {"CNR.ca"}
-    assert {m["symbol"] for m in changes["changes"]["removed"]} == {"BMO.ca"}
+    added = {m["symbol"]: m for m in changes["changes"]["added"]}
+    removed = {m["symbol"]: m for m in changes["changes"]["removed"]}
+    assert set(added) == {"CNR.ca"}
+    assert set(removed) == {"BMO.ca"}
+    assert added["CNR.ca"]["date"] == "2025-01-06"
+    assert removed["BMO.ca"]["date"] == "2025-01-06"
 
     with pytest.raises(KeyError):
         service.index_details("Not A Real Index")

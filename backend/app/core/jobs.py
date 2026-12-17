@@ -59,6 +59,8 @@ class Job:
     timed_out: bool = False
     # Runtime resource telemetry for this job (wall/CPU/peak RSS + slowest stages).
     diagnostics: dict[str, Any] | None = None
+    # Human-readable current stage reported by the job's progress callback.
+    phase: str = ""
 
 
 _jobs: dict[str, Job] = {}
@@ -102,10 +104,12 @@ def get_job(job_id: str) -> Job | None:
 def run_in_background(job: Job, fn: Callable[[Callable[[int, int], None]], Any]) -> None:
     """Runs `fn(progress_cb)` on a daemon thread, updating `job` in place as it goes."""
 
-    def progress_cb(completed: int, total: int) -> None:
+    def progress_cb(completed: int, total: int, phase: str | None = None) -> None:
         with _lock:
             job.completed = completed
             job.total = total
+            if phase is not None:
+                job.phase = phase
 
     def target() -> None:
         # Block until a compute slot frees up (see MAX_CONCURRENT_JOBS) -- the daemon thread

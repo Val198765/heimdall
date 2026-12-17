@@ -1,10 +1,11 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { apiGet, apiPost } from "@/lib/api";
+import { apiGet } from "@/lib/api";
 import type { AccountingResult } from "@/lib/accounting";
-import { EMPTY_ACCOUNTING_RESULT } from "@/lib/accounting";
+import { runAccountingJob, type JobProgress } from "@/lib/accounting";
 import { AccountingResultPanel } from "../components/AccountingResultPanel";
+import { ProgressBar } from "../components/ProgressBar";
 
 type SavedSleeve = {
   name: string;
@@ -31,6 +32,7 @@ export default function RiskPage() {
   const [targetTePct, setTargetTePct] = useState(10);
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<AccountingResult | null>(null);
+  const [progress, setProgress] = useState<JobProgress | null>(null);
 
   useEffect(() => {
     apiGet<SavedPortfolio[]>("/portfolio-library")
@@ -47,25 +49,29 @@ export default function RiskPage() {
     if (!selected) return;
     setRunning(true);
     setResult(null);
+    setProgress(null);
     try {
-      const res = await apiPost<AccountingResult>("/accounting/optimize", {
-        sleeves: selected.sleeves.map((s) => ({
-          name: s.name,
-          code: s.code,
-          symbols: s.symbols,
-          universe_index: s.universe_index,
-          weight: s.weight,
-        })),
-        start,
-        end,
-        optimize_mode: mode,
-        risk_aversion: riskAversion,
-        target_tracking_error: targetTePct / 100,
-      });
+      const res = await runAccountingJob(
+        "/accounting/optimize/start",
+        {
+          sleeves: selected.sleeves.map((s) => ({
+            name: s.name,
+            code: s.code,
+            symbols: s.symbols,
+            universe_index: s.universe_index,
+            weight: s.weight,
+          })),
+          start,
+          end,
+          optimize_mode: mode,
+          risk_aversion: riskAversion,
+          target_tracking_error: targetTePct / 100,
+        },
+        setProgress,
+      );
       setResult(res);
-    } catch (e) {
-      setResult(EMPTY_ACCOUNTING_RESULT(String(e)));
     } finally {
+      setProgress(null);
       setRunning(false);
     }
   };
@@ -139,6 +145,7 @@ export default function RiskPage() {
             Per-sleeve returns come from the same whole-share accounting engine; final blend is re-simulated.
           </span>
         </div>
+        {running && <div className="mt-3"><ProgressBar progress={progress} /></div>}
       </section>
 
       {result && <AccountingResultPanel result={result} />}

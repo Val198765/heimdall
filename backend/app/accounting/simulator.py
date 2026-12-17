@@ -210,6 +210,7 @@ class AccountingBacktestEngine:
         fx_rates: Mapping[str, pd.Series] | None = None,
         policy_rates: Mapping[str, pd.Series] | None = None,
         index_membership: Any = None,
+        progress_cb=None,
     ) -> SimulationResult:
         cfg = self.config
         monitor = ResourceMonitor("accounting_backtest")
@@ -345,6 +346,11 @@ class AccountingBacktestEngine:
             nav_rows.append(float(nav))
             exposure_rows.append(self._exposure_row(ts, nav))
             cash_rows.append(self._cash_row(ts))
+            if progress_cb is not None:
+                try:
+                    progress_cb(len(nav_rows), len(days), "Simulating ledger")
+                except Exception:
+                    pass
 
         index = pd.DatetimeIndex(days)
         nav_series = pd.Series(nav_rows, index=index, name="nav")

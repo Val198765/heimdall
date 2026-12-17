@@ -55,7 +55,7 @@ class Settings(BaseSettings):
     auto_sync_enabled: bool = False
 
     # Parallel Norgate HTTP fetches per in-memory run/session (NDU is a localhost HTTP API).
-    norgate_max_workers: int = 8
+    norgate_max_workers: int = 12
 
     # NDU auto-start: if the Norgate Data Updater is not reachable, try to launch it.
     # - Native Windows / WSL: direct launch of `ndu_exe_path` (detached, no shell).

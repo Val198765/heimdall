@@ -1,3 +1,5 @@
+import { apiGet, apiPost } from "@/lib/api";
+
 export type AccountingFill = {
   date: string;
   symbol: string;
@@ -84,3 +86,38 @@ export const EMPTY_ACCOUNTING_RESULT = (error: string): AccountingResult => ({
   accounting_identity: {},
   diagnostics: {},
 });
+
+
+export type JobProgress = { completed: number; total: number; phase: string };
+
+type AccountingJobStatus = {
+  status: "running" | "done" | "error";
+  completed: number;
+  total: number;
+  phase: string;
+  result: AccountingResult | null;
+  error: string | null;
+};
+
+/** Start a background accounting job and poll it, surfacing phase + progress bar updates. */
+export async function runAccountingJob(
+  startPath: string,
+  body: unknown,
+  onProgress: (p: JobProgress) => void,
+): Promise<AccountingResult> {
+  try {
+    const { job_id } = await apiPost<{ job_id: string }>(startPath, body);
+    for (;;) {
+      const status = await apiGet<AccountingJobStatus>(`/accounting/jobs/${job_id}`);
+      onProgress({ completed: status.completed, total: status.total, phase: status.phase });
+      if (status.status === "running") {
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        continue;
+      }
+      if (status.status === "done" && status.result) return status.result;
+      return EMPTY_ACCOUNTING_RESULT(status.error ?? "Accounting job failed.");
+    }
+  } catch (e) {
+    return EMPTY_ACCOUNTING_RESULT(String(e));
+  }
+}

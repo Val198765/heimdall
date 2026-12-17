@@ -262,11 +262,12 @@ def get_open_orders() -> OrdersResponse:
 def get_reconciliation() -> ReconciliationReport:
     """Read-only preview comparing the actual IBKR paper account against the local blotter.
 
-    Fetches only `get_account()` + `list_open_orders()` (read-only broker calls) plus the local
-    blotter log; never places, modifies, or cancels orders. Position differences are marked
-    informational because prior/external holdings are expected; order-status/fill gaps surface
-    as warning checks. Execution/commission reports are deliberately not fetched (see
-    `live/reconciliation.py`'s limitation note)."""
+    Fetches `get_account()`, `list_open_orders()`, and `get_executions()` (all read-only broker
+    calls) plus the local blotter log; never places, modifies, or cancels orders. Position
+    differences are marked informational because prior/external holdings are expected;
+    order/execution/fill/commission gaps surface as warning/info checks. If execution fetching
+    fails the endpoint still returns the existing report with an `executions_unavailable`
+    warning check (never a 500). See `live/reconciliation.py` for provider limitations."""
     adapter = IBKRExecutionAdapter()
     try:
         account = adapter.get_account()
@@ -284,6 +285,15 @@ def get_reconciliation() -> ReconciliationReport:
     except Exception as exc:  # noqa: BLE001 - degrade gracefully with a warning check
         open_orders_error = safe_error_message(exc, "live")
 
+    executions = None
+    executions_error: str | None = None
+    fetch_executions = getattr(adapter, "get_executions", None)
+    if callable(fetch_executions):
+        try:
+            executions = fetch_executions()
+        except Exception as exc:  # noqa: BLE001 - degrade gracefully with a warning check
+            executions_error = safe_error_message(exc, "live")
+
     try:
         entries = load_blotter()
     except Exception as exc:  # noqa: BLE001 - surface corrupt blotter errors to the caller
@@ -298,6 +308,8 @@ def get_reconciliation() -> ReconciliationReport:
         blotter_entries=entries,
         open_orders=open_orders,
         open_orders_error=open_orders_error,
+        executions=executions,
+        executions_error=executions_error,
     )
 
 

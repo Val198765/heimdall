@@ -287,6 +287,14 @@ export default function SettingsPage() {
             />
           </Field>
         </div>
+        {settings.max_gross_leverage > 1 && !settings.allow_margin && (
+          <p className="mt-3 text-[11px]" style={{ color: "var(--status-warning)" }}>
+            Warning: max gross leverage is above 1.0x but margin borrowing is disabled.
+            Levered books cannot fund the excess exposure and may fail with insufficient cash
+            (or, in Reg T legacy research mode, force liquidations). Enable “Allow margin
+            borrowing” or reduce leverage to 1.0x or less.
+          </p>
+        )}
       </section>
 
       {/* Execution */}

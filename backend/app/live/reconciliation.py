@@ -1,14 +1,16 @@
 """Read-only reconciliation preview: actual IBKR paper account vs the app's local blotter.
 
-Compares the current broker account snapshot and open orders against the append-only blotter
-(`core/blotter_store.py`) to surface mismatches for a human to inspect. This module is purely
-read-only and never places, modifies, or cancels orders.
+Compares the current broker account snapshot, open orders, and broker executions against the
+append-only blotter (`core/blotter_store.py`) to surface mismatches for a human to inspect. This
+module is purely read-only and never places, modifies, or cancels orders.
 
-Deliberately no `reqExecutions`/commission-report pull in this version: `ib_async`'s execution
-and commission-report state is session-scoped and the commission report arrives asynchronously
-after fills, so it is not a reliable synchronous reconciliation source across Gateway restarts
-or older blotter entries. We reconcile from `get_account()` + `list_open_orders()` + the blotter
-and report the limitation explicitly; fill/commission gaps show up as checks.
+Executions are fetched with `ib_async`'s blocking `IB.reqExecutions()` (see
+`IBKRClient.get_executions`) and are scoped to what the current IB Gateway/TWS session can serve
+(typically the current trading day/session), so older blotter entries may not have matching
+executions after a Gateway restart. Actual commissions come from asynchronous IBKR
+`CommissionReport` messages attached to fills after a brief wait -- ib_async has no synchronous
+`reqCommissionReport`, so commissions are best-effort and may be absent (reported as `None`,
+never assumed zero). Both limitations are explicit in `LIMITATIONS`.
 """
 
 from __future__ import annotations
@@ -18,18 +20,24 @@ from datetime import UTC, datetime
 from pydantic import BaseModel, Field
 
 from app.core.blotter_store import BlotterEntry
-from app.live.ibkr_client import AccountSnapshot, OrderStatusSnapshot
+from app.live.ibkr_client import AccountSnapshot, ExecutionSnapshot, OrderStatusSnapshot
 
 EPSILON = 1e-6
+PRICE_EPSILON = 1e-4
+COMMISSION_EPSILON = 0.005
 
 LIMITATIONS = [
     "Read-only preview: no orders are placed, modified, or cancelled.",
     "Broker positions are compared with blotter filled quantities at the current broker "
     "snapshot; pre-existing or externally-held positions appear as informational differences.",
-    "Open-order state is scoped to the current IB Gateway/TWS session. Completed orders, "
-    "executions, and actual IBKR commission reports are not fetched.",
-    "Blotter cost/commission fields are submission-time estimates, not reconciled against "
-    "actual broker commissions.",
+    "Open-order and execution state is scoped to what the current IB Gateway/TWS session can "
+    "serve (IB.reqExecutions typically returns today/session executions, not historical Flex "
+    "Query data); older blotter orders/executions may appear as missing or unmatched.",
+    "Actual IBKR commissions arrive asynchronously as CommissionReport messages after fills "
+    "and are read best-effort with a brief wait (no synchronous reqCommissionReport exists); "
+    "executions without a report have commission=None rather than zero.",
+    "Blotter cost/commission fields are submission-time estimates; commission variance is "
+    "checked only when an actual broker commission is available.",
     "Cash figures are broker-reported only; there is no local cash ledger to reconcile against.",
 ]
 
@@ -75,6 +83,21 @@ class BlotterTradeOut(BaseModel):
     order_status: str | None = None
     filled: float | None = None
     avg_fill_price: float | None = None
+    estimated_commission: float = 0.0
+    commission_source: str = ""
+
+
+class BrokerExecutionOut(BaseModel):
+    exec_id: str = ""
+    time: str = ""
+    symbol: str = ""
+    side: str = ""
+    shares: float = 0.0
+    price: float = 0.0
+    order_id: int | None = None
+    exchange: str = ""
+    commission: float | None = None
+    commission_currency: str = ""
 
 
 class OpenOrderOut(BaseModel):
@@ -114,6 +137,16 @@ class CashSummaryOut(BaseModel):
     cash_by_currency: dict[str, float] = Field(default_factory=dict)
 
 
+class CommissionSummaryOut(BaseModel):
+    currency: str = ""
+    estimated_commission_total: float = 0.0
+    actual_commission_total: float = 0.0
+    variance: float = 0.0  # actual - estimated across matched blotter trades
+    blotter_trades_compared: int = 0
+    executions_with_commission: int = 0
+    executions_without_commission: int = 0
+
+
 class ReconciliationReport(BaseModel):
     ok: bool = True
     read_only: bool = True
@@ -122,6 +155,8 @@ class ReconciliationReport(BaseModel):
     cash_summary: CashSummaryOut | None = None
     blotter_trades: list[BlotterTradeOut] = Field(default_factory=list)
     open_orders: list[OpenOrderOut] = Field(default_factory=list)
+    broker_executions: list[BrokerExecutionOut] = Field(default_factory=list)
+    commission_summary: CommissionSummaryOut | None = None
     positions: list[PositionComparisonOut] = Field(default_factory=list)
     checks: list[ReconciliationCheckOut] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=lambda: list(LIMITATIONS))
@@ -132,11 +167,20 @@ def _fmt_qty(value: float) -> str:
     return f"{value:g}"
 
 
-def _signed_filled(side: str, filled: float) -> float:
+def _normalize_side(side: str) -> str:
     normalized = (side or "").strip().upper()
     if normalized in ("BUY", "BOT"):
-        return filled
+        return "BUY"
     if normalized in ("SELL", "SLD"):
+        return "SELL"
+    return normalized
+
+
+def _signed_filled(side: str, filled: float) -> float:
+    normalized = _normalize_side(side)
+    if normalized == "BUY":
+        return filled
+    if normalized == "SELL":
         return -filled
     return 0.0
 
@@ -147,8 +191,14 @@ def build_reconciliation_report(
     open_orders: list[OrderStatusSnapshot] | None = None,
     open_orders_error: str | None = None,
     now: datetime | None = None,
+    executions: list[ExecutionSnapshot] | None = None,
+    executions_error: str | None = None,
 ) -> ReconciliationReport:
-    """Build the read-only reconciliation report from already-fetched data (pure/testable)."""
+    """Build the read-only reconciliation report from already-fetched data (pure/testable).
+
+    `executions=None` (with no error) means execution data was not supplied -- execution checks
+    are skipped for backward compatibility with callers that only reconcile account/open orders.
+    An explicit list (including `[]`) enables broker-execution reconciliation."""
     blotter_entries = blotter_entries or []
     open_orders = open_orders or []
     as_of = (now or datetime.now(UTC)).astimezone(UTC).isoformat()
@@ -210,6 +260,8 @@ def build_reconciliation_report(
                     order_status=trade.order_status,
                     filled=trade.filled,
                     avg_fill_price=trade.avg_fill_price,
+                    estimated_commission=float(trade.estimated_commission),
+                    commission_source=trade.commission_source,
                 )
             )
             traded_symbols.add(trade.symbol)
@@ -235,6 +287,22 @@ def build_reconciliation_report(
     ]
     open_orders_by_id = {o.order_id: o for o in open_orders}
 
+    broker_executions_out = [
+        BrokerExecutionOut(
+            exec_id=e.exec_id,
+            time=e.time,
+            symbol=e.symbol,
+            side=_normalize_side(e.side),
+            shares=float(e.shares),
+            price=float(e.price),
+            order_id=e.order_id,
+            exchange=e.exchange,
+            commission=e.commission,
+            commission_currency=e.commission_currency,
+        )
+        for e in (executions or [])
+    ]
+
     # --- Checks ------------------------------------------------------------------------
     checks: list[ReconciliationCheckOut] = []
 
@@ -244,6 +312,14 @@ def build_reconciliation_report(
                 code="open_orders_unavailable",
                 severity="warning",
                 message=f"Could not read broker open orders: {open_orders_error}",
+            )
+        )
+    if executions_error:
+        checks.append(
+            ReconciliationCheckOut(
+                code="executions_unavailable",
+                severity="warning",
+                message=f"Could not read broker executions: {executions_error}",
             )
         )
 
@@ -393,6 +469,188 @@ def build_reconciliation_report(
                 )
             )
 
+    # --- Broker executions vs blotter filled trades + actual commissions ----------------
+    commission_summary: CommissionSummaryOut | None = None
+    executions_checked = executions is not None and not executions_error
+    if executions_checked:
+        broker_execs_by_order: dict[int, list[ExecutionSnapshot]] = {}
+        for execution in executions or []:
+            key = execution.order_id if execution.order_id is not None else 0
+            broker_execs_by_order.setdefault(int(key), []).append(execution)
+
+        matched_exec_ids: set[str] = set()
+        executions_with_commission = sum(
+            1 for e in (executions or []) if e.commission is not None
+        )
+        executions_without_commission = len(executions or []) - executions_with_commission
+        compared_estimated_total = 0.0
+        compared_actual_total = 0.0
+        compared_trades = 0
+        currencies: list[str] = []
+
+        for trade in blotter_trades:
+            if trade.order_id is None:
+                continue
+            matched = broker_execs_by_order.get(int(trade.order_id), [])
+            if not matched:
+                status_lower = (trade.order_status or "").strip().lower()
+                expected_fill = (
+                    (trade.filled is not None and abs(float(trade.filled)) > EPSILON)
+                    or status_lower == "filled"
+                )
+                if expected_fill:
+                    checks.append(
+                        ReconciliationCheckOut(
+                            code="missing_execution",
+                            severity="warning",
+                            symbol=trade.symbol,
+                            order_id=trade.order_id,
+                            message=(
+                                f"Blotter order #{trade.order_id} ({trade.symbol}) records a fill"
+                                f" (filled {_fmt_qty(float(trade.filled or 0.0))}) but no broker"
+                                " execution is available from the current Gateway/TWS session."
+                            ),
+                        )
+                    )
+                continue
+
+            for execution in matched:
+                matched_exec_ids.add(execution.exec_id)
+
+            mismatched_symbols = sorted(
+                {e.symbol for e in matched if e.symbol and e.symbol != trade.symbol}
+            )
+            if mismatched_symbols:
+                checks.append(
+                    ReconciliationCheckOut(
+                        code="execution_symbol_mismatch",
+                        severity="warning",
+                        symbol=trade.symbol,
+                        order_id=trade.order_id,
+                        message=(
+                            f"Order #{trade.order_id}: blotter symbol {trade.symbol} but broker "
+                            f"execution symbol(s) {', '.join(mismatched_symbols)}."
+                        ),
+                    )
+                )
+
+            trade_side = _normalize_side(trade.side)
+            broker_sides = {_normalize_side(e.side) for e in matched if e.side}
+            if trade_side and broker_sides and broker_sides != {trade_side}:
+                checks.append(
+                    ReconciliationCheckOut(
+                        code="execution_side_mismatch",
+                        severity="warning",
+                        symbol=trade.symbol,
+                        order_id=trade.order_id,
+                        message=(
+                            f"Order #{trade.order_id} ({trade.symbol}): blotter side {trade.side!r}"
+                            f" vs broker execution side(s) {sorted(broker_sides)}."
+                        ),
+                    )
+                )
+
+            broker_shares = sum(abs(float(e.shares)) for e in matched)
+            broker_notional = sum(abs(float(e.shares)) * float(e.price) for e in matched)
+            broker_avg_price = broker_notional / broker_shares if broker_shares > EPSILON else 0.0
+
+            if trade.filled is not None and abs(float(trade.filled) - broker_shares) > EPSILON:
+                checks.append(
+                    ReconciliationCheckOut(
+                        code="execution_quantity_mismatch",
+                        severity="warning",
+                        symbol=trade.symbol,
+                        order_id=trade.order_id,
+                        message=(
+                            f"Order #{trade.order_id} ({trade.symbol}): blotter filled "
+                            f"{_fmt_qty(float(trade.filled))} vs broker executions "
+                            f"{_fmt_qty(broker_shares)}."
+                        ),
+                    )
+                )
+
+            if broker_shares > EPSILON:
+                if trade.avg_fill_price is None:
+                    checks.append(
+                        ReconciliationCheckOut(
+                            code="execution_avg_price_mismatch",
+                            severity="warning",
+                            symbol=trade.symbol,
+                            order_id=trade.order_id,
+                            message=(
+                                f"Order #{trade.order_id} ({trade.symbol}): blotter has no average"
+                                f" fill price but broker executions average {broker_avg_price:g}."
+                            ),
+                        )
+                    )
+                elif abs(float(trade.avg_fill_price) - broker_avg_price) > PRICE_EPSILON:
+                    checks.append(
+                        ReconciliationCheckOut(
+                            code="execution_avg_price_mismatch",
+                            severity="warning",
+                            symbol=trade.symbol,
+                            order_id=trade.order_id,
+                            message=(
+                                f"Order #{trade.order_id} ({trade.symbol}): blotter avg fill price"
+                                f" {float(trade.avg_fill_price):g} vs broker executions average"
+                                f" {broker_avg_price:g}."
+                            ),
+                        )
+                    )
+
+            if matched and all(e.commission is not None for e in matched):
+                actual_commission = sum(float(e.commission) for e in matched if e.commission is not None)
+                estimated_commission = float(trade.estimated_commission)
+                compared_estimated_total += estimated_commission
+                compared_actual_total += actual_commission
+                compared_trades += 1
+                currencies.extend(e.commission_currency for e in matched if e.commission_currency)
+                variance = actual_commission - estimated_commission
+                if abs(variance) > COMMISSION_EPSILON:
+                    threshold = max(0.05, 0.10 * abs(estimated_commission))
+                    checks.append(
+                        ReconciliationCheckOut(
+                            code="commission_variance",
+                            severity="warning" if abs(variance) > threshold else "info",
+                            symbol=trade.symbol,
+                            order_id=trade.order_id,
+                            message=(
+                                f"Order #{trade.order_id} ({trade.symbol}): blotter estimated "
+                                f"commission {estimated_commission:g} vs broker actual "
+                                f"{actual_commission:g} (variance {variance:+g})."
+                            ),
+                        )
+                    )
+
+        for execution in executions or []:
+            if execution.exec_id in matched_exec_ids:
+                continue
+            checks.append(
+                ReconciliationCheckOut(
+                    code="execution_not_in_blotter",
+                    severity="info",
+                    symbol=execution.symbol,
+                    order_id=execution.order_id or None,
+                    message=(
+                        f"Broker execution {execution.exec_id} ({execution.symbol} "
+                        f"{_normalize_side(execution.side)} {_fmt_qty(float(execution.shares))} @ "
+                        f"{float(execution.price):g}, order #{execution.order_id}) is not matched "
+                        "to a local blotter order (placed via TWS/another client or pre-existing)."
+                    ),
+                )
+            )
+
+        if compared_trades > 0:
+            commission_summary = CommissionSummaryOut(
+                currency=currencies[0] if currencies else "",
+                estimated_commission_total=compared_estimated_total,
+                actual_commission_total=compared_actual_total,
+                variance=compared_actual_total - compared_estimated_total,
+                blotter_trades_compared=compared_trades,
+                executions_with_commission=executions_with_commission,
+                executions_without_commission=executions_without_commission,
+            )
+
     return ReconciliationReport(
         ok=True,
         read_only=True,
@@ -401,6 +659,8 @@ def build_reconciliation_report(
         cash_summary=cash_summary,
         blotter_trades=blotter_trades,
         open_orders=open_orders_out,
+        broker_executions=broker_executions_out,
+        commission_summary=commission_summary,
         positions=position_comparisons,
         checks=checks,
         limitations=list(LIMITATIONS),

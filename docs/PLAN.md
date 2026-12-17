@@ -25,7 +25,7 @@ work queue and changelog here whenever a session ships, uncovers or re-prioritis
 | Strategies runtime sandbox | ✅ Fixed / ⚠️ bounded | guarded NumPy/Pandas internal imports; empty weights = 100% cash allowed; strategy timeout exists, no hard process kill for a hung call |
 | MCP / AI assistant | ✅ Accounting tools added | 6 read-only MCP tools now cover run accounting backtest, latest run, holdings, ledger, events and fact-sheet export; legacy research tools still exist for the old fast engine |
 | Scheduled EOD NAV snapshot | ✅ Shipped | `core/nav_snapshot.py` daemon thread captures a final weekday snapshot at 21:05 UTC (configurable via `HEIMDALL_NAV_SNAPSHOT_*`); dedupes per UTC day, safe under tests / broker errors |
-| Backend verification | ✅ 677 tests pass | `backend/.venv/Scripts/python.exe -m pytest -q`; ruff clean |
+| Backend verification | ✅ 686 tests pass | `backend/.venv/Scripts/python.exe -m pytest -q`; ruff clean |
 | Frontend verification | ✅ Clean | `npx tsc --noEmit`, `npm run lint`, `npm run build` |
 
 ### Startup after a reboot
@@ -103,16 +103,19 @@ cd frontend && npx tsc --noEmit -p tsconfig.json && npm run lint && npm run buil
     `export_accounting_fact_sheet` + docs `docs/MCP.md`.
   - Live reliability (agent): backend EOD NAV snapshot scheduler + `GET /api/live/reconciliation`
     read-only broker-vs-blotter reconciliation with checks/limitations + tests.
+  - Follow-up: reconciliation extended with actual IBKR executions/commission variance
+    (`broker_executions`, `commission_summary`, execution checks) and surfaced in the Live UI;
+    Settings warns when leverage > 1x with margin disabled. Tests: 686 passing.
 
 ---
 
 ## 3. Work queue — what needs to be done now
 
 ### P0 — Close the live-to-ledger loop
-- [~] **Broker-vs-blotter reconciliation preview**: `GET /api/live/reconciliation` shipped
-      (read-only account/open-orders vs blotter checks + limitations). **Still open:** pull IBKR
-      executions/commission reports (or paper activity/Flex) and reconcile actual fills and
-      commissions vs blotter/ledger expectations.
+- [x] **Broker-vs-blotter reconciliation**: `GET /api/live/reconciliation` + Live UI panel;
+      compares broker positions/open orders and session executions/commissions against blotter
+      (checks + commission variance). **Remaining limitation:** historical/Flex execution data &
+      multi-day commission history still need IBKR activity/Flex import if required.
 - [ ] **Verify live submission path end-to-end on paper** with a tiny book (equity first; then
       check futures/FX MKT orders if desired), including margin gate, blotter persistence, and
       pending-action confirm flow.

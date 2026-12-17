@@ -186,6 +186,93 @@ type BlotterResponse = {
   error: string | null;
 };
 
+type ReconciliationCheck = {
+  code: string;
+  severity: string;
+  symbol?: string | null;
+  order_id?: number | null;
+  message: string;
+};
+
+type ReconciliationPosition = {
+  symbol: string;
+  broker_quantity: number;
+  blotter_filled_net_quantity: number;
+  difference: number;
+  matches: boolean;
+  note: string;
+};
+
+type ReconciliationTrade = {
+  submission_id: string;
+  timestamp: string;
+  portfolio_id: string;
+  portfolio_name: string;
+  symbol: string;
+  side: string;
+  quantity: number;
+  price: number;
+  order_id: number | null;
+  order_status: string | null;
+  filled: number | null;
+  avg_fill_price: number | null;
+  estimated_commission?: number;
+  commission_source?: string;
+};
+
+type BrokerExecution = {
+  exec_id: string;
+  time: string;
+  symbol: string;
+  side: string;
+  shares: number;
+  price: number;
+  order_id: number | null;
+  exchange: string;
+  commission: number | null;
+  commission_currency: string;
+};
+
+type CommissionSummary = {
+  currency: string;
+  estimated_commission_total: number;
+  actual_commission_total: number;
+  variance: number;
+  blotter_trades_compared: number;
+  executions_with_commission: number;
+  executions_without_commission: number;
+};
+
+type ReconciliationReport = {
+  ok: boolean;
+  read_only: boolean;
+  as_of: string;
+  error: string | null;
+  account: {
+    account_id: string;
+    net_liquidation: number;
+    total_cash_value: number;
+    buying_power: number;
+    base_currency: string;
+    cash_by_currency: Record<string, number>;
+    positions: { symbol: string; quantity: number; market_price: number; market_value: number; average_cost: number }[];
+  } | null;
+  cash_summary: {
+    net_liquidation: number;
+    total_cash_value: number;
+    buying_power: number;
+    base_currency: string;
+    cash_by_currency: Record<string, number>;
+  } | null;
+  blotter_trades: ReconciliationTrade[];
+  open_orders: OrderOut[];
+  positions: ReconciliationPosition[];
+  checks: ReconciliationCheck[];
+  broker_executions?: BrokerExecution[];
+  commission_summary?: CommissionSummary | null;
+  limitations: string[];
+};
+
 const WINDOW_ORDER = ["1M", "3M", "6M", "1Y"];
 
 const REFRESH_MS = 15_000;
@@ -308,6 +395,21 @@ export default function LiveTradingPage() {
     apiGet<BlotterResponse>("/live/blotter")
       .then((res) => setBlotter(res.ok ? res.entries : []))
       .catch(() => setBlotter([]));
+  }, []);
+
+  const [reconciliation, setReconciliation] = useState<ReconciliationReport | null>(null);
+  const [reconciliationLoading, setReconciliationLoading] = useState(false);
+
+  const refreshReconciliation = useCallback(() => {
+    setReconciliationLoading(true);
+    apiGet<ReconciliationReport>("/live/reconciliation")
+      .then(setReconciliation)
+      .catch((e) => setReconciliation({
+        ok: false, read_only: true, as_of: "", error: String(e), account: null,
+        cash_summary: null, blotter_trades: [], open_orders: [], positions: [],
+        checks: [], limitations: [],
+      }))
+      .finally(() => setReconciliationLoading(false));
   }, []);
 
   const [performance, setPerformance] = useState<ExPostPerformanceResponse | null>(null);
@@ -1160,6 +1262,189 @@ export default function LiveTradingPage() {
                 </div>
               </div>
             ))}
+          </div>
+        )}
+      </div>
+
+      <div className="panel mt-4 p-4">
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <div className="panel-label">Broker vs Blotter Reconciliation (read-only)</div>
+          <button
+            onClick={() => void refreshReconciliation()}
+            disabled={reconciliationLoading}
+            className="text-[11px]"
+            style={{ color: "var(--series-1)" }}
+          >
+            {reconciliationLoading ? "Checking…" : "Run reconciliation"}
+          </button>
+        </div>
+        <p className="mb-2 text-[11px]" style={{ color: "var(--text-muted)" }}>
+          Compares the current IBKR paper account positions and open orders against the local
+          blotter. Read-only — never places, modifies or cancels orders. Differences can be
+          pre-existing/external positions; session-scoped broker history and actual commission
+          reports are reported as limitations where unavailable.
+        </p>
+        {!reconciliation ? (
+          <p className="text-[12px]" style={{ color: "var(--text-muted)" }}>
+            Run reconciliation to view account-vs-blotter checks.
+          </p>
+        ) : !reconciliation.ok ? (
+          <p className="text-[12px]" style={{ color: "var(--status-critical)" }}>
+            {reconciliation.error ?? "Reconciliation failed."}
+          </p>
+        ) : (
+          <div className="flex flex-col gap-3">
+            <div className="flex flex-wrap items-center gap-2 text-[11px]">
+              <span className="rounded px-2 py-1" style={{ background: "var(--panel-raised)" }}>
+                As of {reconciliation.as_of ? new Date(reconciliation.as_of).toLocaleString() : "—"}
+              </span>
+              {reconciliation.cash_summary && (
+                <>
+                  <span className="rounded px-2 py-1" style={{ background: "var(--panel-raised)" }}>
+                    NAV {money(reconciliation.cash_summary.net_liquidation)}
+                  </span>
+                  <span className="rounded px-2 py-1" style={{ background: "var(--panel-raised)" }}>
+                    Cash {money(reconciliation.cash_summary.total_cash_value)}
+                  </span>
+                  <span className="rounded px-2 py-1" style={{ background: "var(--panel-raised)" }}>
+                    Buying power {money(reconciliation.cash_summary.buying_power)}
+                  </span>
+                  <span className="rounded px-2 py-1" style={{ background: "var(--panel-raised)" }}>
+                    {reconciliation.cash_summary.base_currency}
+                  </span>
+                </>
+              )}
+              <span className="rounded px-2 py-1" style={{ background: "var(--panel-raised)" }}>
+                Checks: {reconciliation.checks.length} ({reconciliation.checks.filter((c) => c.severity === "warning").length} warning)
+              </span>
+              <span className="rounded px-2 py-1" style={{ background: "var(--panel-raised)" }}>
+                Blotter trades {reconciliation.blotter_trades.length} · Open orders {reconciliation.open_orders.length}
+              </span>
+            </div>
+
+            {reconciliation.checks.length > 0 && (
+              <div className="max-h-64 overflow-auto rounded border" style={{ borderColor: "var(--border)" }}>
+                <table className="tabular w-full text-[11.5px]">
+                  <thead style={{ position: "sticky", top: 0, background: "var(--panel)" }}>
+                    <tr style={{ color: "var(--text-muted)" }}>
+                      <th className="px-2 py-1 text-left">Severity</th>
+                      <th className="px-2 py-1 text-left">Check</th>
+                      <th className="px-2 py-1 text-left">Symbol / Order</th>
+                      <th className="px-2 py-1 text-left">Message</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {reconciliation.checks.map((c, i) => (
+                      <tr key={`${c.code}-${i}`} style={{ borderTop: "1px solid var(--border)" }}>
+                        <td className="px-2 py-0.5" style={{ color: c.severity === "warning" ? "var(--status-warning)" : "var(--text-muted)" }}>
+                          {c.severity}
+                        </td>
+                        <td className="px-2 py-0.5">{c.code}</td>
+                        <td className="px-2 py-0.5">
+                          {[c.symbol, c.order_id != null ? `#${c.order_id}` : null].filter(Boolean).join(" · ") || "—"}
+                        </td>
+                        <td className="px-2 py-0.5">{c.message}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {reconciliation.commission_summary && (
+              <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                <span className="rounded px-2 py-1" style={{ background: "var(--panel-raised)" }}>
+                  Commission estimate {moneyPrecise(reconciliation.commission_summary.estimated_commission_total)} {reconciliation.commission_summary.currency}
+                </span>
+                <span className="rounded px-2 py-1" style={{ background: "var(--panel-raised)" }}>
+                  Actual IBKR {moneyPrecise(reconciliation.commission_summary.actual_commission_total)} {reconciliation.commission_summary.currency}
+                </span>
+                <span className="rounded px-2 py-1" style={{
+                  background: "var(--panel-raised)",
+                  color: Math.abs(reconciliation.commission_summary.variance) > 0.01 ? "var(--status-warning)" : "var(--status-good)",
+                }}>
+                  Variance {moneyPrecise(reconciliation.commission_summary.variance)} {reconciliation.commission_summary.currency}
+                </span>
+                <span style={{ color: "var(--text-muted)" }}>
+                  {reconciliation.commission_summary.blotter_trades_compared} trades compared ·{" "}
+                  {reconciliation.commission_summary.executions_with_commission} with commission ·{" "}
+                  {reconciliation.commission_summary.executions_without_commission} without
+                </span>
+              </div>
+            )}
+
+            {(reconciliation.broker_executions?.length ?? 0) > 0 && (
+              <div className="max-h-64 overflow-auto rounded border" style={{ borderColor: "var(--border)" }}>
+                <table className="tabular w-full text-[11.5px]">
+                  <thead style={{ position: "sticky", top: 0, background: "var(--panel)" }}>
+                    <tr style={{ color: "var(--text-muted)" }}>
+                      <th className="px-2 py-1 text-left">Execution</th>
+                      <th className="px-2 py-1 text-left">Symbol</th>
+                      <th className="px-2 py-1 text-left">Side</th>
+                      <th className="px-2 py-1 text-right">Shares</th>
+                      <th className="px-2 py-1 text-right">Price</th>
+                      <th className="px-2 py-1 text-left">Order</th>
+                      <th className="px-2 py-1 text-left">Exchange</th>
+                      <th className="px-2 py-1 text-right">Commission</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(reconciliation.broker_executions ?? []).map((ex) => (
+                      <tr key={ex.exec_id} style={{ borderTop: "1px solid var(--border)" }}>
+                        <td className="px-2 py-0.5" style={{ color: "var(--text-muted)" }}>{ex.time || ex.exec_id}</td>
+                        <td className="px-2 py-0.5">{ex.symbol}</td>
+                        <td className="px-2 py-0.5" style={{ color: ex.side === "BUY" ? "var(--status-good)" : "var(--status-critical)" }}>{ex.side}</td>
+                        <td className="px-2 py-0.5 text-right">{ex.shares}</td>
+                        <td className="px-2 py-0.5 text-right">{moneyPrecise(ex.price)}</td>
+                        <td className="px-2 py-0.5">{ex.order_id ?? "—"}</td>
+                        <td className="px-2 py-0.5">{ex.exchange || "—"}</td>
+                        <td className="px-2 py-0.5 text-right">
+                          {ex.commission != null ? `${moneyPrecise(ex.commission)} ${ex.commission_currency}` : "—"}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {reconciliation.positions.length > 0 && (
+              <div className="overflow-auto rounded border" style={{ borderColor: "var(--border)" }}>
+                <table className="tabular w-full text-[11.5px]">
+                  <thead>
+                    <tr style={{ color: "var(--text-muted)" }}>
+                      <th className="px-2 py-1 text-left">Symbol</th>
+                      <th className="px-2 py-1 text-right">Broker qty</th>
+                      <th className="px-2 py-1 text-right">Blotter filled net</th>
+                      <th className="px-2 py-1 text-right">Difference</th>
+                      <th className="px-2 py-1 text-left">Note</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {reconciliation.positions.map((p) => (
+                      <tr key={p.symbol} style={{ borderTop: "1px solid var(--border)" }}>
+                        <td className="px-2 py-0.5">{p.symbol}</td>
+                        <td className="px-2 py-0.5 text-right">{p.broker_quantity}</td>
+                        <td className="px-2 py-0.5 text-right">{p.blotter_filled_net_quantity}</td>
+                        <td className="px-2 py-0.5 text-right" style={{ color: p.matches ? undefined : "var(--text-muted)" }}>
+                          {p.difference}
+                        </td>
+                        <td className="px-2 py-0.5" style={{ color: "var(--text-muted)" }}>{p.note}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {reconciliation.limitations.length > 0 && (
+              <div className="rounded border p-2 text-[10.5px]" style={{ borderColor: "var(--border)", background: "var(--panel-raised)", color: "var(--text-muted)" }}>
+                <div className="panel-label mb-1">Reconciliation limitations</div>
+                <ul className="list-disc pl-4">
+                  {reconciliation.limitations.map((line, i) => <li key={i}>{line}</li>)}
+                </ul>
+              </div>
+            )}
           </div>
         )}
       </div>

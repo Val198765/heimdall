@@ -2,7 +2,12 @@ from fastapi.testclient import TestClient
 
 from app.core import blotter_store
 from app.core.blotter_store import BlotterEntry, BlotterTrade
-from app.live.ibkr_client import AccountSnapshot, OrderStatusSnapshot, PositionDetail
+from app.live.ibkr_client import (
+    AccountSnapshot,
+    ExecutionSnapshot,
+    OrderStatusSnapshot,
+    PositionDetail,
+)
 from app.live.reconciliation import build_reconciliation_report
 
 
@@ -44,6 +49,32 @@ def _trade(
         order_status=order_status,
         filled=filled,
         avg_fill_price=avg_fill_price,
+    )
+
+
+def _execution(
+    *,
+    exec_id: str = "exec-1",
+    symbol: str = "AAA",
+    side: str = "BOT",
+    shares: float = 10.0,
+    price: float = 100.0,
+    order_id: int = 1,
+    exchange: str = "SMART",
+    commission: float | None = 2.5,
+    commission_currency: str = "USD",
+) -> ExecutionSnapshot:
+    return ExecutionSnapshot(
+        exec_id=exec_id,
+        time="2026-08-03T20:00:01+00:00",
+        symbol=symbol,
+        side=side,
+        shares=shares,
+        price=price,
+        order_id=order_id,
+        exchange=exchange,
+        commission=commission,
+        commission_currency=commission_currency if commission is not None else "",
     )
 
 
@@ -238,6 +269,105 @@ def test_positions_fall_back_to_account_positions_when_details_empty():
     assert "orphan_broker_position" in _codes(report)
 
 
+def test_matching_execution_and_actual_commission_produce_summary_without_findings():
+    trade = _trade().model_copy(update={"estimated_commission": 2.5})
+    report = build_reconciliation_report(
+        account=_account({"AAA": 10.0}),
+        blotter_entries=[_entry([trade])],
+        executions=[_execution(commission=2.5)],
+    )
+
+    assert report.ok is True
+    assert report.checks == []
+    assert len(report.broker_executions) == 1
+    execution = report.broker_executions[0]
+    assert execution.exec_id == "exec-1"
+    assert execution.symbol == "AAA"
+    assert execution.side == "BUY"
+    assert execution.shares == 10.0
+    assert execution.price == 100.0
+    assert execution.order_id == 1
+    assert execution.exchange == "SMART"
+    assert execution.commission == 2.5
+    assert execution.commission_currency == "USD"
+    assert report.commission_summary is not None
+    assert report.commission_summary.actual_commission_total == 2.5
+    assert report.commission_summary.estimated_commission_total == 2.5
+    assert report.commission_summary.variance == 0.0
+    assert report.commission_summary.blotter_trades_compared == 1
+
+
+def test_missing_execution_and_fill_differences_are_warned():
+    report = build_reconciliation_report(
+        account=_account({"AAA": 20.0, "BBB": 5.0}),
+        blotter_entries=[
+            _entry(
+                [
+                    _trade(symbol="AAA", order_id=1, filled=10.0, avg_fill_price=100.0),
+                    _trade(symbol="BBB", order_id=2, filled=5.0, avg_fill_price=50.0),
+                ]
+            )
+        ],
+        executions=[
+            _execution(exec_id="e1", symbol="ZZZ", side="SLD", shares=8.0, price=99.0, order_id=1)
+        ],
+    )
+
+    by_code = {c.code: c for c in report.checks}
+    assert by_code["missing_execution"].severity == "warning"
+    assert by_code["missing_execution"].order_id == 2
+    assert by_code["execution_quantity_mismatch"].severity == "warning"
+    assert by_code["execution_quantity_mismatch"].order_id == 1
+    assert by_code["execution_avg_price_mismatch"].severity == "warning"
+    assert by_code["execution_avg_price_mismatch"].order_id == 1
+    assert by_code["execution_side_mismatch"].severity == "warning"
+    assert by_code["execution_symbol_mismatch"].severity == "warning"
+
+
+def test_execution_not_in_blotter_and_commission_variance_are_flagged():
+    trade = _trade(order_id=1, filled=10.0, avg_fill_price=100.0).model_copy(
+        update={"estimated_commission": 1.0}
+    )
+    report = build_reconciliation_report(
+        account=_account({"AAA": 10.0, "BBB": 2.0}),
+        blotter_entries=[_entry([trade])],
+        executions=[
+            _execution(exec_id="e1", order_id=1, commission=2.5),
+            _execution(exec_id="e2", symbol="BBB", side="SLD", shares=2.0, price=25.0,
+                       order_id=99, commission=None),
+        ],
+    )
+
+    by_code = {c.code: c for c in report.checks}
+    assert by_code["commission_variance"].severity == "warning"
+    assert by_code["commission_variance"].order_id == 1
+    assert "2.5" in by_code["commission_variance"].message
+    assert by_code["execution_not_in_blotter"].severity == "info"
+    assert by_code["execution_not_in_blotter"].order_id == 99
+    assert report.broker_executions[1].commission is None
+    assert report.commission_summary is not None
+    assert report.commission_summary.actual_commission_total == 2.5
+    assert report.commission_summary.estimated_commission_total == 1.0
+    assert report.commission_summary.variance == 1.5
+    assert report.commission_summary.executions_with_commission == 1
+    assert report.commission_summary.executions_without_commission == 1
+
+
+def test_execution_fetch_error_is_surfaced_as_warning_without_failing_report():
+    report = build_reconciliation_report(
+        account=_account({"AAA": 10.0}),
+        blotter_entries=[_entry([_trade()])],
+        executions=None,
+        executions_error="executions request timed out",
+    )
+
+    assert report.ok is True
+    warning = next(c for c in report.checks if c.code == "executions_unavailable")
+    assert warning.severity == "warning"
+    assert "timed out" in warning.message
+    assert report.broker_executions == []
+
+
 # ---------------------------------------------------------------------------
 # API endpoint
 # ---------------------------------------------------------------------------
@@ -327,3 +457,73 @@ def test_reconciliation_endpoint_degrades_when_open_orders_fail(
     warning = next(c for c in resp["checks"] if c["code"] == "open_orders_unavailable")
     assert warning["severity"] == "warning"
     assert "timed out" in warning["message"]
+
+
+def test_reconciliation_endpoint_includes_broker_executions_and_commission_summary(
+    client: TestClient, fake_ibkr_adapter, monkeypatch
+):
+    fake_ibkr_adapter.account_snapshot = _account({"AAA": 10.0})
+    trade = _trade(order_id=1, order_status="Filled", filled=10.0).model_copy(
+        update={"estimated_commission": 1.0}
+    )
+    blotter_store.record_entry(
+        portfolio_id="p1",
+        portfolio_name="Test Portfolio",
+        target_weights={"AAA": 1.0},
+        trades=[trade],
+        net_liquidation=50_000.0,
+    )
+    monkeypatch.setattr(
+        fake_ibkr_adapter,
+        "get_executions",
+        lambda self: [_execution(exec_id="e1", order_id=1, commission=2.5)],
+        raising=False,
+    )
+
+    resp = client.get("/api/live/reconciliation").json()
+    assert resp["ok"] is True
+    assert len(resp["broker_executions"]) == 1
+    execution = resp["broker_executions"][0]
+    assert execution["exec_id"] == "e1"
+    assert execution["symbol"] == "AAA"
+    assert execution["side"] == "BUY"
+    assert execution["shares"] == 10.0
+    assert execution["price"] == 100.0
+    assert execution["order_id"] == 1
+    assert execution["exchange"] == "SMART"
+    assert execution["commission"] == 2.5
+    assert execution["commission_currency"] == "USD"
+    assert resp["commission_summary"]["actual_commission_total"] == 2.5
+    assert resp["commission_summary"]["estimated_commission_total"] == 1.0
+    assert resp["commission_summary"]["variance"] == 1.5
+    codes = {c["code"] for c in resp["checks"]}
+    assert "commission_variance" in codes
+
+
+def test_reconciliation_endpoint_degrades_when_executions_fail(
+    client: TestClient, fake_ibkr_adapter, monkeypatch
+):
+    fake_ibkr_adapter.account_snapshot = _account({"AAA": 10.0})
+    blotter_store.record_entry(
+        portfolio_id="p1",
+        portfolio_name="Test Portfolio",
+        target_weights={"AAA": 1.0},
+        trades=[_trade(order_id=1, order_status="Filled", filled=10.0)],
+        net_liquidation=50_000.0,
+    )
+
+    def _raise_executions(self):
+        raise TimeoutError("executions timed out")
+
+    monkeypatch.setattr(fake_ibkr_adapter, "get_executions", _raise_executions, raising=False)
+    resp = client.get("/api/live/reconciliation").json()
+    assert resp["ok"] is True
+    assert resp["read_only"] is True
+    assert resp["error"] is None
+    assert resp["broker_executions"] == []
+    assert resp["commission_summary"] is None
+    warning = next(c for c in resp["checks"] if c["code"] == "executions_unavailable")
+    assert warning["severity"] == "warning"
+    assert "timed out" in warning["message"]
+    assert fake_ibkr_adapter.submitted == []
+    assert fake_ibkr_adapter.cancel_all_called is False

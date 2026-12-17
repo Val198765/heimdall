@@ -10,6 +10,7 @@ no combo/options support. Just what a daily MOC rebalance needs.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 
 from ib_async import IB, Contract, Order, Trade
 from ib_async.objects import UNSET_DOUBLE
@@ -104,6 +105,94 @@ class OrderStatusSnapshot:
     remaining: float
     status: str
     avg_fill_price: float
+
+
+@dataclass
+class ExecutionSnapshot:
+    """One broker execution (fill) as reported by IBKR, read-only.
+
+    `commission` is `None` when no `CommissionReport` has been received for this execution.
+    IBKR sends commission reports asynchronously *after* `execDetails` (there is no synchronous
+    request for them), so this is best-effort: when available we attach the actual commission,
+    otherwise callers must treat it as unknown rather than zero. `order_id` is `0` for manual/TWS
+    orders where IBKR leaves it unset (ib_async normalizes that to 0)."""
+
+    exec_id: str
+    time: str
+    symbol: str
+    side: str  # normalized "BUY" | "SELL"
+    shares: float
+    price: float
+    order_id: int
+    exchange: str = ""
+    commission: float | None = None
+    commission_currency: str = ""
+
+
+def _normalize_execution_side(side: object) -> str:
+    normalized = str(side or "").strip().upper()
+    if normalized in ("BUY", "BOT"):
+        return "BUY"
+    if normalized in ("SELL", "SLD"):
+        return "SELL"
+    return normalized
+
+
+def _execution_time_iso(value: object) -> str:
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return str(value or "")
+
+
+def _fill_commission(fill: object, exec_id: str) -> tuple[float | None, str]:
+    """Extract an actual commission report from an ib_async `Fill`, only if one was populated.
+
+    `Fill.commissionReport` is always a `CommissionReport` object (constructed with blank
+    defaults until IBKR pushes the real report), so a default 0.0 commission is *not* proof of a
+    zero commission. Require the report to identify this execution or carry a currency."""
+    report = getattr(fill, "commissionReport", None)
+    if report is None:
+        return None, ""
+    report_exec_id = str(getattr(report, "execId", "") or "")
+    currency = str(getattr(report, "currency", "") or "")
+    if report_exec_id != exec_id and not currency:
+        return None, ""
+    try:
+        commission = float(getattr(report, "commission", 0.0))
+    except (TypeError, ValueError):
+        return None, currency
+    return commission, currency
+
+
+def execution_snapshots_from_fills(fills: list) -> list[ExecutionSnapshot]:
+    """Convert ib_async `Fill` objects into `ExecutionSnapshot`s (pure/testable)."""
+    snapshots: list[ExecutionSnapshot] = []
+    for fill in fills:
+        execution = getattr(fill, "execution", None)
+        contract = getattr(fill, "contract", None)
+        if execution is None:
+            continue
+        exec_id = str(getattr(execution, "execId", "") or "")
+        commission, currency = _fill_commission(fill, exec_id)
+        try:
+            order_id = int(getattr(execution, "orderId", 0) or 0)
+        except (TypeError, ValueError):
+            order_id = 0
+        snapshots.append(
+            ExecutionSnapshot(
+                exec_id=exec_id,
+                time=_execution_time_iso(getattr(execution, "time", "")),
+                symbol=norgate_symbol_from_ib_contract(contract) if contract is not None else "",
+                side=_normalize_execution_side(getattr(execution, "side", "")),
+                shares=float(getattr(execution, "shares", 0.0) or 0.0),
+                price=float(getattr(execution, "price", 0.0) or 0.0),
+                order_id=order_id,
+                exchange=str(getattr(execution, "exchange", "") or ""),
+                commission=commission,
+                commission_currency=currency,
+            )
+        )
+    return snapshots
 
 
 def summarize_account_rows(rows: list) -> tuple[str, dict[str, float], dict[str, float]]:
@@ -268,6 +357,38 @@ class IBKRClient:
             )
             for t in self.ib.openTrades()
         ]
+
+    def get_executions(self) -> list[ExecutionSnapshot]:
+        """Read-only execution history available from the current IB Gateway/TWS session.
+
+        `IB.reqExecutions()` is blocking and returns the fills IBKR serves for the request
+        (typically the current trading day/session; historical executions are a Flex Query /
+        Activity Statement feature, not a TWS API request). We then wait briefly with
+        `IB.sleep` so asynchronous `commissionReport` messages pushed by IBKR after `execDetails`
+        can attach to the fills. There is no synchronous `reqCommissionReport` in ib_async; we
+        merge `IB.fills()` (the session fill objects that receive the in-place commission report
+        updates) over the `reqExecutions()` return list so commission data already received for
+        a fill is not lost to a fresh blank `Fill`. Any execution still lacking a populated
+        commission report is returned with `commission=None` -- unknown, not zero."""
+        returned_fills = self.ib.reqExecutions()
+        self.ib.sleep(1)
+        fills_by_exec_id: dict[str, object] = {}
+        for fill in returned_fills or []:
+            execution = getattr(fill, "execution", None)
+            exec_id = str(getattr(execution, "execId", "") or "")
+            if exec_id:
+                fills_by_exec_id[exec_id] = fill
+        for fill in self.ib.fills():
+            execution = getattr(fill, "execution", None)
+            exec_id = str(getattr(execution, "execId", "") or "")
+            if not exec_id:
+                continue
+            existing = fills_by_exec_id.get(exec_id)
+            # Prefer the session Fill (its commissionReport is mutated in place by ib_async's
+            # async handler), unless that copy lacks a report while the reqExecutions copy has one.
+            if existing is None or _fill_commission(fill, exec_id)[0] is not None:
+                fills_by_exec_id[exec_id] = fill
+        return execution_snapshots_from_fills(list(fills_by_exec_id.values()))
 
     def _load_norgate_instrument(self, symbol: str):
         # Lazy import so tests / non-futures paths never need Norgate metadata.

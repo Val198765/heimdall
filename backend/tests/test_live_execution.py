@@ -1,4 +1,7 @@
+from types import SimpleNamespace
+
 from app.live.execution import IBKRExecutionAdapter
+from app.live.ibkr_client import ExecutionSnapshot, IBKRClient, execution_snapshots_from_fills
 from app.live.rebalance import TradeInstruction
 
 
@@ -125,3 +128,116 @@ def test_margin_gate_allows_and_returns_order_confirmations_when_projection_is_p
     assert confirmations[0]["order_id"] == 77
     assert confirmations[0]["status"] == "Submitted"
     assert confirmations[0]["filled"] == 0.0
+
+
+def _fake_fill(
+    *,
+    exec_id: str = "0001.1",
+    symbol: str = "AAA",
+    side: str = "BOT",
+    shares: float = 10.0,
+    price: float = 100.0,
+    order_id: int = 77,
+    exchange: str = "SMART",
+    commission: float | None = 1.25,
+    commission_currency: str = "USD",
+):
+    report = SimpleNamespace(
+        execId=exec_id if commission is not None else "",
+        commission=commission if commission is not None else 0.0,
+        currency=commission_currency if commission is not None else "",
+    )
+    return SimpleNamespace(
+        execution=SimpleNamespace(
+            execId=exec_id,
+            time="2026-08-03T20:00:00+00:00",
+            side=side,
+            shares=shares,
+            price=price,
+            orderId=order_id,
+            exchange=exchange,
+        ),
+        contract=SimpleNamespace(
+            symbol=symbol, secType="STK", currency="USD", lastTradeDateOrContractMonth=""
+        ),
+        commissionReport=report,
+    )
+
+
+def test_execution_snapshots_from_fills_extracts_fields_and_commission():
+    fill = _fake_fill(exec_id="e1", side="SLD", commission=2.75)
+    missing_commission_fill = _fake_fill(exec_id="e2", commission=None)
+
+    snapshots = execution_snapshots_from_fills([fill, missing_commission_fill])
+
+    assert snapshots[0].exec_id == "e1"
+    assert snapshots[0].symbol == "AAA"
+    assert snapshots[0].side == "SELL"
+    assert snapshots[0].shares == 10.0
+    assert snapshots[0].price == 100.0
+    assert snapshots[0].order_id == 77
+    assert snapshots[0].exchange == "SMART"
+    assert snapshots[0].commission == 2.75
+    assert snapshots[0].commission_currency == "USD"
+    assert snapshots[1].commission is None
+    assert snapshots[1].commission_currency == ""
+
+
+def test_ibkr_client_get_executions_reads_req_executions_and_merges_session_commission():
+    class _FakeIB:
+        def __init__(self):
+            self.sleep_called = 0
+            self.returned = [_fake_fill(exec_id="e1", commission=None)]
+            # Wrapper mutates the session Fill in place with the async CommissionReport, while
+            # reqExecutions() can return a distinct blank Fill for an already-known execId.
+            self.session_fills = [_fake_fill(exec_id="e1", commission=3.33)]
+
+        def reqExecutions(self):
+            return self.returned
+
+        def sleep(self, seconds):
+            self.sleep_called += 1
+
+        def fills(self):
+            return self.session_fills
+
+    client = object.__new__(IBKRClient)
+    fake_ib = _FakeIB()
+    client.ib = fake_ib
+
+    executions = client.get_executions()
+
+    assert fake_ib.sleep_called == 1
+    assert len(executions) == 1
+    assert executions[0].exec_id == "e1"
+    assert executions[0].commission == 3.33
+    assert executions[0].symbol == "AAA"
+    assert executions[0].side == "BUY"
+
+
+def test_adapter_get_executions_uses_read_only_client_call():
+    snapshot = ExecutionSnapshot(
+        exec_id="e1", time="2026-08-03T20:00:00+00:00", symbol="AAA", side="BUY",
+        shares=10.0, price=100.0, order_id=77, exchange="SMART", commission=1.25,
+        commission_currency="USD",
+    )
+    called: list[bool] = []
+
+    class _StubExecutionClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return None
+
+        def get_executions(self):
+            called.append(True)
+            return [snapshot]
+
+    adapter = IBKRExecutionAdapter()
+    adapter._client = lambda: _StubExecutionClient()  # type: ignore[method-assign]
+
+    executions = adapter.get_executions()
+
+    assert called == [True]
+    assert executions == [snapshot]

@@ -30,7 +30,13 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from app.live.ibkr_client import PAPER_PORTS, AccountSnapshot, IBKRClient, OrderStatusSnapshot
+from app.live.ibkr_client import (
+    PAPER_PORTS,
+    AccountSnapshot,
+    ExecutionSnapshot,
+    IBKRClient,
+    OrderStatusSnapshot,
+)
 from app.live.rebalance import (
     RebalanceStats,
     TradeInstruction,
@@ -81,6 +87,12 @@ class IBKRExecutionAdapter:
     def list_open_orders(self) -> list[OrderStatusSnapshot]:
         with self._client() as client:
             return client.get_open_orders()
+
+    def get_executions(self) -> list[ExecutionSnapshot]:
+        """Read-only broker executions (fills) + best-effort actual commissions for the
+        current Gateway/TWS session (see `IBKRClient.get_executions`)."""
+        with self._client() as client:
+            return client.get_executions()
 
     def get_pnl_drivers_today(self) -> tuple[AccountSnapshot, dict[int, float]]:
         """The account snapshot (for its position list) plus today's real per-position P&L,

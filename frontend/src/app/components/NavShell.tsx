@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
-import { apiGet } from "@/lib/api";
+import { apiGet, apiPost } from "@/lib/api";
 
 const NAV_STATUS_REFRESH_MS = 20_000;
 const AUTO_REFRESH_STORAGE_KEY = "heimdall.autoRefreshConnections";
@@ -66,6 +66,7 @@ export function NavShell({ children }: { children: React.ReactNode }) {
   // during render, so the synchronous setState-in-effect lint (react-hooks v6) is avoided.
   // Guarded for static prerendering: client components are also rendered on the server
   // (`next build` prerenders /_not-found and the shell), where `window` does not exist.
+  const [nduStarting, setNduStarting] = useState(false);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(() => {
     // Default OFF: the auto-refresh polls three endpoints (/data-status, /data-coverage,
     // /live/account) every 20s, which is chatty for the IBKR client and the cache reads --
@@ -97,6 +98,18 @@ export function NavShell({ children }: { children: React.ReactNode }) {
       ibkrAccountId: account.status === "fulfilled" ? account.value.account_id : null,
     });
   }, []);
+
+  const startNdu = useCallback(async () => {
+    setNduStarting(true);
+    try {
+      await apiPost<{ ok: boolean }>("/data-status/ndu/start", {});
+      await refreshConnections();
+    } catch {
+      // Ignore -- the status dot will stay red and the button can be retried.
+    } finally {
+      setNduStarting(false);
+    }
+  }, [refreshConnections]);
 
   useEffect(() => {
     // Defer the first fetch off the effect body (set-state-in-effect lint) -- always fetch
@@ -175,6 +188,17 @@ export function NavShell({ children }: { children: React.ReactNode }) {
         >
           <div className="flex items-center gap-3 text-[11px]" style={{ color: "var(--text-muted)" }}>
             <StatusDot label="NDU" ok={conn.ndu} />
+            {conn.ndu === false && (
+              <button
+                onClick={startNdu}
+                disabled={nduStarting}
+                className="rounded px-1.5 py-0.5 transition-colors disabled:opacity-50"
+                style={{ background: "var(--panel-raised)", color: "var(--series-1)" }}
+                title="Ask Heimdall to launch the Norgate Data Updater"
+              >
+                {nduStarting ? "Starting NDU…" : "Start NDU"}
+              </button>
+            )}
             <StatusDot label="IB GATEWAY" ok={conn.ibkr} detail={conn.ibkr ? conn.ibkrAccountId : null} />
             <StatusDot label="LOCAL DB" ok={conn.localDb} />
             <button

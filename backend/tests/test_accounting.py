@@ -515,3 +515,40 @@ def test_telemetry_monitor_snapshot():
     assert snap["stages"][0]["name"] == "a"
     assert snap["stages"][0]["calls"] == 2
     assert snap["wall_seconds"] >= 0
+
+
+def test_simulator_delisting_liquidation_after_grace_period():
+    days = _days(9)
+    # AAA trades days 0-2, then stops (delisted); days 3-5 are missing = grace 3 triggers sale.
+    all_bars = _bars(days, [10.0] * len(days))
+    bars = {"AAA": all_bars.iloc[:3]}
+    cfg = SimulationConfig(
+        initial_capital=100_000,
+        auto_repay_margin=False,
+        margin_spread=0.0,
+        delisting_grace_sessions=3,
+        delisting_haircut_bps=1000.0,
+        execution=ExecutionConfig(
+            auction_spread_bps=0, slippage_bps=0, impact_bps=0,
+            commission_per_share=0.0, min_commission=0.0, min_adv_dollars=0,
+        ),
+    )
+    result = AccountingBacktestEngine(cfg).run(
+        weights_by_signal={days[0]: {"AAA": 1.0}},
+        trading_days=days,
+        bars_by_symbol=bars,
+        instruments={"AAA": _equity("AAA")},
+    )
+    events = [e for e in result.events if e["event"] == "delisting_liquidation"]
+    assert len(events) == 1
+    assert events[0]["date"] == days[5].date().isoformat()
+    assert events[0]["liquidation_price"] == pytest.approx(9.0)
+    sells = [f for f in result.fills if f.side == "SELL"]
+    assert len(sells) == 1
+    assert sells[0].order_reason == "delisting_liquidation"
+    assert sells[0].fill_price == Decimal("9.00")
+    # 10,000 shares bought at 10, liquidated at 9 -> 10k loss, no position afterwards.
+    assert result.nav.iloc[-1] == pytest.approx(90_000.0, abs=0.01)
+    assert result.exposure.iloc[-1]["securities"] == pytest.approx(0.0)
+    assert result.exposure.iloc[-1]["cash"] == pytest.approx(90_000.0, abs=0.01)
+    assert result.final_trial_balance["balanced"] is True

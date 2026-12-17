@@ -148,6 +148,54 @@ stay in local currency (FX exposure), cash can be swept manually by later trades
 - `GET /api/accounting/books`, `GET /api/accounting/books/{book_id}/trial-balance` — inspect
   persisted ledger books.
 
+## Verified live trial surface (2026-12-17 probe)
+
+The local NDU trial currently exposes: `CA Equities` (6031), `CA Equities Delisted` (8571),
+`CA Indices`, `Continuous Futures` (224), `Economic` (20), `Forex Spot` (15 CAD crosses),
+`Futures` (3978 contracts), `World Indices`, and S&P/TSX watchlists (60/Composite etc.). No US
+equities are included in this trial.
+
+Symbol conventions confirmed live:
+- Canadian equities: `.ca` suffix, e.g. `RY.ca`, `BMO.ca`, `CNR.ca`; delisted names carry their
+delisting date in the symbol, e.g. `ACO.Y-202512.ca` (history available).
+- Futures: individual contracts like `ES-2026H` (with point value / tick / margin metadata);
+  continuous series use `&ES` (signals only -- the order planner rejects
+  `continuous_futures_not_tradable`).
+- Forex: `CADUSD`, `USDCAD`, etc. (base-per-local convention; default USD-base pair for CAD is
+  `CADUSD`, CAD-base pair for USD is `USDCAD`).
+- Economic: `%FFYE` (US Fed Funds Effective), `%CACRT` (BoC overnight target), `%CA3MTB`,
+  `%IRX`, `%TNX`. Norgate does not list a direct SOFR rate series in this trial; the accounting
+  service defaults to `%FFYE` for USD and `%CACRT` for CAD unless overridden via
+  `policy_rate_symbols`. Rate series are quoted in percent and converted to decimal.
+
+Live end-to-end checks run against this trial:
+- 4 TSX stocks, 2025-06-02 -> 2026-12-15, CAD 1M: 1510 fills, zero rejections, trial balanced,
+  dividends + CAD `%CACRT` cash interest + FX all posted; accounting identity error 0.0.
+- S&P/TSX 60 point-in-time index universe, 2026-01-05 -> 2026-03-31: 2883 fills, balanced.
+- `ES-2026H` futures, USD 500k, 2025-12-01 -> 2026-03-15: 1 contract, USD 16,060 initial margin
+  deposit, daily variation-margin settlement (-13,300), cash interest at `%FFYE`, balanced.
+
+## NDU auto-start
+
+`app/data/ndu_control.py` can bring the Norgate Data Updater up when it is not reachable:
+- **Native Windows / WSL**: launches `HEIMDALL_NDU_EXE_PATH` (default installed path) detached
+  without a shell, then polls `norgate_api_url/status` until `OK`.
+- **Docker on Windows**: the container cannot start a Windows exe, so run the host helper
+  `scripts/setup/ndu_supervisor.py` (Python stdlib HTTP listener on 127.0.0.1:38890, optional
+  shared token) and set `HEIMDALL_NDU_SUPERVISOR_URL=http://host.docker.internal:38890`
+  (compose does by default). The backend POSTs `/start` to the helper and then polls NDU.
+
+Auto-start runs in a background thread from the FastAPI lifespan (skipped under pytest), plus a
+manual `POST /api/data-status/ndu/start` endpoint and a **Start NDU** button in the web header
+when the NDU status dot is red. Launch failures are reported cleanly and never crash the app.
+
+## Delisting handling
+
+If a held equity has no bar for `delisting_grace_sessions` consecutive trading sessions (default
+5, avoiding cross-market holidays/short halts), the simulator liquidates the position at its
+last known close minus `delisting_haircut_bps` (default 1000 = 10%), posts the trade through the
+normal ledger path, and records a `delisting_liquidation` event/fill.
+
 ## IBKR status (paper-only for now)
 
 `app/live/ibkr_client.py` currently hardcodes US `Stock(symbol, "SMART", "USD")` contracts and
@@ -158,8 +206,8 @@ ports remain guarded and out of scope until explicitly enabled.
 ## Known limitations / next increments
 
 - Short equity accounting and short-sale collateral (futures long/short already works).
-- Corporate actions beyond splits/dividends (mergers, spin-offs, symbol changes, delisting
-  cash-outs/returns) and explicit capital-event handling.
+- Corporate actions beyond splits/dividends/delisting (mergers, spin-offs, symbol changes)
+  and explicit capital-event handling.
 - Broker-style margin (Reg T/CIRO) integrated into the ledger; current margin is auto-borrow
   in base currency with interest, not a maintenance-margin call/liquidation engine.
 - FX attribution split between price and currency components for securities (currently total

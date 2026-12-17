@@ -66,6 +66,12 @@ services:
       # leg can pull uncached symbols, and the auto-sync loop refreshes the shared cache
       # (HEIMDALL_AUTO_SYNC_ENABLED above).
       HEIMDALL_NORGATE_API_URL: "http://host.docker.internal:38889/api/v1/"
+      # NDU auto-start: the container cannot launch a Windows exe itself, so it calls the tiny
+      # Windows-host helper scripts/setup/ndu_supervisor.py over host.docker.internal:38890.
+      # Start it on Windows with: backend\.venv\Scripts\python.exe scripts\setup\ndu_supervisor.py
+      HEIMDALL_NDU_AUTO_START: "true"
+      HEIMDALL_NDU_SUPERVISOR_URL: "http://host.docker.internal:38890"
+      # HEIMDALL_NDU_SUPERVISOR_TOKEN: ""
     volumes:
       # Runtime state: settings/library JSON, the Parquet cache, the blotter. A native Docker
       # volume, not a host bind mount -- see the file-level comment at the top of this file for

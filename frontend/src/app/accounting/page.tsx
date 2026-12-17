@@ -94,11 +94,11 @@ type AccountingResult = {
 export default function AccountingPage() {
   const [code, setCode] = useState(DEFAULT_CODE);
   const [universeMode, setUniverseMode] = useState<"symbols" | "index">("symbols");
-  const [symbols, setSymbols] = useState("SPY,QQQ");
+  const [symbols, setSymbols] = useState("RY.ca,BMO.ca,CNR.ca");
   const [universeIndex, setUniverseIndex] = useState("Dow Jones Industrial Average");
-  const [start, setStart] = useState("2025-01-02");
-  const [end, setEnd] = useState("2025-03-31");
-  const [baseCurrency, setBaseCurrency] = useState("USD");
+  const [start, setStart] = useState("2025-06-02");
+  const [end, setEnd] = useState("2026-12-15");
+  const [baseCurrency, setBaseCurrency] = useState("CAD");
   const [initialCapital, setInitialCapital] = useState(1000000);
   const [lookbackDays, setLookbackDays] = useState(0);
   const [participationPct, setParticipationPct] = useState(3);

@@ -89,6 +89,11 @@ class SimulationConfig:
     mer_annual: float = 0.0
     auto_repay_margin: bool = True
     default_policy_rate: float = 0.0
+    # Delisting / long-suspension handling: after this many consecutive trading sessions with
+    # no bar for a held equity, liquidate it at its last known close minus the haircut below.
+    # Five sessions avoids liquidating names on a cross-market holiday or short halt.
+    delisting_grace_sessions: int = 5
+    delisting_haircut_bps: float = 1000.0
 
     def __post_init__(self) -> None:
         self.base_currency = self.base_currency.upper()
@@ -100,6 +105,10 @@ class SimulationConfig:
             raise ValueError("interest_day_count must be positive")
         if self.fx_spread_bps < 0:
             raise ValueError("fx_spread_bps cannot be negative")
+        if self.delisting_grace_sessions < 1:
+            raise ValueError("delisting_grace_sessions must be >= 1")
+        if self.delisting_haircut_bps < 0:
+            raise ValueError("delisting_haircut_bps cannot be negative")
 
 
 @dataclass
@@ -218,6 +227,7 @@ class AccountingBacktestEngine:
         self._fills: list[Fill] = []
         self._rejected: list[RejectedOrder] = []
         self._residuals: list[OrderRequest] = []
+        self._missing_sessions: dict[str, int] = {}
         self._events: list[dict[str, Any]] = []
         self._index_membership = index_membership
         self._fx_rates_raw = fx_rates or {}
@@ -249,14 +259,15 @@ class AccountingBacktestEngine:
         for ts in days:
             day_trades: list[tuple[str, Decimal, Decimal]] = []  # futures (symbol, signed_qty, price)
             execute_weights = execute_targets.get(ts)
+            fx_map = {c: self._fx(ts, c) for c in self._currencies()}
             with monitor.stage("corporate_actions"):
                 self._apply_splits(ts)
+                self._handle_stale_positions(ts, fx_map)
             with monitor.stage("mark_to_market"):
                 if execute_weights is not None:
                     self._mark_to_market(ts)
             day_bars = _DayBars(self._bars_by_day, ts)
             adv_lookup = _AdvLookup(self._adv_metrics, ts, adv_cache)
-            fx_map = {c: self._fx(ts, c) for c in self._currencies()}
 
             if execute_weights is not None:
                 with monitor.stage("plan_orders"):
@@ -734,6 +745,77 @@ class AccountingBacktestEngine:
                      "factor": split, "old_quantity": float(old_qty),
                      "new_quantity": float(pos.quantity)}
                 )
+
+    def _handle_stale_positions(
+        self, ts: pd.Timestamp, fx_map: Mapping[str, Decimal]
+    ) -> None:
+        """Liquidate held equities that have had no bar for `delisting_grace_sessions`.
+
+        Norgate keeps a delisted symbol's history but stops producing bars.  Holding it
+        forever at the last close would hide a real loss and trap the position; instead, after
+        the grace period, sell at the last close minus `delisting_haircut_bps` (default 10%),
+        post the trade through the normal ledger path and record a `delisting_liquidation`
+        event so the assumption is visible in the blotter.
+        """
+        cfg = self.config
+        for sym, pos in list(self._positions.items()):
+            if pos.is_future:
+                continue
+            if self._bar(sym, ts) is not None:
+                self._missing_sessions.pop(sym, None)
+                continue
+            bars = self._bars_prepared.get(sym)
+            if bars is None or bars.empty or bars.index.max() >= ts:
+                continue
+            if pos.last_price_local is None:
+                continue
+            count = self._missing_sessions.get(sym, 0) + 1
+            self._missing_sessions[sym] = count
+            if count < cfg.delisting_grace_sessions:
+                continue
+            inst = pos.instrument
+            fx = self._fx(ts, inst.currency)
+            last_price = pos.last_price_local
+            haircut = d(cfg.delisting_haircut_bps) / d("10000")
+            fill_price = last_price * (_ONE - haircut)
+            # Round the liquidation price down to a sensible cent/tick.
+            tick = inst.tick_size if inst.tick_size > 0 else d("0.01")
+            from decimal import ROUND_FLOOR
+
+            fill_price = (fill_price / tick).to_integral_value(rounding=ROUND_FLOOR) * tick
+            if fill_price <= 0:
+                fill_price = last_price
+            notional = pos.quantity * fill_price
+            fill = Fill(
+                symbol=sym,
+                side="SELL",
+                quantity=pos.quantity,
+                date=ts.date(),
+                close_price=last_price,
+                fill_price=fill_price,
+                notional_local=notional,
+                commission_local=Decimal("0"),
+                currency=inst.currency,
+                participation=Decimal("0"),
+                total_bps=d(cfg.delisting_haircut_bps),
+                asset_class="equity",
+                order_reason="delisting_liquidation",
+            )
+            self._fills.append(fill)
+            self._apply_equity_fill(ts, fill, inst, fx)
+            self._missing_sessions.pop(sym, None)
+            self._events.append(
+                {
+                    "date": ts.date().isoformat(),
+                    "event": "delisting_liquidation",
+                    "symbol": sym,
+                    "quantity": float(pos.quantity),
+                    "last_price": float(last_price),
+                    "liquidation_price": float(fill_price),
+                    "haircut_bps": float(cfg.delisting_haircut_bps),
+                    "sessions_missing": count,
+                }
+            )
 
     def _apply_corporate_actions(self, ts: pd.Timestamp, fx_map: Mapping[str, Decimal]) -> None:
         for sym, pos in list(self._positions.items()):

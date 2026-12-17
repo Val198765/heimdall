@@ -49,11 +49,24 @@ class Settings(BaseSettings):
     agent_base_url: str = "https://api.openai.com/v1"
     agent_model: str = "gpt-4o-mini"
 
-    # Auto-sync loop (app/core/auto_sync.py): spawns the Norgate cache-sync scripts as
-    # subprocesses once per day. Default true. In Docker the scripts are shipped in the image
-    # and reach the host's Windows-only NDU via HEIMDALL_NORGATE_API_URL, so the container
-    # refreshes the shared data volume itself; set false to prefer host-side sync only.
-    auto_sync_enabled: bool = True
+    # Legacy Parquet cache auto-sync loop (app/core/auto_sync.py). Default FALSE: market data is
+    # fetched per-run in memory through Norgate's NDU HTTP API (no persistent vendor-data cache).
+    # The legacy sync script remains available for the old research engine, but is opt-in only.
+    auto_sync_enabled: bool = False
+
+    # Parallel Norgate HTTP fetches per in-memory run/session (NDU is a localhost HTTP API).
+    norgate_max_workers: int = 8
+
+    # NDU auto-start: if the Norgate Data Updater is not reachable, try to launch it.
+    # - Native Windows / WSL: direct launch of `ndu_exe_path` (detached, no shell).
+    # - Docker on Windows: set `ndu_supervisor_url` to the Windows-host helper
+    #   (scripts/setup/ndu_supervisor.py, default http://host.docker.internal:38890).
+    ndu_auto_start: bool = True
+    ndu_exe_path: str = r"C:\Program Files\Norgate Data Updater\bin\dataupdater.norgate.exe"
+    ndu_supervisor_url: str = ""
+    ndu_supervisor_token: str = ""
+    ndu_start_timeout_seconds: float = 60.0
+    ndu_poll_interval_seconds: float = 0.5
 
     # CORS origins allowed to call the API from the browser. Defaults cover the local
     # frontend under both spellings of the loopback -- browsers may open either

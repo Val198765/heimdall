@@ -8,6 +8,7 @@ from datetime import date
 from decimal import Decimal
 
 import pandas as pd
+import pytest
 
 from app.accounting.instruments import AssetClass
 from app.data.norgate_live_source import NorgateLiveSource, infer_split_factors
@@ -143,3 +144,40 @@ def test_probe_capabilities_reports_subscription_surface(monkeypatch):
     assert caps["watchlists"] == ["S&P/TSX Composite Current & Past"]
     assert caps["futures_market_symbols"] == ["ES"]
     assert caps["errors"] == []
+
+
+def test_fetch_instrument_strict_unknown_and_continuous(monkeypatch):
+    _install_fake_norgate(monkeypatch, raw_prices=pd.DataFrame(), cap_prices=pd.DataFrame())
+    src = NorgateLiveSource(max_workers=1)
+    import sys
+    fake = sys.modules["norgatedata"]
+
+    def fake_base_type(sym):
+        if sym == "MISSING":
+            raise ValueError("not found")
+        if sym.startswith("&"):
+            return "Futures Market"
+        if sym == "RY.ca":
+            return "Stock Market"
+        return "Economic"
+
+    fake.base_type = fake_base_type
+    with pytest.raises(ValueError, match="unknown Norgate symbol"):
+        src.fetch_instrument("MISSING")
+    fake.base_type = fake_base_type
+    cont = src.fetch_instrument("&ES")
+    assert cont.asset_class == AssetClass.FUTURE
+    assert cont.is_continuous is True
+    eq = src.fetch_instrument("RY.ca")
+    assert eq.asset_class == AssetClass.EQUITY
+    with pytest.raises(ValueError, match="unsupported Norgate instrument type"):
+        src.fetch_instrument("BADTYPE")
+
+
+def test_index_roster_filters_index_and_indicator_tickers(monkeypatch):
+    _install_fake_norgate(monkeypatch, raw_prices=pd.DataFrame(), cap_prices=pd.DataFrame())
+    import sys
+    fake = sys.modules["norgatedata"]
+    fake.watchlist_symbols = lambda name: ["$SPTSX60.ca", "#BREADTH", "%IRX", "&ES", "RY.ca", "BMO.ca"]
+    src = NorgateLiveSource(max_workers=1)
+    assert src.index_roster("S&P TSX 60") == ["RY.ca", "BMO.ca"]

@@ -262,6 +262,13 @@ def plan_target_orders(
                 RejectedOrder(symbol, "HOLD", Decimal("0"), "no_valid_price", day, weight)
             )
             continue
+        if inst.is_continuous and abs(weight) > 1e-12:
+            rejected.append(
+                RejectedOrder(
+                    symbol, "HOLD", Decimal("0"), "continuous_futures_not_tradable", day, weight
+                )
+            )
+            continue
         fx = max(d(fx_rates.get(inst.currency, Decimal("1"))), Decimal("0.00000001"))
         nav_local = nav / fx
         if inst.asset_class == AssetClass.EQUITY:

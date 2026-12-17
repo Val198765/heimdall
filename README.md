@@ -221,6 +221,9 @@ market-data database is created.
   build new features on it.
 - **Probe entitlement:** `backend/scripts/probe_norgate_capabilities.py` prints which Norgate
   databases/watchlists/futures sessions the current subscription/trial exposes.
+- **Auto-start NDU:** if NDU is down, Heimdall launches it on startup (native Windows/WSL:
+  installed exe; Docker on Windows: run `scripts/setup/ndu_supervisor.py` on the host, compose
+  points at `host.docker.internal:38890`) and the header shows a **Start NDU** button.
 
 Windows: `scripts/setup/download_norgate_data_updater.ps1` downloads the Data Updater installer
 and launches it (skips the download if it's already installed, checked via the Windows registry;

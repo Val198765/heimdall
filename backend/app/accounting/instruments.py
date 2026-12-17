@@ -34,6 +34,9 @@ class Instrument:
     initial_margin: Decimal = Decimal("0")
     maintenance_margin: Decimal = Decimal("0")
     lot_size: int = 1
+    # True for Norgate continuous futures (symbols like `&ES`): valid for signals/analysis,
+    # never directly tradable because there is no single contract/expiry behind them.
+    is_continuous: bool = False
     # Optional Norgate identifiers useful for futures roll/expiry handling.
     futures_market: str = ""
     futures_session: str = ""
@@ -91,6 +94,7 @@ class Instrument:
             initial_margin=d(metadata.get("initial_margin") or 0),
             maintenance_margin=d(metadata.get("maintenance_margin") or 0),
             lot_size=int(metadata.get("lot_size") or 1),
+            is_continuous=bool(metadata.get("is_continuous", False)),
             futures_market=str(metadata.get("futures_market") or ""),
             futures_session=str(metadata.get("futures_session") or ""),
             last_trade_date=metadata.get("last_trade_date"),

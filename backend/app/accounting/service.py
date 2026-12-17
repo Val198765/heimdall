@@ -167,11 +167,17 @@ def run_accounting_backtest(
         raise ValueError("Norgate returned no price data for the requested universe/window")
     signal_bars = {s: strategy_signal_bars(df) for s, df in raw_bars.items()}
     instruments = source.load_instruments_bulk(roster)
-    # Only instruments with data can be held; keep metadata failures explicit.
-    instruments = {s: inst for s, inst in instruments.items() if s in raw_bars}
-    missing_instruments = [s for s in raw_bars if s not in instruments]
-    if missing_instruments:
-        raise ValueError(f"Could not load Norgate metadata for: {missing_instruments[:5]}")
+    # Keep only symbols that have both price data and a supported instrument type.  A
+    # watchlist's index/breadth tickers or an unsupported instrument are skipped rather than
+    # failing the whole run; any target weight on a skipped symbol is reported as
+    # `unknown_instrument` by the order planner.
+    instruments = {
+        s: inst for s, inst in instruments.items() if s in raw_bars and inst is not None
+    }
+    if not instruments:
+        raise ValueError("No supported tradable instruments found for the requested universe")
+    raw_bars = {s: df for s, df in raw_bars.items() if s in instruments}
+    signal_bars = {s: df for s, df in signal_bars.items() if s in raw_bars}
 
     membership: dict[date, set[str]] | None = None
     membership_frame = None
@@ -228,12 +234,27 @@ def run_accounting_backtest(
                 "This requires a Norgate Forex entitlement or explicit fx_symbols."
             )
 
-    # Policy rates (cash parking / margin): optional Norgate series per currency.
+    # Policy rates (cash parking / margin): Norgate economic series per currency.  If the
+    # request doesn't map any, try sensible Norgate defaults for the currencies in play
+    # (overnight Fed Funds effective for USD, Bank of Canada target rate for CAD) and fall
+    # back to the flat default_policy_rate when unavailable.  Callers can override with any
+    # Norgate rate symbol (e.g. a SOFR series if their entitlement carries one).
+    requested_rate_symbols = {
+        ccy.upper(): sym for ccy, sym in request.policy_rate_symbols.items()
+    }
+    used_rate_symbols: dict[str, str] = dict(requested_rate_symbols)
+    if not used_rate_symbols:
+        defaults = {"USD": "%FFYE", "CAD": "%CACRT"}
+        needed_ccy = {base} | {inst.currency for inst in instruments.values()}
+        used_rate_symbols = {c: defaults[c] for c in sorted(needed_ccy) if c in defaults}
     policy_rates: dict[str, pd.Series] = {}
-    for ccy, sym in request.policy_rate_symbols.items():
-        bars = source.fetch_bars(sym, request.start, request.end)
+    for ccy, sym in used_rate_symbols.items():
+        try:
+            bars = source.fetch_bars(sym, request.start, request.end)
+        except Exception:
+            bars = None
         if bars is not None and not bars.empty and "close" in bars.columns:
-            policy_rates[ccy.upper()] = norgate_rate_series_to_decimal(bars["close"])
+            policy_rates[ccy] = norgate_rate_series_to_decimal(bars["close"])
 
     sim_cfg = SimulationConfig(
         base_currency=base,
@@ -264,4 +285,14 @@ def run_accounting_backtest(
             "empty_weight_days": run_diag.empty_weight_days,
             "effective_lookback_days": run_diag.effective_lookback_days,
         }
+    result.diagnostics["policy_rate_symbols_used"] = {
+        ccy: sym for ccy, sym in used_rate_symbols.items() if ccy in policy_rates
+    }
+    result.diagnostics["policy_rate_symbols_missing"] = [
+        ccy for ccy in used_rate_symbols if ccy not in policy_rates
+    ]
+    result.diagnostics["fx_symbols_used"] = {
+        ccy: (request.fx_symbols.get(ccy) or default_fx_symbol(ccy, base))
+        for ccy in sorted(currencies)
+    } if currencies else {}
     return result

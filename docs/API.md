@@ -357,3 +357,11 @@ accounting model, Norgate live-fetch behaviour and limitations.
 - `GET /api/accounting/books` — list persisted ledger books (`backend/data/accounting.sqlite`).
 - `GET /api/accounting/books/{book_id}/trial-balance` — trial balance and accounting identity
   for a persisted book.
+
+## NDU control
+
+- `GET /api/data-status/ndu` — `{ndu_connected, launch_mode, auto_start_enabled, supervisor_configured}`.
+- `POST /api/data-status/ndu/start` — if NDU is not reachable, launch it (direct exe on
+  Windows/WSL or via the Windows-host supervisor in Docker) and poll until its status endpoint
+  answers. Returns `{ok, already_running, launched, connected, mode, message, elapsed_seconds}`.
+  The frontend header shows a **Start NDU** button next to the NDU status dot when disconnected.

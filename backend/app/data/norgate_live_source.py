@@ -155,8 +155,11 @@ class NorgateLiveSource:
             return list(norgatedata.watchlist_symbols(watchlist_name) or [])
 
     def index_roster(self, index_name: str) -> list[str]:
-        """Every symbol that was ever a constituent (point-in-time membership still required)."""
-        return self.watchlist_symbols(f"{index_name} Current & Past")
+        """Every tradable symbol that was ever a constituent (point-in-time membership still
+        required).  Norgate watchlists also include index/breadth/economic series prefixed
+        with `$`, `#`, `%` or `&`; those are not equities and are filtered out here."""
+        roster = self.watchlist_symbols(f"{index_name} Current & Past")
+        return [s for s in roster if s and s[0] not in "$#%&"]
 
     # -- bars ------------------------------------------------------------------------------
     def fetch_bars(self, symbol: str, start: date, end: date) -> pd.DataFrame:
@@ -255,7 +258,11 @@ class NorgateLiveSource:
 
     # -- metadata --------------------------------------------------------------------------
     def fetch_instrument(self, symbol: str) -> Instrument:
-        """Read Norgate's security/futures metadata and map it to an Instrument."""
+        """Read Norgate's security/futures metadata and map it to an Instrument.
+
+        Raises ValueError for unknown symbols or unsupported instrument types (e.g. index or
+        economic series) instead of silently returning a fake USD equity.
+        """
         import norgatedata
 
         def safe(fn, default=None):
@@ -264,15 +271,32 @@ class NorgateLiveSource:
             except Exception:
                 return default
 
-        with _translate_hard_exit(f"fetching metadata for {symbol}"):
-            base_type = safe(norgatedata.base_type, "") or ""
-        is_future = "future" in str(base_type).lower()
+        try:
+            with _translate_hard_exit(f"fetching metadata for {symbol}"):
+                base_type = norgatedata.base_type(symbol)
+        except Exception as exc:
+            raise ValueError(f"unknown Norgate symbol or unavailable metadata: {symbol!r}") from exc
+        if not base_type:
+            raise ValueError(f"unknown Norgate symbol: {symbol!r}")
+        bt = str(base_type).lower()
+        if "future" in bt:
+            asset_class = "future"
+        elif "foreign exchange" in bt or "forex" in bt:
+            asset_class = "fx"
+        elif "stock" in bt or "equity" in bt:
+            asset_class = "equity"
+        else:
+            raise ValueError(
+                f"unsupported Norgate instrument type {base_type!r} for {symbol!r} "
+                "(not a tradable equity/future/FX instrument)"
+            )
         currency = safe(norgatedata.currency)
-        if currency is None and is_future:
-            currency = safe(norgatedata.currency) or "USD"
+        if not currency:
+            raise ValueError(f"Norgate metadata has no currency for {symbol!r}")
+        is_future = asset_class == "future"
         meta: dict[str, Any] = {
-            "asset_class": "future" if is_future else "equity",
-            "currency": currency or "USD",
+            "asset_class": asset_class,
+            "currency": currency,
             "exchange": safe(norgatedata.exchange_name, "") or "",
             "name": safe(norgatedata.security_name, "") or "",
             "domicile": safe(norgatedata.domicile, "") or "",
@@ -286,7 +310,10 @@ class NorgateLiveSource:
                 futures_market=safe(norgatedata.futures_market_symbol, "") or "",
                 futures_session=safe(norgatedata.futures_market_session_symbol, "") or "",
                 last_trade_date=safe(norgatedata.first_notice_date),
+                is_continuous=symbol.startswith("&"),
             )
+            if meta["is_continuous"]:
+                meta["asset_class"] = "future"
         return Instrument.from_norgate(symbol, meta)
 
     def load_instruments_bulk(
@@ -321,7 +348,10 @@ class NorgateLiveSource:
         import norgatedata
 
         roster = self.index_roster(index_name)
-        wanted = [s for s in dict.fromkeys(symbols) if s in set(roster)]
+        wanted = [
+            s for s in dict.fromkeys(symbols)
+            if s in set(roster) and s and s[0] not in "$#%&"
+        ]
         frames: list[pd.DataFrame] = []
 
         def one(sym: str) -> pd.DataFrame | None:

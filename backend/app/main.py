@@ -1,4 +1,6 @@
 import asyncio
+import os
+import threading
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -22,6 +24,7 @@ from app.api.universes import router as universes_router
 from app.api.weighting_library import router as weighting_library_router
 from app.core import auto_sync
 from app.core.config import settings
+from app.data.ndu_control import auto_start_ndu_if_needed
 
 
 @asynccontextmanager
@@ -35,6 +38,10 @@ async def lifespan(app: FastAPI):
         task = asyncio.create_task(auto_sync.run_auto_sync_loop())
     else:
         task = None
+    # Try to bring the Norgate Data Updater up in the background if it isn't reachable. Skipped
+    # under pytest so hermetic tests never launch host applications or wait on the NDU socket.
+    if settings.ndu_auto_start and "PYTEST_CURRENT_TEST" not in os.environ:
+        threading.Thread(target=auto_start_ndu_if_needed, daemon=True, name="ndu-autostart").start()
     try:
         yield
     finally:

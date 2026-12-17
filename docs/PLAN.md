@@ -106,6 +106,10 @@ cd frontend && npx tsc --noEmit -p tsconfig.json && npm run lint && npm run buil
   - Follow-up: reconciliation extended with actual IBKR executions/commission variance
     (`broker_executions`, `commission_summary`, execution checks) and surfaced in the Live UI;
     Settings warns when leverage > 1x with margin disabled. Tests: 686 passing.
+  - PDF report redesigned as a formal 9-page institutional strategy review / board report:
+    cover executive summary, performance & risk, calendar/monthly returns, composition &
+    exposure, cash/collateral operations, costs & attribution, methodology/risks/governance
+    and Important Information/disclosures. Tests updated.
 
 ---
 

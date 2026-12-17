@@ -115,13 +115,17 @@ def test_run_store_and_export_endpoints(client: TestClient, monkeypatch, tmp_pat
     assert len(pdf_resp.content) > 10_000
     from pypdf import PdfReader
     reader = PdfReader(io.BytesIO(pdf_resp.content))
-    text = "\n".join((page.extract_text() or "") for page in reader.pages)
-    assert len(reader.pages) >= 2
-    assert "SIMULATED BACKTEST" in text
-    assert "Performance summary" in text
+    text = " ".join(
+        " ".join((page.extract_text() or "").split()) for page in reader.pages
+    )
+    assert len(reader.pages) >= 5
+    assert "SIMULATED / HYPOTHETICAL PERFORMANCE" in text
+    assert "Executive Summary" in text
+    assert "Performance Review" in text
     assert "Monthly portfolio returns" in text
-    assert "Methodology & assumptions" in text
-    assert "Cash definitions" in text or "Definitions." in text
+    assert "Methodology and Accounting Assumptions" in text
+    assert "Important Information" in text
+    assert "Cash definitions." in text or "Definitions." in text
 
 
 def test_new_run_replaces_previous_run_artifacts(monkeypatch, tmp_path):

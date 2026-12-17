@@ -108,6 +108,7 @@ Details, port map, and caveats (trusted IPs, read-only 2FA) are in
 | Section | Route | What it does |
 |---|---|---|
 | Overview | `/` | Dashboard: AUM/exposure/revolver header stats, gross-vs-net-vs-benchmark chart, cost waterfall, NAV/financing chart, net-of-cost analytics, saved strategies |
+| Research Lab | `/research` | Norgate symbol/index search, manual data explorer (price chart, stats, recent bars, dividends/splits), point-in-time index inclusions with additions/removals, and a Jupyter-style Python notebook (`pd`/`np`, live `data.bars()`/`data.index_members()`/`plot()`, saved notebooks) |
 | Strategy Console | `/strategies` | Write an `on_rebalance` strategy in Python — against a fixed symbol list or a dynamic index universe — run it against real Norgate data, and save it to the strategy library. See [docs/WRITING_STRATEGIES.md](docs/WRITING_STRATEGIES.md) for the full guide: the contract, what's in scope, performance dos/don'ts, and worked examples |
 | Portfolio Builder | `/portfolio` | Mix multiple strategy sleeves (pick saved strategies or write ad-hoc code) with an allocation dial each, see the blended portfolio net of costs vs. benchmark |
 | Risk & Optimization | `/risk` | Bounds-constrained mean-variance/risk-budgeted/Treynor-Black optimizer across sleeves, with risk-profile presets, an efficient frontier chart, stress testing, and net-of-cost performance |

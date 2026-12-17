@@ -365,3 +365,22 @@ accounting model, Norgate live-fetch behaviour and limitations.
   Windows/WSL or via the Windows-host supervisor in Docker) and poll until its status endpoint
   answers. Returns `{ok, already_running, launched, connected, mode, message, elapsed_seconds}`.
   The frontend header shows a **Start NDU** button next to the NDU status dot when disconnected.
+
+## Research Lab
+
+- `GET /api/research/search?q=&limit=25` — search live Norgate symbol catalog (equities,
+  delisted, futures, FX, economic) plus index/watchlists. Returns `{securities, indices}`.
+- `GET /api/research/indices` — list available index/watchlist names.
+- `GET /api/research/indices/{index_name}?as_of=&start=&end=&include_changes=true` — current
+  constituents (with names), point-in-time `as_of` constituents, and additions/removals between
+  `start` and `end` computed from Norgate `Current & Past` membership flags.
+- `GET /api/research/symbols/{symbol}?start=&end=&limit=` — instrument metadata, summary stats,
+  chart series, recent bars, dividends and split events from live Norgate data.
+- `POST /api/research/execute` — run one notebook cell `{code, session_id?}` with restricted
+  builtins, `pd`/`np`, live `data` helpers (`bars`, `search`, `instrument`, `indices`,
+  `index_members`, `index_details`) and `plot()`. Same `session_id` keeps Python variables
+  between cells (in-memory kernel, 64-session bounded cache); response includes stdout, error,
+  and a rich `result_type` (`chart`, `table`, `json`, `text`, `value`, `none`).
+- `POST /api/research/notebooks/{id}/kernel/reset` — clear a notebook session's variables.
+- `GET/POST /api/research/notebooks`, `GET/DELETE /api/research/notebooks/{id}` — saved notebooks
+  in `backend/data/notebooks.json` (our own notes/code, not market data).

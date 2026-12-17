@@ -37,6 +37,7 @@ const SECTIONS = [
     heading: "Research",
     items: [
       { href: "/", label: "Overview" },
+      { href: "/research", label: "Research Lab" },
       { href: "/strategies", label: "Strategy Console" },
       { href: "/accounting", label: "Accounting Engine" },
       { href: "/portfolio", label: "Portfolio Builder" },

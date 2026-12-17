@@ -15,6 +15,7 @@ from app.api.live import router as live_router
 from app.api.portfolio import router as portfolio_router
 from app.api.portfolio_library import router as portfolio_library_router
 from app.api.risk import router as risk_router
+from app.api.research import router as research_router
 from app.api.routes import router
 from app.api.settings import router as settings_router
 from app.api.strategies import router as strategies_router
@@ -63,6 +64,7 @@ app.include_router(settings_router, prefix="/api")
 app.include_router(strategies_router, prefix="/api")
 app.include_router(backtest_router, prefix="/api")
 app.include_router(accounting_router, prefix="/api")
+app.include_router(research_router, prefix="/api")
 app.include_router(portfolio_router, prefix="/api")
 app.include_router(portfolio_library_router, prefix="/api")
 app.include_router(risk_router, prefix="/api")

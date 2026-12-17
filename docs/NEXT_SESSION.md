@@ -1,4 +1,7 @@
-# Next Session — Handoff (written 2026-08-08, updated 2026-08-14)
+# Next Session — Historical Handoff (written 2026-08-08, updated 2026-08-14)
+
+> **Superseded:** the living plan/status is now **[PLAN.md](PLAN.md)** (updated each session).
+> This file is kept as a historical handoff snapshot; see also [ROADMAP.md](ROADMAP.md).
 
 Work items queued for the next session, with the details needed to pick up cold. Supersedes
 the previous version of this file, which was a completed handoff for the 2026-08-06/08-08

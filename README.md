@@ -255,9 +255,10 @@ npx tsc --noEmit                             # typecheck
 
 ## Roadmap
 
-See [docs/ROADMAP.md](docs/ROADMAP.md) for the full history of what's shipped and
-[docs/ENGINE_ISSUES.md](docs/ENGINE_ISSUES.md) / [docs/FUTURE_IDEAS.md](docs/FUTURE_IDEAS.md) for
-open work. The MCP server ships with read/write/live-gating phases and the legacy audit/performance work
+See [docs/PLAN.md](docs/PLAN.md) for the **living status, startup checklist and current work
+queue** (updated every session), [docs/ROADMAP.md](docs/ROADMAP.md) for the full history of
+what's shipped, and [docs/ENGINE_ISSUES.md](docs/ENGINE_ISSUES.md) /
+[docs/FUTURE_IDEAS.md](docs/FUTURE_IDEAS.md) for deeper issue/idea notes. The MCP server ships with read/write/live-gating phases and the legacy audit/performance work
 is documented in [docs/ROADMAP.md](docs/ROADMAP.md). Current priorities are a hard-sandboxed
 strategy execution worker, broker-vs-ledger trade reconciliation, and further accounting
 realism (fuller corporate actions). Local market data caching has been removed from the

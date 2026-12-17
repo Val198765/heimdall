@@ -137,3 +137,45 @@ def test_new_run_replaces_previous_run_artifacts(monkeypatch, tmp_path):
     assert first_id != second_id
     assert run_store.get_run(first_id) is None
     assert run_store.get_run(second_id)["name"] == "Second"
+
+
+def test_holdings_exposes_per_short_cash_subaccounts(client: TestClient, monkeypatch, tmp_path):
+    monkeypatch.setattr(run_store, "RUNS_DB_PATH", tmp_path / "runs.sqlite")
+    days = list(pd.bdate_range("2025-01-02", periods=4))
+    bars = pd.DataFrame({
+        "open": [10.0] * 4, "high": [10.0] * 4, "low": [10.0] * 4, "close": [10.0] * 4,
+        "volume": [5_000_000.0] * 4, "dividend": [0.0] * 4, "split_factor": [1.0] * 4,
+    }, index=pd.DatetimeIndex(days))
+    inst = Instrument("AAA", AssetClass.EQUITY, "USD", tick_size=Decimal("0.01"))
+    cfg = SimulationConfig(
+        initial_capital=100_000, auto_repay_margin=False, cash_sweep_enabled=False,
+        short_collateral_ratio=1.02,
+        execution=ExecutionConfig(
+            auction_spread_bps=0, slippage_bps=0, impact_bps=0,
+            commission_per_share=0.0, min_commission=0.0, min_adv_dollars=0,
+        ),
+    )
+    res = AccountingBacktestEngine(cfg).run(
+        weights_by_signal={days[0]: {"AAA": -0.5}},
+        trading_days=days,
+        bars_by_symbol={"AAA": bars},
+        instruments={"AAA": inst},
+    )
+    payload = _serialize_result(res)
+    run_id = run_store.save_run(
+        res, kind="backtest", name="Short Subaccount Run", serialized=payload.model_dump()
+    )
+    body = client.get(f"/api/accounting/runs/{run_id}/holdings").json()
+    sub = body["cash_subaccounts"]
+    assert len(sub) == 1
+    assert sub[0]["kind"] == "short_collateral"
+    assert sub[0]["symbol"] == "AAA"
+    assert sub[0]["account"] == "asset:short_collateral:AAA"
+    assert sub[0]["balance_local"] == pytest.approx(51_000.0)
+    assert sub[0]["balance_base"] == pytest.approx(51_000.0)
+    usd = body["cash"][0]
+    assert usd["restricted_cash"] == pytest.approx(51_000.0)
+    assert usd["free_cash"] == pytest.approx(usd["operating_cash"] + usd["parked_cash"])
+    assert usd["total_cash"] == pytest.approx(
+        usd["operating_cash"] + usd["parked_cash"] + usd["restricted_cash"]
+    )

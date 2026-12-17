@@ -8,6 +8,8 @@ def test_get_settings_returns_defaults(client: TestClient):
     assert body["rebalance_frequency"] == "daily"
     assert body["max_gross_leverage"] == 1.0
     assert body["margin_mode"] == "institutional"
+    assert body["min_cash_pct"] == 0.02
+    assert body["allow_revolver"] is True
 
 
 def test_put_settings_roundtrips_and_persists(client: TestClient):

@@ -46,6 +46,7 @@ from app.data.norgate_live_source import (
     strategy_signal_bars,
 )
 from app.engine.backtest import _rebalance_signal_days
+from app.engine.exposure import scale_target_weights
 from app.engine.runner import compile_on_rebalance, run_strategy_code
 
 
@@ -171,14 +172,7 @@ def _attach_index_benchmark(
 def _scale_weights(
     weights: Mapping[str, float], max_gross_leverage: float | None, min_cash_pct: float
 ) -> dict[str, float]:
-    if max_gross_leverage is None:
-        return {str(k): float(v) for k, v in weights.items()}
-    gross = sum(abs(float(v)) for v in weights.values())
-    if gross <= 0:
-        return {str(k): float(v) for k, v in weights.items()}
-    cap = min(float(max_gross_leverage), max(0.0, 1.0 - float(min_cash_pct)))
-    scale = min(1.0, cap / gross) if cap > 0 else 0.0
-    return {str(k): float(v) * scale for k, v in weights.items()}
+    return scale_target_weights(weights, min_cash_pct, max_gross_leverage)
 
 
 def _filter_rebalance_days(
@@ -218,6 +212,7 @@ class AccountingBacktestRequestData:
     margin_spread: float = 0.01
     fx_spread_bps: float = 5.0
     allow_margin: bool = True
+    allow_revolver: bool = True
     mer_annual: float = 0.0
     default_policy_rate: float = 0.0
     policy_rate_symbols: dict[str, str] = field(default_factory=dict)
@@ -232,7 +227,7 @@ class AccountingBacktestRequestData:
     futures_contract_offset: int = 0
     futures_roll_days_before_expiry: int = 5
     max_gross_leverage: float | None = None
-    min_cash_pct: float = 0.0
+    min_cash_pct: float = 0.02
     applied_strategy_settings: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -279,6 +274,7 @@ class AccountingBacktestRequestData:
             margin_spread=sim.margin_spread,
             fx_spread_bps=sim.fx_spread_bps,
             allow_margin=sim.allow_margin,
+            allow_revolver=effective.allow_revolver,
             mer_annual=sim.mer_annual,
             default_policy_rate=sim.default_policy_rate,
             policy_rate_symbols=dict(effective.policy_rate_symbols),
@@ -704,6 +700,8 @@ def _simulation_config(
     margin_spread: float,
     fx_spread_bps: float,
     allow_margin: bool,
+    allow_revolver: bool = True,
+    min_cash_pct: float = 0.02,
     mer_annual: float,
     default_policy_rate: float,
     auto_repay_margin: bool,
@@ -721,6 +719,8 @@ def _simulation_config(
         margin_spread=margin_spread,
         fx_spread_bps=fx_spread_bps,
         allow_margin=allow_margin,
+        allow_revolver=allow_revolver,
+        min_cash_pct=min_cash_pct,
         mer_annual=mer_annual,
         default_policy_rate=default_policy_rate,
         auto_repay_margin=auto_repay_margin,
@@ -801,6 +801,8 @@ def run_accounting_backtest(
         margin_spread=request.margin_spread,
         fx_spread_bps=request.fx_spread_bps,
         allow_margin=request.allow_margin,
+        allow_revolver=request.allow_revolver,
+        min_cash_pct=request.min_cash_pct,
         mer_annual=request.mer_annual,
         default_policy_rate=request.default_policy_rate,
         auto_repay_margin=request.auto_repay_margin,
@@ -868,6 +870,7 @@ class MultiSleeveRequestData:
     margin_spread: float = 0.01
     fx_spread_bps: float = 5.0
     allow_margin: bool = True
+    allow_revolver: bool = True
     mer_annual: float = 0.0
     default_policy_rate: float = 0.0
     policy_rate_symbols: dict[str, str] = field(default_factory=dict)
@@ -882,7 +885,7 @@ class MultiSleeveRequestData:
     futures_contract_offset: int = 0
     futures_roll_days_before_expiry: int = 5
     max_gross_leverage: float | None = None
-    min_cash_pct: float = 0.0
+    min_cash_pct: float = 0.02
     optimize_mode: str = "blend"  # blend | risk_aversion | target_te
     risk_aversion: float = 5.0
     target_tracking_error: float = 0.10
@@ -946,6 +949,7 @@ class MultiSleeveRequestData:
             margin_spread=sim.margin_spread,
             fx_spread_bps=sim.fx_spread_bps,
             allow_margin=sim.allow_margin,
+            allow_revolver=effective.allow_revolver,
             mer_annual=sim.mer_annual,
             default_policy_rate=sim.default_policy_rate,
             policy_rate_symbols=dict(effective.policy_rate_symbols),
@@ -1116,6 +1120,8 @@ def _run_sleeves_and_combine(
         margin_spread=request.margin_spread,
         fx_spread_bps=request.fx_spread_bps,
         allow_margin=request.allow_margin,
+        allow_revolver=request.allow_revolver,
+        min_cash_pct=request.min_cash_pct,
         mer_annual=request.mer_annual,
         default_policy_rate=request.default_policy_rate,
         auto_repay_margin=request.auto_repay_margin,
@@ -1152,6 +1158,11 @@ def _run_sleeves_and_combine(
         for i, sleeve in enumerate(request.sleeves):
             prep_i = prepared_by_sleeve[i]
             combined_one, days = _combine_sleeves([sleeve_weights[i]], [1.0])
+            if request.max_gross_leverage is not None:
+                combined_one = {
+                    d: _scale_weights(w, request.max_gross_leverage, request.min_cash_pct)
+                    for d, w in combined_one.items()
+                }
             combined_one, sleeve_bars, sleeve_inst, sleeve_rolls, _ = _expand_continuous_weights(
                 source, combined_one, days, prep_i.raw_bars, prep_i.instruments,
                 contract_offset=request.futures_contract_offset,

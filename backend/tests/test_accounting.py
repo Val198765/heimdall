@@ -676,3 +676,218 @@ def test_simulator_cash_sweep_parks_idle_cash_and_disinvests_for_purchase():
     assert any("Sweep operating cash" in d for d in descriptions)
     assert any("Disinvest parked cash" in d for d in descriptions)
     assert result.final_trial_balance["balanced"] is True
+
+
+def test_simulator_short_collateral_lives_in_per_short_ledger_subaccounts():
+    days = _days(4)
+    bars = {
+        "AAA": _bars(days, [10.0, 10.0, 12.0, 12.0]),
+        "BBB": _bars(days, [20.0, 20.0, 18.0, 18.0]),
+    }
+    cfg = SimulationConfig(
+        initial_capital=100_000,
+        auto_repay_margin=False,
+        margin_spread=0.0,
+        short_borrow_bps=0.0,
+        short_collateral_ratio=1.02,
+        cash_sweep_enabled=False,
+        execution=ExecutionConfig(
+            auction_spread_bps=0, slippage_bps=0, impact_bps=0,
+            commission_per_share=0.0, min_commission=0.0, min_adv_dollars=0,
+        ),
+    )
+    result = AccountingBacktestEngine(cfg).run(
+        weights_by_signal={days[0]: {"AAA": -0.3, "BBB": -0.2}, days[2]: {}},
+        trading_days=days,
+        bars_by_symbol=bars,
+        instruments={"AAA": _equity("AAA"), "BBB": _equity("BBB")},
+    )
+    day1 = days[1].date()
+    aaa_account = result.ledger.local_balance("asset:short_collateral:AAA", "USD", as_of=day1)
+    bbb_account = result.ledger.local_balance("asset:short_collateral:BBB", "USD", as_of=day1)
+    assert aaa_account > 0 and bbb_account > 0
+    # Day1: AAA short at 10 -> 30,000 MV -> 30,600 collateral; BBB at 20 -> 20,000 -> 20,400.
+    assert aaa_account == Decimal("30600.00000000")
+    assert bbb_account == Decimal("20400.00000000")
+    exp1 = result.exposure.iloc[1]
+    assert exp1["restricted_cash"] == pytest.approx(51_000.0)
+    assert exp1["free_cash"] == pytest.approx(exp1["operating_cash"] + exp1["parked_cash"])
+    assert exp1["cash"] == pytest.approx(exp1["operating_cash"] + exp1["parked_cash"] + exp1["restricted_cash"])
+    # After full cover on day3 collateral subaccounts are zero and trial balance stays exact.
+    assert abs(result.ledger.local_balance("asset:short_collateral:AAA", "USD") or 0) <= Decimal("0.0001")
+    assert abs(result.ledger.local_balance("asset:short_collateral:BBB", "USD") or 0) <= Decimal("0.0001")
+    assert result.final_trial_balance["balanced"] is True
+    assert abs(result.ledger.equity_and_earnings()["accounting_identity_error"]) <= Decimal("0.0001")
+    assert any(e["event"] == "short_collateral_pledge" for e in result.events)
+    assert any(e["event"] == "short_collateral_release" for e in result.events)
+
+
+def test_simulator_cash_sweeps_even_at_zero_policy_rate():
+    days = _days(3)
+    cfg = SimulationConfig(
+        initial_capital=100_000,
+        default_policy_rate=0.0,
+        cash_sweep_enabled=True,
+        execution=ExecutionConfig(
+            auction_spread_bps=0, slippage_bps=0, impact_bps=0,
+            commission_per_share=0.0, min_commission=0.0, min_adv_dollars=0,
+        ),
+    )
+    result = AccountingBacktestEngine(cfg).run(
+        weights_by_signal={days[0]: {"AAA": 0.5}},
+        trading_days=days,
+        bars_by_symbol={"AAA": _bars(days, [10.0] * 3)},
+        instruments={"AAA": _equity("AAA")},
+    )
+    assert result.exposure.iloc[-1]["parked_cash"] > 0
+    assert result.exposure.iloc[-1]["free_cash"] == pytest.approx(result.exposure.iloc[-1]["parked_cash"], abs=1.0)
+    assert result.cost_totals["interest_income"] == 0.0
+    assert result.final_trial_balance["balanced"] is True
+
+
+def test_simulator_leverage_keeps_cash_buffer_borrows_and_accrues_interest():
+    days = _days(4)
+    rates = pd.Series([0.05] * 4, index=days)
+    cfg = SimulationConfig(
+        initial_capital=100_000,
+        auto_repay_margin=False,
+        allow_margin=True,
+        allow_revolver=True,
+        min_cash_pct=0.02,
+        margin_spread=0.0,
+        cash_sweep_enabled=False,
+        short_collateral_ratio=1.02,
+        execution=ExecutionConfig(
+            auction_spread_bps=0, slippage_bps=0, impact_bps=0,
+            commission_per_share=0.0, min_commission=0.0, min_adv_dollars=0,
+        ),
+    )
+    result = AccountingBacktestEngine(cfg).run(
+        weights_by_signal={days[0]: {"AAA": 1.5}},
+        trading_days=days,
+        bars_by_symbol={"AAA": _bars(days, [10.0] * 4)},
+        instruments={"AAA": _equity("AAA")},
+        policy_rates={"USD": rates},
+    )
+    exp = result.exposure.iloc[-1]
+    assert exp["margin_loan"] > 50_000
+    assert exp["free_cash"] / exp["nav"] == pytest.approx(0.02, rel=1e-3)
+    assert result.cost_totals["interest_expense"] > 0
+    assert any(e["event"] == "cash_buffer_topup" for e in result.events)
+    assert result.final_trial_balance["balanced"] is True
+    assert abs(result.ledger.equity_and_earnings()["accounting_identity_error"]) <= Decimal("0.0001")
+
+
+def test_simulator_revolver_flag_gates_borrowing():
+    days = _days(3)
+    cfg = SimulationConfig(
+        initial_capital=100_000,
+        allow_margin=True,
+        allow_revolver=False,
+        execution=ExecutionConfig(
+            auction_spread_bps=0, slippage_bps=0, impact_bps=0,
+            commission_per_share=0.0, min_commission=0.0, min_adv_dollars=0,
+        ),
+    )
+    with pytest.raises(InsufficientCashError):
+        AccountingBacktestEngine(cfg).run(
+            weights_by_signal={days[0]: {"AAA": 1.2}},
+            trading_days=days,
+            bars_by_symbol={"AAA": _bars(days, [10.0] * 3)},
+            instruments={"AAA": _equity("AAA")},
+        )
+
+
+def test_simulator_excess_futures_margin_is_used_for_variation_margin():
+    days = _days(4)
+    bars = {
+        "ES": pd.DataFrame(
+            {
+                "close": [100.0, 100.0, 100.0, 30.0],
+                "volume": [1_000_000] * 4,
+                "dividend": [0.0] * 4,
+                "split_factor": [1.0] * 4,
+            },
+            index=pd.DatetimeIndex(days),
+        )
+    }
+    fut = Instrument(
+        symbol="ES", asset_class=AssetClass.FUTURE, currency="USD",
+        point_value=Decimal("50"), tick_size=Decimal("0.25"),
+        initial_margin=Decimal("10000"), maintenance_margin=Decimal("9000"),
+    )
+    cfg = SimulationConfig(
+        initial_capital=11_000,
+        auto_repay_margin=False,
+        allow_margin=True,
+        allow_revolver=True,
+        min_cash_pct=0.0,
+        cash_sweep_enabled=False,
+        execution=ExecutionConfig(
+            auction_spread_bps=0, slippage_bps=0, impact_bps=0,
+            futures_commission_per_contract=0.0, min_adv_dollars=0,
+        ),
+    )
+    result = AccountingBacktestEngine(cfg).run(
+        weights_by_signal={days[0]: {"ES": 0.5}},
+        trading_days=days,
+        bars_by_symbol=bars,
+        instruments={"ES": fut},
+    )
+    # Day1: 1 contract opens; initial margin 10,000, operating cash 1,000.
+    assert result.ledger.local_balance(
+        "asset:futures_margin:ES", "USD", as_of=days[1].date()
+    ) == Decimal("10000.00000000")
+    # Day3: price 100 -> 30, loss = 50 * 70 = 3,500.  The 1,000 excess over maintenance
+    # (10,000 - 9,000) is used first, then cash 1,000, then 1,500 revolver borrow.
+    assert any(e["event"] == "futures_margin_vm_draw" and e["amount_local"] == pytest.approx(1000.0)
+               for e in result.events)
+    assert result.ledger.local_balance("asset:futures_margin:ES", "USD") == Decimal("9000.00000000")
+    exp = result.exposure.iloc[-1]
+    assert exp["margin_loan"] == pytest.approx(1500.0, abs=1.0)
+    assert exp["operating_cash"] == pytest.approx(0.0, abs=0.01)
+    assert result.final_trial_balance["balanced"] is True
+    assert abs(result.ledger.equity_and_earnings()["accounting_identity_error"]) <= Decimal("0.0001")
+
+
+def test_simulator_futures_margin_earns_no_interest():
+    days = _days(3)
+    bars = {
+        "ES": pd.DataFrame(
+            {
+                "close": [100.0, 100.0, 100.0],
+                "volume": [1_000_000] * 3,
+                "dividend": [0.0] * 3,
+                "split_factor": [1.0] * 3,
+            },
+            index=pd.DatetimeIndex(days),
+        )
+    }
+    fut = Instrument(
+        symbol="ES", asset_class=AssetClass.FUTURE, currency="USD",
+        point_value=Decimal("50"), tick_size=Decimal("0.25"),
+        initial_margin=Decimal("10000"), maintenance_margin=Decimal("9000"),
+    )
+    rates = pd.Series([0.05] * 3, index=days)
+    cfg = SimulationConfig(
+        initial_capital=10_000,
+        auto_repay_margin=False,
+        min_cash_pct=0.0,
+        cash_sweep_enabled=True,
+        execution=ExecutionConfig(
+            auction_spread_bps=0, slippage_bps=0, impact_bps=0,
+            futures_commission_per_contract=0.0, min_adv_dollars=0,
+        ),
+    )
+    result = AccountingBacktestEngine(cfg).run(
+        weights_by_signal={days[0]: {"ES": 0.5}},
+        trading_days=days,
+        bars_by_symbol=bars,
+        instruments={"ES": fut},
+        policy_rates={"USD": rates},
+    )
+    assert result.ledger.local_balance("asset:futures_margin:ES", "USD") == Decimal("10000.00000000")
+    # Only the small residual operating/parked cash earned interest; at 5% the 10,000 held as
+    # futures margin for two days would have earned ~2.78 more if it had been interest-bearing.
+    assert 0 <= result.cost_totals["interest_income"] < 1.5
+    assert result.final_trial_balance["balanced"] is True

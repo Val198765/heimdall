@@ -28,6 +28,7 @@ type EngineSettings = {
   cash_parking_spread: number;
   fx_spread_bps: number;
   allow_margin: boolean;
+  allow_revolver: boolean;
   auto_repay_margin: boolean;
   default_policy_rate: number;
   policy_rate_symbols: Record<string, string>;
@@ -49,6 +50,10 @@ type NduStatus = {
   auto_start_enabled: boolean;
   supervisor_configured: boolean;
 };
+
+function booleanish(value: unknown): boolean {
+  return value === true || value === "true" || value === 1;
+}
 
 function parseSymbolMap(text: string): Record<string, string> {
   const out: Record<string, string> = {};
@@ -397,6 +402,10 @@ export default function SettingsPage() {
           <label className="flex items-end gap-2 pb-1 text-[12px]">
             <input type="checkbox" checked={settings.allow_margin} onChange={(e) => update("allow_margin", e.target.checked)} />
             Allow margin borrowing
+          </label>
+          <label className="flex items-end gap-2 pb-1 text-[12px]">
+            <input type="checkbox" checked={booleanish(settings.allow_revolver)} onChange={(e) => update("allow_revolver", e.target.checked)} />
+            Revolver facility (draw/paydown margin debt)
           </label>
           <label className="flex items-end gap-2 pb-1 text-[12px]">
             <input type="checkbox" checked={settings.auto_repay_margin} onChange={(e) => update("auto_repay_margin", e.target.checked)} />

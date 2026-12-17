@@ -70,6 +70,16 @@ class Instrument:
             return qty * self.initial_margin
         return Decimal("0")
 
+    def maintenance_margin_for(self, quantity: float | Decimal) -> Decimal:
+        """Maintenance margin requirement in local currency.  For futures, falls back to the
+        initial margin when no separate maintenance figure is available so a missing vendor
+        field never makes the whole initial margin spendable."""
+        qty = abs(d(quantity))
+        if self.is_future:
+            mm = self.maintenance_margin if self.maintenance_margin > 0 else self.initial_margin
+            return qty * mm
+        return Decimal("0")
+
     @classmethod
     def from_norgate(cls, symbol: str, metadata: dict[str, Any]) -> Instrument:
         """Build from a dict shaped like the fields returned by `NorgateLiveSource.instrument()`."""

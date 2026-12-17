@@ -109,7 +109,7 @@ class RebalanceResponse(BaseModel):
     estimated_cost: float = 0.0
     estimated_cost_bps: float = 0.0
     rebalance_frequency: str = ""
-    min_cash_pct: float = 0.0
+    min_cash_pct: float = 0.02
     max_gross_leverage: float = 1.0
     signal_date: str = ""
     error: str | None = None

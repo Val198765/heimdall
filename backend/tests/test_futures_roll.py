@@ -106,6 +106,11 @@ def test_continuous_futures_alias_rolls_from_front_to_next_contract():
     assert res.diagnostics["futures_rolls"]["&ES"]["rolls"][0]["date"] == "2025-03-17"
     # Roll commissions: close 2 + open 2 contracts at 2.0 each.
     assert res.cost_totals["commissions"] >= 8.0
+    # Per-contract margin subaccounts: old contract released, new contract funded via transfer.
+    assert abs(res.ledger.local_balance("asset:futures_margin:ES-2025H", "USD")) <= Decimal("0.0001")
+    assert res.ledger.local_balance("asset:futures_margin:ES-2025M", "USD") == Decimal("2000.00000000")
+    assert any(e["event"] == "futures_margin_transfer" for e in res.events)
+    assert any(e["event"] == "futures_margin_posting" for e in res.events)
 
 
 def test_contract_offset_selects_longer_dated_futures():

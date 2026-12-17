@@ -2,7 +2,7 @@
 MOC trade list -- the live counterpart to `engine/share_accounting.py`'s simulated NAV walk.
 
 That module proved the rounding/scaling math (`target_qty = round(target_dollars / price)`,
-`investable_fraction = min(max_gross_leverage, 1 - min_cash_pct)`) inside a backtest, always
+with the shared leverage/cash-floor scaling in `engine/exposure.py`) inside a backtest, always
 diffing against its own simulated prior-day share count. Here the "prior" side of the diff is
 whatever IBKR reports the account actually holds right now -- so the same math rebalances
 correctly whether the account starts flat, partially invested, or holding a completely different
@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from pydantic import BaseModel
 
-from app.engine.exposure import scale_to_investable_fraction
+from app.engine.exposure import scale_target_weights
 from app.live.costs import estimate_commission, estimate_slippage, estimate_trade_cost
 
 
@@ -42,14 +42,15 @@ class TradeInstruction(BaseModel):
     commission_source: str = "formula"
 
 
-def _investable_scale(
+def _scale_target_weights(
     target_weights: dict[str, float], min_cash_pct: float, max_gross_leverage: float
-) -> float:
+) -> dict[str, float]:
     """Shared by `generate_trade_list` and `compute_rebalance_stats` so "after" exposure
-    figures always reflect the same leverage-cap scaling the actual trade list was built with,
-    not a separately-derived approximation. Thin wrapper over `engine/exposure.py` -- see that
-    module for the formula itself and why it must be shared, not reimplemented per call site."""
-    return scale_to_investable_fraction(target_weights, min_cash_pct, max_gross_leverage)
+    figures always reflect the same leverage-cap/cash-floor scaling the actual trade list was
+    built with, not a separately-derived approximation. Thin wrapper over
+    `engine/exposure.py::scale_target_weights` -- see that module for the formula itself and
+    why it must be shared, not reimplemented per call site."""
+    return scale_target_weights(target_weights, min_cash_pct, max_gross_leverage)
 
 
 def generate_trade_list(
@@ -68,7 +69,9 @@ def generate_trade_list(
     instead. A live rebalance should never silently skip a symbol it can't price; the caller
     (the API layer) is expected to fetch prices for exactly this symbol set before calling in.
     """
-    scale = _investable_scale(target_weights, min_cash_pct, max_gross_leverage)
+    scaled_targets = _scale_target_weights(
+        target_weights, min_cash_pct, max_gross_leverage
+    )
     multipliers = contract_multipliers or {}
     asset_classes = asset_classes or {}
 
@@ -80,7 +83,7 @@ def generate_trade_list(
         multiplier = float(multipliers.get(symbol, 1.0))
         asset_class = str(asset_classes.get(symbol, "equity")).lower()
         current_qty = current_positions.get(symbol, 0.0)
-        target_weight = target_weights.get(symbol, 0.0) * scale
+        target_weight = scaled_targets.get(symbol, 0.0)
         target_dollars = target_weight * net_liquidation
         notional_price = price * multiplier
         target_qty = (
@@ -148,9 +151,10 @@ def compute_rebalance_stats(
     max_gross_leverage: float = 1.0,
     contract_multipliers: dict[str, float] | None = None,
 ) -> RebalanceStats:
-    scale = _investable_scale(target_weights, min_cash_pct, max_gross_leverage)
+    scaled_targets = _scale_target_weights(
+        target_weights, min_cash_pct, max_gross_leverage
+    )
     multipliers = contract_multipliers or {}
-    scaled_targets = {s: w * scale for s, w in target_weights.items()}
     current_weights = {
         s: (qty * prices[s] * float(multipliers.get(s, 1.0))) / net_liquidation
         for s, qty in current_positions.items()

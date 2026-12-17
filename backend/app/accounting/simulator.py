@@ -54,8 +54,9 @@ from app.accounting.ledger import (
     FX_VALUATION,
     INTEREST_EXPENSE,
     INTEREST_INCOME,
-    MARGIN_DEPOSIT,
-    MARGIN_DEPOSIT_VALUATION,
+    SHORT_COLLATERAL,
+    FUTURES_MARGIN,
+    FUTURES_MARGIN_VALUATION,
     MARGIN_LOAN,
     MER_EXPENSE,
     REALIZED_GAIN,
@@ -91,6 +92,12 @@ class SimulationConfig:
     margin_spread: float = 0.01
     fx_spread_bps: float = 5.0
     allow_margin: bool = True
+    # Margin borrowing is treated as the revolver/margin-loan liability; both flags permit
+    # automatic draw/paydown. `min_cash_pct` is an independent free-cash floor (fraction of
+    # NAV) maintained after execution/top-ups; leveraged target weights may borrow so the
+    # floor stays intact.
+    allow_revolver: bool = True
+    min_cash_pct: float = 0.0
     interest_day_count: int = 360
     mer_annual: float = 0.0
     auto_repay_margin: bool = True
@@ -125,6 +132,8 @@ class SimulationConfig:
             raise ValueError("short_collateral_ratio must be >= 1.0")
         if self.short_borrow_bps < 0:
             raise ValueError("short_borrow_bps cannot be negative")
+        if not (0.0 <= self.min_cash_pct <= 1.0):
+            raise ValueError("min_cash_pct must be between 0 and 1")
 
 
 @dataclass
@@ -180,10 +189,36 @@ class SimulationResult:
         }
 
 
+@dataclass(slots=True)
+class _BarRow:
+    """Lightweight bar row for the day loop (avoids constructing a pandas Series per row)."""
+    close: float
+    volume: float
+    dividend: float = 0.0
+    split_factor: float = 1.0
+
+    def __getitem__(self, key: str) -> float:
+        if key == "close":
+            return self.close
+        if key == "volume":
+            return self.volume
+        if key == "dividend":
+            return self.dividend
+        if key == "split_factor":
+            return self.split_factor
+        raise KeyError(key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+
 class _DayBars:
     """Cheap per-day bar lookup used by the execution engine (avoids pandas scans per order)."""
 
-    def __init__(self, bars_by_day: Mapping[str, Mapping[pd.Timestamp, pd.Series]], ts: pd.Timestamp):
+    def __init__(self, bars_by_day: Mapping[str, Mapping[pd.Timestamp, Any]], ts: pd.Timestamp):
         self._bars = bars_by_day
         self._ts = ts
 
@@ -192,11 +227,11 @@ class _DayBars:
 
 
 class _AdvLookup:
-    """Per-day trailing ADV lookup backed by precomputed rolling series."""
+    """O(1) per-day trailing ADV lookup over precomputed point-in-time values."""
 
     def __init__(
         self,
-        metric_frames: Mapping[str, tuple[pd.Series, pd.Series]],
+        metric_frames: Mapping[str, Mapping[pd.Timestamp, tuple[float, float]]],
         ts: pd.Timestamp,
         cache: dict[tuple[str, pd.Timestamp], AdvSnapshot],
     ):
@@ -209,14 +244,15 @@ class _AdvLookup:
 
     def __getitem__(self, symbol: str) -> AdvSnapshot:
         key = (symbol, self._ts)
-        if key in self._cache:
-            return self._cache[key]
-        shares_s, dollars_s = self._metrics[symbol]
-        sh = shares_s.asof(self._ts) if len(shares_s) else 0.0
-        dl = dollars_s.asof(self._ts) if len(dollars_s) else 0.0
-        sh = 0.0 if pd.isna(sh) else float(sh)
-        dl = 0.0 if pd.isna(dl) else float(dl)
-        snap = AdvSnapshot(max(d(sh), Decimal("0")), max(d(dl), Decimal("0")), 0)
+        cached = self._cache.get(key)
+        if cached is not None:
+            return cached
+        pair = self._metrics[symbol].get(self._ts)
+        if pair is None:
+            sh_f = dl_f = 0.0
+        else:
+            sh_f, dl_f = pair
+        snap = AdvSnapshot(max(d(sh_f), Decimal("0")), max(d(dl_f), Decimal("0")), 0)
         self._cache[key] = snap
         return snap
 
@@ -251,8 +287,10 @@ class AccountingBacktestEngine:
         )
         self._positions: dict[str, PositionState] = {}
         self._futures_prev: dict[str, tuple[Decimal, Decimal]] = {}
-        self._margin_local: dict[str, Decimal] = {}
-        self._restricted_cash_local: dict[str, Decimal] = {}
+        # Tracked per-symbol/per-contract subaccount currencies (balances live in the ledger).
+        self._margin_currency: dict[str, str] = {}
+        self._margin_qty: dict[str, Decimal] = {}
+        self._collateral_currency: dict[str, str] = {}
         self._fills: list[Fill] = []
         self._rejected: list[RejectedOrder] = []
         self._residuals: list[OrderRequest] = []
@@ -384,6 +422,9 @@ class AccountingBacktestEngine:
             with monitor.stage("mark_to_market"):
                 self._mark_to_market(ts)
                 self._sync_short_collateral(ts)
+            with monitor.stage("cash_buffer"):
+                self._ensure_cash_buffer(ts)
+                self._mark_to_market(ts)
 
             nav = self._ledger.net_assets()
             nav_rows.append(float(nav))
@@ -455,13 +496,15 @@ class AccountingBacktestEngine:
 
     def _prepare_bars(self, bars_by_symbol: Mapping[str, pd.DataFrame], days: list[pd.Timestamp]) -> None:
         window = self.config.execution.adv_window
+        day_ts = pd.DatetimeIndex(days)
         self._bars_prepared: dict[str, pd.DataFrame] = {}
-        self._bars_by_day: dict[str, dict[pd.Timestamp, pd.Series]] = {}
-        self._adv_metrics: dict[str, tuple[pd.Series, pd.Series]] = {}
+        self._bars_by_day: dict[str, dict[pd.Timestamp, _BarRow]] = {}
+        self._adv_metrics: dict[str, dict[pd.Timestamp, tuple[float, float]]] = {}
         for sym, raw in bars_by_symbol.items():
             if raw is None or len(raw) == 0:
                 self._bars_prepared[sym] = pd.DataFrame()
                 self._bars_by_day[sym] = {}
+                self._adv_metrics[sym] = {}
                 continue
             b = raw.copy()
             b.index = pd.to_datetime(b.index).normalize()
@@ -480,13 +523,30 @@ class AccountingBacktestEngine:
             b["dividend"] = pd.to_numeric(b["dividend"], errors="coerce").fillna(0.0)
             b["split_factor"] = pd.to_numeric(b["split_factor"], errors="coerce").fillna(1.0)
             self._bars_prepared[sym] = b
-            self._bars_by_day[sym] = {ts: row for ts, row in b.iterrows()}
-            vol = b["volume"].astype(float)
-            dollars = (vol * b["close"].astype(float)).astype(float)
-            self._adv_metrics[sym] = (
-                vol.rolling(window, min_periods=1).mean(),
-                dollars.rolling(window, min_periods=1).mean(),
-            )
+            close_arr = b["close"].to_numpy(dtype=float)
+            vol_arr = b["volume"].to_numpy(dtype=float)
+            div_arr = b["dividend"].to_numpy(dtype=float)
+            split_arr = b["split_factor"].to_numpy(dtype=float)
+            self._bars_by_day[sym] = {
+                pd.Timestamp(ts): _BarRow(
+                    close=float(close_arr[i]), volume=float(vol_arr[i]),
+                    dividend=float(div_arr[i]), split_factor=float(split_arr[i]),
+                )
+                for i, ts in enumerate(b.index)
+            }
+            vol_series = pd.Series(vol_arr, index=b.index, dtype=float)
+            dollars_series = pd.Series(vol_arr * close_arr, index=b.index, dtype=float)
+            shares_roll = vol_series.rolling(window, min_periods=1).mean().to_numpy(dtype=float)
+            dollars_roll = dollars_series.rolling(window, min_periods=1).mean().to_numpy(dtype=float)
+            positions = b.index.searchsorted(day_ts, side="right") - 1
+            adv_map: dict[pd.Timestamp, tuple[float, float]] = {}
+            for j, ts in enumerate(day_ts):
+                pos = int(positions[j])
+                if pos >= 0:
+                    adv_map[pd.Timestamp(ts)] = (float(shares_roll[pos]), float(dollars_roll[pos]))
+                else:
+                    adv_map[pd.Timestamp(ts)] = (0.0, 0.0)
+            self._adv_metrics[sym] = adv_map
 
     def _prepare_fx(self, days: list[pd.Timestamp]) -> None:
         self._fx_daily: dict[str, pd.Series] = {
@@ -568,7 +628,7 @@ class AccountingBacktestEngine:
             return d(self.config.default_policy_rate)
         return d(float(series.loc[ts]))
 
-    def _bar(self, symbol: str, ts: pd.Timestamp) -> pd.Series | None:
+    def _bar(self, symbol: str, ts: pd.Timestamp) -> _BarRow | None:
         return self._bars_by_day.get(symbol, {}).get(ts)
 
     def _prices_on(self, ts: pd.Timestamp) -> dict[str, Decimal]:
@@ -622,26 +682,66 @@ class AccountingBacktestEngine:
             ts.date(), description, postings, reference=reference, metadata=metadata
         )
 
+    def _can_borrow(self) -> bool:
+        """Borrowing is permitted only when both margin and revolver permissions are enabled."""
+        return bool(self.config.allow_margin and self.config.allow_revolver)
+
+    @staticmethod
+    def _collateral_account(symbol: str) -> str:
+        return f"{SHORT_COLLATERAL}:{symbol}"
+
+    @staticmethod
+    def _margin_account(symbol: str) -> str:
+        return f"{FUTURES_MARGIN}:{symbol}"
+
     def _borrow_base(self, ts: pd.Timestamp, amount: Decimal) -> None:
         if amount <= 0:
             return
+        if not self._can_borrow():
+            raise InsufficientCashError(
+                f"borrowing disabled (allow_margin={self.config.allow_margin}, "
+                f"allow_revolver={self.config.allow_revolver})"
+            )
         self._post(
             ts,
-            "Margin borrow",
+            "Revolver draw / margin borrow",
             [
                 Posting.base(CASH, amount, self._base),
                 Posting.base(MARGIN_LOAN, -amount, self._base),
             ],
-            metadata={"event": "margin_borrow"},
+            metadata={"event": "margin_borrow", "facility": "revolver"},
         )
         self._events.append({"date": ts.date().isoformat(), "event": "margin_borrow",
-                             "amount": float(amount)})
+                             "amount": float(amount), "facility": "revolver"})
 
-    def _restricted(self, currency: str) -> Decimal:
-        return self._restricted_cash_local.get(currency, Decimal("0"))
+    def _restricted_local(self, currency: str) -> Decimal:
+        total = Decimal("0")
+        for sym, ccy in self._collateral_currency.items():
+            if ccy == currency:
+                total += self._ledger.local_balance(self._collateral_account(sym), currency)
+        return total
+
+    def _margin_local_for_currency(self, currency: str) -> Decimal:
+        total = Decimal("0")
+        for sym, ccy in self._margin_currency.items():
+            if ccy == currency:
+                total += self._ledger.local_balance(self._margin_account(sym), currency)
+        return total
 
     def _free_cash(self, currency: str) -> Decimal:
-        return self._ledger.local_balance(CASH, currency) - self._restricted(currency)
+        # `asset:cash` is unrestricted operating cash; restricted collateral / futures margin
+        # live in their own ledger subaccounts and parked cash is disinvested explicitly.
+        return self._ledger.local_balance(CASH, currency)
+
+    def _total_free_cash_base(self, ts: pd.Timestamp) -> Decimal:
+        cash_local = self._ledger.account_local_balances(CASH)
+        parked_local = self._ledger.account_local_balances(PARKED_CASH)
+        total = Decimal("0")
+        for ccy in set(cash_local) | set(parked_local):
+            bal = cash_local.get(ccy, Decimal("0")) + parked_local.get(ccy, Decimal("0"))
+            if bal != 0:
+                total += bal * self._fx(ts, ccy)
+        return total
 
     def _disinvest_parked(self, ts: pd.Timestamp, currency: str, amount_local: Decimal) -> Decimal:
         if amount_local <= 0:
@@ -670,7 +770,7 @@ class AccountingBacktestEngine:
         need = amount_base - free
         need -= self._disinvest_parked(ts, self._base, need)
         if need > 0:
-            if not self.config.allow_margin:
+            if not self._can_borrow():
                 raise InsufficientCashError(
                     f"insufficient {self._base} cash: need {amount_base}, free {free}"
                 )
@@ -681,7 +781,7 @@ class AccountingBacktestEngine:
         if amount_local <= 0:
             return
         if currency == self._base:
-            if not self.config.allow_margin:
+            if not self._can_borrow():
                 raise InsufficientCashError(
                     f"insufficient {currency} cash: need {amount_local}"
                 )
@@ -709,7 +809,7 @@ class AccountingBacktestEngine:
                              "local_amount": float(amount_local)})
 
     def _ensure_cash(self, ts: pd.Timestamp, currency: str, amount_local: Decimal) -> None:
-        """Ensure *free* (unrestricted) `currency` cash covers `amount_local`."""
+        """Ensure *unrestricted* `currency` cash covers `amount_local`."""
         if amount_local <= 0:
             return
         shortfall = amount_local - self._free_cash(currency)
@@ -725,37 +825,128 @@ class AccountingBacktestEngine:
         return abs(pos.quantity) * pos.last_price_local * d(self.config.short_collateral_ratio)
 
     def _sync_short_collateral(self, ts: pd.Timestamp) -> None:
-        """Keep restricted cash equal to `short_collateral_ratio` x short market value per
-        currency.  Collateral is carved out of CASH (never counted as free cash twice); any
-        shortfall is funded by parked cash disinvestment, FX conversion or margin borrowing."""
-        required: dict[str, Decimal] = {}
-        for pos in self._positions.values():
+        """Maintain per-short ledger collateral subaccounts at `short_collateral_ratio` x short
+        market value, marked daily.  Each `asset:short_collateral:<SYMBOL>` is funded from
+        unrestricted cash (disinvesting parked cash or drawing the revolver/margin facility when
+        needed) and released back to cash on cover/when the requirement falls."""
+        targets: dict[str, Decimal] = {}
+        ccy_by_symbol: dict[str, str] = {}
+        for sym, pos in self._positions.items():
             req = self._required_short_collateral_local(pos)
             if req > 0:
-                ccy = pos.instrument.currency
-                required[ccy] = required.get(ccy, Decimal("0")) + req
-        for ccy in set(self._restricted_cash_local) | set(required):
-            target = required.get(ccy, Decimal("0"))
-            if target <= 0:
-                self._restricted_cash_local.pop(ccy, None)
+                targets[sym] = req
+                ccy_by_symbol[sym] = pos.instrument.currency
+                self._collateral_currency[sym] = pos.instrument.currency
+        symbols = set(self._collateral_currency) | set(targets)
+        for sym in sorted(symbols):
+            ccy = ccy_by_symbol.get(sym) or self._collateral_currency.get(sym)
+            if not ccy:
                 continue
-            balance = self._ledger.local_balance(CASH, ccy)
-            if balance < target:
-                deficit = target - balance
-                deficit -= self._disinvest_parked(ts, ccy, deficit)
-                if deficit > 0:
-                    self._add_cash(ts, ccy, deficit)
-            self._restricted_cash_local[ccy] = target
+            target = targets.get(sym, Decimal("0"))
+            account = self._collateral_account(sym)
+            current = self._ledger.local_balance(account, ccy)
+            diff = target - current
+            if abs(diff) <= _TOL:
+                continue
+            fx = self._fx(ts, ccy)
+            if diff > 0:
+                cash_available = self._ledger.local_balance(CASH, ccy)
+                if cash_available < diff:
+                    deficit = diff - cash_available
+                    deficit -= self._disinvest_parked(ts, ccy, deficit)
+                    if deficit > 0:
+                        self._add_cash(ts, ccy, deficit)
+                self._post(
+                    ts,
+                    f"Pledge short collateral {sym}",
+                    [
+                        Posting.local(account, diff, ccy, fx),
+                        Posting.local(CASH, -diff, ccy, fx),
+                    ],
+                    metadata={
+                        "event": "short_collateral_pledge", "symbol": sym,
+                        "currency": ccy, "amount_local": float(diff),
+                        "required_local": float(target),
+                    },
+                )
+                self._events.append({
+                    "date": ts.date().isoformat(), "event": "short_collateral_pledge",
+                    "symbol": sym, "currency": ccy, "amount_local": float(diff),
+                    "required_local": float(target),
+                })
+            else:
+                release = -diff
+                self._post(
+                    ts,
+                    f"Release short collateral {sym}",
+                    [
+                        Posting.local(CASH, release, ccy, fx),
+                        Posting.local(account, -release, ccy, fx),
+                    ],
+                    metadata={
+                        "event": "short_collateral_release", "symbol": sym,
+                        "currency": ccy, "amount_local": float(release),
+                        "required_local": float(target),
+                    },
+                )
+                self._events.append({
+                    "date": ts.date().isoformat(), "event": "short_collateral_release",
+                    "symbol": sym, "currency": ccy, "amount_local": float(release),
+                    "required_local": float(target),
+                })
 
-    def _release_short_collateral(self, currency: str, amount_local: Decimal) -> None:
+    def _release_short_collateral_for_symbol(
+        self, ts: pd.Timestamp, symbol: str, currency: str, amount_local: Decimal
+    ) -> Decimal:
+        """Transfer proportional collateral for a cover from the symbol subaccount back to cash."""
         if amount_local <= 0:
+            return Decimal("0")
+        account = self._collateral_account(symbol)
+        current = self._ledger.local_balance(account, currency)
+        release = min(max(current, Decimal("0")), amount_local)
+        if release > 0:
+            fx = self._fx(ts, currency)
+            self._post(
+                ts,
+                f"Release short collateral on cover {symbol}",
+                [
+                    Posting.local(CASH, release, currency, fx),
+                    Posting.local(account, -release, currency, fx),
+                ],
+                metadata={
+                    "event": "short_collateral_release", "symbol": symbol,
+                    "currency": currency, "amount_local": float(release), "reason": "cover",
+                },
+            )
+        return release
+
+    def _ensure_cash_buffer(self, ts: pd.Timestamp) -> None:
+        """Maintain the configured free-cash floor (fraction of NAV) across operating + parked
+        cash.  A shortfall draws the revolver/margin facility when permitted."""
+        pct = d(self.config.min_cash_pct)
+        if pct <= 0:
             return
-        current = self._restricted_cash_local.get(currency, Decimal("0"))
-        remaining = current - amount_local
-        if remaining <= _TOL:
-            self._restricted_cash_local.pop(currency, None)
+        nav = self._ledger.net_assets()
+        if nav <= 0:
+            return
+        target = nav * pct
+        current = self._total_free_cash_base(ts)
+        shortfall = target - current
+        if shortfall <= _TOL:
+            return
+        if self._can_borrow():
+            self._borrow_base(ts, shortfall)
+            self._events.append({
+                "date": ts.date().isoformat(), "event": "cash_buffer_topup",
+                "amount_base": float(shortfall), "target_base": float(target),
+                "available_base": float(current),
+            })
         else:
-            self._restricted_cash_local[currency] = remaining
+            self._events.append({
+                "date": ts.date().isoformat(), "event": "cash_buffer_shortfall",
+                "amount_base": float(shortfall), "target_base": float(target),
+                "available_base": float(current),
+            })
 
     # ----------------------------------------------------------------------------------
     # trade application
@@ -893,8 +1084,10 @@ class AccountingBacktestEngine:
         abs_qty = abs(pos.quantity)
         notional = qty * price
         liability_removed = pos.liability_base * (qty / abs_qty)
-        released = self._required_short_collateral_local(pos) * (qty / abs_qty)
-        self._release_short_collateral(inst.currency, released)
+        collateral_account = self._collateral_account(fill.symbol)
+        collateral_now = self._ledger.local_balance(collateral_account, inst.currency)
+        released = collateral_now * (qty / abs_qty) if collateral_now > 0 else Decimal("0")
+        self._release_short_collateral_for_symbol(ts, fill.symbol, inst.currency, released)
         total = notional + commission
         self._ensure_cash(ts, inst.currency, total)
         account = f"{SHORT_SECURITY}:{fill.symbol}"
@@ -974,6 +1167,7 @@ class AccountingBacktestEngine:
             day_trades.extend(self._apply_fill(ts, close_fill, fx_map))
             self._fills.append(open_fill)
             day_trades.extend(self._apply_fill(ts, open_fill, fx_map))
+            self._transfer_margin_on_roll(ts, old_sym, new_sym, qty, old_inst, new_inst)
             roll_spread_cost_local = (
                 abs(close_fill.fill_price - old_close) * qty * old_inst.point_value
                 + abs(open_fill.fill_price - new_close) * qty * new_inst.point_value
@@ -1157,6 +1351,84 @@ class AccountingBacktestEngine:
                     "cash_local": float(div_local), "currency": pos.instrument.currency,
                 })
 
+    def _transfer_margin_on_roll(
+        self, ts: pd.Timestamp, old_sym: str, new_sym: str,
+        qty: Decimal, old_inst: Instrument, new_inst: Instrument,
+    ) -> None:
+        """Transfer initial margin from the expiring contract subaccount to the new contract
+        subaccount so a roll does not needlessly round-trip cash or borrow."""
+        if old_inst.currency != new_inst.currency:
+            return
+        ccy = old_inst.currency
+        old_acct = self._margin_account(old_sym)
+        new_acct = self._margin_account(new_sym)
+        old_bal = max(self._ledger.local_balance(old_acct, ccy), Decimal("0"))
+        if old_bal <= _TOL:
+            return
+        new_required = new_inst.initial_margin_for(qty)
+        new_current = max(self._ledger.local_balance(new_acct, ccy), Decimal("0"))
+        transfer = min(old_bal, max(new_required - new_current, Decimal("0")))
+        if transfer <= _TOL:
+            return
+        fx = self._fx(ts, ccy)
+        self._margin_currency[old_sym] = ccy
+        self._margin_currency[new_sym] = ccy
+        self._post(
+            ts,
+            f"Transfer futures margin {old_sym} -> {new_sym}",
+            [
+                Posting.local(new_acct, transfer, ccy, fx),
+                Posting.local(old_acct, -transfer, ccy, fx),
+            ],
+            metadata={
+                "event": "futures_margin_transfer", "from": old_sym, "to": new_sym,
+                "currency": ccy, "amount_local": float(transfer),
+            },
+        )
+        self._events.append({
+            "date": ts.date().isoformat(), "event": "futures_margin_transfer",
+            "from": old_sym, "to": new_sym, "currency": ccy,
+            "amount_local": float(transfer),
+        })
+
+    def _draw_excess_futures_margin_for_vm(
+        self, ts: pd.Timestamp, sym: str, inst: Instrument, loss_local: Decimal
+    ) -> Decimal:
+        """Transfer excess futures margin (above maintenance requirement) to cash to fund a
+        negative daily settlement.  Returns the local-currency amount drawn."""
+        if loss_local <= 0:
+            return Decimal("0")
+        ccy = inst.currency
+        account = self._margin_account(sym)
+        current = max(self._ledger.local_balance(account, ccy), Decimal("0"))
+        if current <= _TOL:
+            return Decimal("0")
+        pos = self._positions.get(sym)
+        qty = pos.quantity if pos is not None else Decimal("0")
+        maintenance = inst.maintenance_margin_for(qty) if pos is not None else Decimal("0")
+        excess = max(current - maintenance, Decimal("0"))
+        draw = min(loss_local, excess)
+        if draw <= _TOL:
+            return Decimal("0")
+        fx = self._fx(ts, ccy)
+        self._post(
+            ts,
+            f"Use excess futures margin for variation margin {sym}",
+            [
+                Posting.local(CASH, draw, ccy, fx),
+                Posting.local(account, -draw, ccy, fx),
+            ],
+            metadata={
+                "event": "futures_margin_vm_draw", "symbol": sym,
+                "currency": ccy, "amount_local": float(draw),
+            },
+        )
+        self._events.append({
+            "date": ts.date().isoformat(), "event": "futures_margin_vm_draw",
+            "symbol": sym, "currency": ccy, "amount_local": float(draw),
+        })
+        return draw
+
     def _settle_futures(
         self,
         ts: pd.Timestamp,
@@ -1197,6 +1469,12 @@ class AccountingBacktestEngine:
             if pnl_local != 0:
                 fx = self._fx(ts, inst.currency)
                 if pnl_local < 0:
+                    # Excess margin in the contract's own subaccount (balance above its
+                    # maintenance-margin requirement) is usable for variation margin before
+                    # touching operating cash, parked cash, or the revolver.  Margin earns no
+                    # interest, so drawing it first also preserves interest-bearing cash.
+                    # The draw credits cash; ensure cash covers the full settlement debit.
+                    self._draw_excess_futures_margin_for_vm(ts, sym, inst, -pnl_local)
                     self._ensure_cash(ts, inst.currency, -pnl_local)
                 self._post(
                     ts,
@@ -1217,18 +1495,51 @@ class AccountingBacktestEngine:
         self._adjust_margin_deposit(ts)
 
     def _adjust_margin_deposit(self, ts: pd.Timestamp) -> None:
-        required_local: dict[str, Decimal] = {}
+        """Maintain per-contract futures margin subaccounts (`asset:futures_margin:<SYMBOL>`).
+
+        New or increased positions are funded to initial margin.  A negative variation-margin
+        draw may leave an existing contract's subaccount between its maintenance and initial
+        requirements (the excess-margin VM buffer); it is only replenished to initial margin on
+        a maintenance breach (a margin call) or when the position is increased.  Any balance
+        above initial margin is released back to cash.  Closed contracts release everything.
+        """
+        required_by_symbol: dict[str, tuple[Decimal, Decimal, Decimal, str]] = {}
         for sym, pos in self._positions.items():
             if not pos.is_future:
                 continue
-            req = pos.instrument.initial_margin_for(pos.quantity)
-            if req > 0:
-                ccy = pos.instrument.currency
-                required_local[ccy] = required_local.get(ccy, Decimal("0")) + req
-        currencies = set(self._margin_local) | set(required_local)
-        for ccy in currencies:
-            current = self._margin_local.get(ccy, Decimal("0"))
-            target = required_local.get(ccy, Decimal("0"))
+            initial = pos.instrument.initial_margin_for(pos.quantity)
+            maintenance = pos.instrument.maintenance_margin_for(pos.quantity)
+            ccy = pos.instrument.currency
+            self._margin_currency[sym] = ccy
+            if abs(pos.quantity) > _TOL and initial > 0:
+                required_by_symbol[sym] = (initial, maintenance, pos.quantity, ccy)
+        symbols = set(self._margin_currency) | set(self._margin_qty) | set(required_by_symbol)
+        for sym in sorted(symbols):
+            account = self._margin_account(sym)
+            if sym in required_by_symbol:
+                initial, maintenance, qty, ccy = required_by_symbol[sym]
+                current = self._ledger.local_balance(account, ccy)
+                prev_qty = self._margin_qty.get(sym, Decimal("0"))
+                increased = abs(qty) > abs(prev_qty) + _TOL
+                if current <= _TOL or increased:
+                    target = initial
+                elif maintenance > 0 and current < maintenance - _TOL:
+                    target = initial  # maintenance breach -> margin call restores initial
+                elif current > initial + _TOL:
+                    target = initial  # release excess above initial margin
+                else:
+                    target = current  # between maintenance and initial: leave VM buffer
+                self._margin_qty[sym] = qty
+            else:
+                ccy = self._margin_currency.get(sym)
+                self._margin_qty.pop(sym, None)
+                if not ccy:
+                    continue
+                current = self._ledger.local_balance(account, ccy)
+                if abs(current) <= _TOL:
+                    continue
+                initial = Decimal("0")
+                target = Decimal("0")
             diff = target - current
             if abs(diff) <= _TOL:
                 continue
@@ -1237,59 +1548,77 @@ class AccountingBacktestEngine:
                 self._ensure_cash(ts, ccy, diff)
                 self._post(
                     ts,
-                    f"Post futures margin deposit {ccy}",
+                    f"Post futures margin deposit {sym} ({ccy})",
                     [
-                        Posting.local(MARGIN_DEPOSIT, diff, ccy, fx),
+                        Posting.local(account, diff, ccy, fx),
                         Posting.local(CASH, -diff, ccy, fx),
                     ],
-                    metadata={"event": "futures_margin_posting", "currency": ccy},
+                    metadata={
+                        "event": "futures_margin_posting", "symbol": sym,
+                        "currency": ccy, "amount_local": float(diff),
+                        "required_local": float(target),
+                    },
                 )
+                self._events.append({
+                    "date": ts.date().isoformat(), "event": "futures_margin_posting",
+                    "symbol": sym, "currency": ccy, "amount_local": float(diff),
+                })
             else:
                 release = -diff
                 self._post(
                     ts,
-                    f"Release futures margin deposit {ccy}",
+                    f"Release futures margin deposit {sym} ({ccy})",
                     [
                         Posting.local(CASH, release, ccy, fx),
-                        Posting.local(MARGIN_DEPOSIT, -release, ccy, fx),
+                        Posting.local(account, -release, ccy, fx),
                     ],
-                    metadata={"event": "futures_margin_release", "currency": ccy},
+                    metadata={
+                        "event": "futures_margin_release", "symbol": sym,
+                        "currency": ccy, "amount_local": float(release),
+                        "required_local": float(target),
+                    },
                 )
-            if target == 0:
-                self._margin_local.pop(ccy, None)
-            else:
-                self._margin_local[ccy] = target
+                self._events.append({
+                    "date": ts.date().isoformat(), "event": "futures_margin_release",
+                    "symbol": sym, "currency": ccy, "amount_local": float(release),
+                })
 
     def _accrue_interest(self, ts: pd.Timestamp, fx_map: Mapping[str, Decimal]) -> None:
         cfg = self.config
         day_count = d(cfg.interest_day_count)
-        # 1. Auto-repay margin loan from base operating/parked cash, respecting restrictions.
+        # 1. Auto-repay margin/revolver debt from free cash above the cash-buffer floor.
         if cfg.auto_repay_margin:
             loan = -self._ledger.base_balance(MARGIN_LOAN)
             if loan > 0:
-                base_parked = self._ledger.local_balance(PARKED_CASH, self._base)
-                if base_parked > 0:
-                    self._disinvest_parked(ts, self._base, min(loan, base_parked))
-                free_base = self._free_cash(self._base)
-                if free_base > 0:
-                    repay = min(loan, free_base)
-                    self._post(
-                        ts,
-                        "Automatic margin repayment from base cash",
-                        [
-                            Posting.base(MARGIN_LOAN, repay, self._base),
-                            Posting.base(CASH, -repay, self._base),
-                        ],
-                        metadata={"event": "margin_repayment"},
-                    )
-        # 2. Sweep free operating cash into parked cash (never touching restricted collateral).
+                nav = self._ledger.net_assets()
+                floor = max(nav, Decimal("0")) * d(cfg.min_cash_pct) if cfg.min_cash_pct > 0 else Decimal("0")
+                total_free = self._total_free_cash_base(ts)
+                repayable = max(total_free - floor, Decimal("0"))
+                repay = min(loan, repayable)
+                if repay > 0:
+                    cash_base = self._ledger.local_balance(CASH, self._base)
+                    if cash_base < repay:
+                        needed = repay - cash_base
+                        base_parked = self._ledger.local_balance(PARKED_CASH, self._base)
+                        if base_parked > 0:
+                            self._disinvest_parked(ts, self._base, min(needed, base_parked))
+                    repay = min(repay, self._ledger.local_balance(CASH, self._base))
+                    if repay > 0:
+                        self._post(
+                            ts,
+                            "Automatic revolver / margin repayment from base cash",
+                            [
+                                Posting.base(MARGIN_LOAN, repay, self._base),
+                                Posting.base(CASH, -repay, self._base),
+                            ],
+                            metadata={"event": "margin_repayment", "facility": "revolver"},
+                        )
+        # 2. Sweep free operating cash into parked cash (sweep is a cash-management step,
+        # independent of whether the policy rate is currently positive).
         if cfg.cash_sweep_enabled:
             for ccy in list(self._ledger.account_local_balances(CASH)):
                 free = self._free_cash(ccy)
                 if free <= 0:
-                    continue
-                rate = self._policy(ts, ccy) - d(cfg.cash_parking_spread)
-                if rate <= 0:
                     continue
                 fx = self._fx(ts, ccy)
                 self._post(
@@ -1422,44 +1751,59 @@ class AccountingBacktestEngine:
                         metadata={"symbol": sym, "event": "mark_to_market_short"},
                     )
                     pos.liability_base = target
-        # 2. FX translation of all foreign-currency cash and parked cash.
-        cash_local = self._ledger.account_local_balances(CASH)
-        parked_local = self._ledger.account_local_balances(PARKED_CASH)
-        target_cash_base = sum(
-            (bal * self._fx(ts, ccy) for ccy, bal in cash_local.items()), Decimal("0")
-        ) + sum(
-            (bal * self._fx(ts, ccy) for ccy, bal in parked_local.items()), Decimal("0")
+        # 2. FX translation of cash, parked cash and per-short collateral subaccounts.
+        fx_currencies = (
+            set(self._ledger.account_local_balances(CASH))
+            | set(self._ledger.account_local_balances(PARKED_CASH))
+            | set(self._collateral_currency.values())
         )
+        target_cash_base = Decimal("0")
+        for ccy in fx_currencies:
+            local_total = (
+                self._ledger.local_balance(CASH, ccy)
+                + self._ledger.local_balance(PARKED_CASH, ccy)
+                + self._restricted_local(ccy)
+            )
+            if local_total != 0:
+                target_cash_base += local_total * self._fx(ts, ccy)
+        collateral_accounts = [
+            self._collateral_account(sym) for sym in self._collateral_currency
+        ]
         current_cash_base = (
             self._ledger.base_balance(CASH)
             + self._ledger.base_balance(PARKED_CASH)
             + self._ledger.base_balance(FX_VALUATION)
+            + sum((self._ledger.base_balance(a) for a in collateral_accounts), Decimal("0"))
         )
         diff = target_cash_base - current_cash_base
         if abs(diff) > _TOL:
             self._post(
                 ts,
-                "FX revaluation of cash",
+                "FX revaluation of cash and collateral",
                 [
                     Posting.base(FX_VALUATION, diff, base),
                     Posting.base(FX_GAIN, -diff, base),
                 ],
                 metadata={"event": "fx_revaluation", "kind": "cash"},
             )
-        # 3. FX translation of futures margin deposits.
-        target_dep_base = sum(
-            (amt * self._fx(ts, ccy) for ccy, amt in self._margin_local.items()), Decimal("0")
-        )
-        current_dep_base = self._ledger.base_balance(MARGIN_DEPOSIT) + self._ledger.base_balance(
-            MARGIN_DEPOSIT_VALUATION
+        # 3. FX translation of per-contract futures margin subaccounts.
+        margin_accounts = [self._margin_account(sym) for sym in self._margin_currency]
+        target_dep_base = Decimal("0")
+        for ccy in set(self._margin_currency.values()):
+            local_margin = self._margin_local_for_currency(ccy)
+            if local_margin != 0:
+                target_dep_base += local_margin * self._fx(ts, ccy)
+        current_dep_base = (
+            sum((self._ledger.base_balance(a) for a in margin_accounts), Decimal("0"))
+            + self._ledger.base_balance(FUTURES_MARGIN_VALUATION)
         )
         dep_diff = target_dep_base - current_dep_base
         if abs(dep_diff) > _TOL:
             self._post(
                 ts,
-                "FX revaluation of margin deposit",
+                "FX revaluation of futures margin",
                 [
-                    Posting.base(MARGIN_DEPOSIT_VALUATION, dep_diff, base),
+                    Posting.base(FUTURES_MARGIN_VALUATION, dep_diff, base),
                     Posting.base(FX_GAIN, -dep_diff, base),
                 ],
                 metadata={"event": "fx_revaluation", "kind": "margin_deposit"},
@@ -1469,22 +1813,24 @@ class AccountingBacktestEngine:
     # reporting rows
     # ----------------------------------------------------------------------------------
     def _exposure_row(self, ts: pd.Timestamp, nav: Decimal) -> dict[str, Any]:
-        cash_base = (
-            self._ledger.base_balance(CASH)
-            + self._ledger.base_balance(PARKED_CASH)
-            + self._ledger.base_balance(FX_VALUATION)
+        cash_local = self._ledger.account_local_balances(CASH)
+        parked_local = self._ledger.account_local_balances(PARKED_CASH)
+        operating_base = sum(
+            (bal * self._fx(ts, ccy) for ccy, bal in cash_local.items()), Decimal("0")
         )
         parked_base = sum(
-            (bal * self._fx(ts, ccy) for ccy, bal in self._ledger.account_local_balances(PARKED_CASH).items()),
-            Decimal("0"),
+            (bal * self._fx(ts, ccy) for ccy, bal in parked_local.items()), Decimal("0")
         )
-        restricted_base = sum(
-            (amt * self._fx(ts, ccy) for ccy, amt in self._restricted_cash_local.items()),
-            Decimal("0"),
-        )
-        operating_base = cash_base - parked_base
-        # Parked cash is liquid (disinvested before borrowing/converting); free cash includes it.
-        free_cash_base = operating_base - restricted_base + parked_base
+        restricted_base = Decimal("0")
+        for ccy in set(self._collateral_currency.values()):
+            restricted_base += self._restricted_local(ccy) * self._fx(ts, ccy)
+        futures_margin_base = Decimal("0")
+        for ccy in set(self._margin_currency.values()):
+            futures_margin_base += self._margin_local_for_currency(ccy) * self._fx(ts, ccy)
+        # `cash` is cash and equivalents including restricted short collateral; `free_cash` is
+        # unrestricted operating + parked cash available for trading/FX/margin.
+        cash_base = operating_base + parked_base + restricted_base
+        free_cash_base = operating_base + parked_base
         long_securities = Decimal("0")
         short_securities = Decimal("0")
         futures_notional_base = Decimal("0")
@@ -1499,9 +1845,6 @@ class AccountingBacktestEngine:
                 long_securities += pos.carrying_base
             elif pos.quantity < 0:
                 short_securities += pos.liability_base
-        margin_deposit_base = self._ledger.base_balance(
-            MARGIN_DEPOSIT
-        ) + self._ledger.base_balance(MARGIN_DEPOSIT_VALUATION)
         margin_loan = -self._ledger.base_balance(MARGIN_LOAN)
         borrow_payable = -self._ledger.base_balance(SHORT_BORROW_PAYABLE)
         return {
@@ -1514,7 +1857,7 @@ class AccountingBacktestEngine:
             "securities": float(long_securities),
             "short_securities": float(short_securities),
             "futures_notional": float(futures_notional_base),
-            "futures_margin_deposit": float(margin_deposit_base),
+            "futures_margin_deposit": float(futures_margin_base),
             "margin_loan": float(margin_loan),
             "short_borrow_payable": float(borrow_payable),
             "gross_exposure": float(long_securities + short_securities + futures_notional_base),
@@ -1523,16 +1866,24 @@ class AccountingBacktestEngine:
     def _cash_row(self, ts: pd.Timestamp) -> dict[str, float]:
         cash_local = self._ledger.account_local_balances(CASH)
         parked_local = self._ledger.account_local_balances(PARKED_CASH)
+        currencies = (
+            set(cash_local) | set(parked_local)
+            | set(self._collateral_currency.values()) | set(self._margin_currency.values())
+        )
         rows: dict[str, float] = {}
-        for ccy in sorted(set(cash_local) | set(parked_local) | set(self._restricted_cash_local)):
+        for ccy in sorted(currencies):
             operating = cash_local.get(ccy, Decimal("0"))
             parked = parked_local.get(ccy, Decimal("0"))
-            restricted = self._restricted_cash_local.get(ccy, Decimal("0"))
-            rows[ccy] = float(operating + parked)
+            restricted = self._restricted_local(ccy)
+            margin_cash = self._margin_local_for_currency(ccy)
+            total = operating + parked + restricted
+            rows[ccy] = float(total)
             rows[f"{ccy}__operating"] = float(operating)
             rows[f"{ccy}__parked"] = float(parked)
             rows[f"{ccy}__restricted"] = float(restricted)
-            rows[f"{ccy}__free"] = float(operating - restricted + parked)
+            rows[f"{ccy}__futures_margin"] = float(margin_cash)
+            rows[f"{ccy}__free"] = float(operating + parked)
+            rows[f"{ccy}__total"] = float(total)
         return rows
 
     def _holdings_history_rows(self, ts: pd.Timestamp, nav: Decimal) -> list[dict[str, Any]]:
@@ -1570,20 +1921,27 @@ class AccountingBacktestEngine:
     def _cash_history_rows(self, ts: pd.Timestamp) -> list[dict[str, Any]]:
         cash_local = self._ledger.account_local_balances(CASH)
         parked_local = self._ledger.account_local_balances(PARKED_CASH)
+        currencies = (
+            set(cash_local) | set(parked_local)
+            | set(self._collateral_currency.values()) | set(self._margin_currency.values())
+        )
         rows: list[dict[str, Any]] = []
-        for ccy in sorted(set(cash_local) | set(parked_local) | set(self._restricted_cash_local)):
+        for ccy in sorted(currencies):
             operating = cash_local.get(ccy, Decimal("0"))
             parked = parked_local.get(ccy, Decimal("0"))
-            restricted = self._restricted_cash_local.get(ccy, Decimal("0"))
+            restricted = self._restricted_local(ccy)
+            margin_cash = self._margin_local_for_currency(ccy)
             fx = self._fx(ts, ccy)
+            total = operating + parked + restricted
             rows.append({
                 "date": ts.date().isoformat(),
                 "currency": ccy,
                 "operating_cash": float(operating),
                 "parked_cash": float(parked),
                 "restricted_cash": float(restricted),
-                "free_cash": float(operating - restricted + parked),
+                "futures_margin_cash": float(margin_cash),
+                "free_cash": float(operating + parked),
                 "fx_rate": float(fx),
-                "total_base": float((operating + parked) * fx),
+                "total_base": float(total * fx),
             })
         return rows

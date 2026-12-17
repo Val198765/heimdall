@@ -172,15 +172,25 @@ export type CashRow = {
   free_cash: number;
   total_cash: number;
   unrestricted_operating_cash: number;
+  futures_margin_cash?: number;
   fx_rate: number;
   total_base: number;
   total_cash_base: number;
+};
+export type CashSubaccount = {
+  kind: "short_collateral" | "futures_margin";
+  symbol: string;
+  account: string;
+  currency: string;
+  balance_local: number;
+  balance_base: number;
 };
 export type HoldingsResponse = {
   dates: string[];
   date: string | null;
   positions: HoldingPosition[];
   cash: CashRow[];
+  cash_subaccounts?: CashSubaccount[];
   margin: Record<string, number>;
 };
 export type LedgerPosting = {

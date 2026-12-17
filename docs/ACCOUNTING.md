@@ -79,11 +79,12 @@ exposing a local HTTP API on `localhost:38889/api/v1/`.
   Cross-currency conversions debit one currency, credit another and post the spread/P&L to
   `income:fx_gain` / `expense:fx_loss`.
 - **Chart of accounts**: namespaced `asset:`, `liability:`, `equity:`, `income:`, `expense:`.
-  Canonical accounts include per-currency `asset:cash` (currency tracked on each posting),
-  `asset:securities:<SYMBOL>` (base-currency carrying value), `asset:margin_deposit`,
-  `asset:fx_valuation`, `asset:margin_deposit_valuation`, `liability:margin_loan`,
-  `equity:capital`, dividend/interest/commission/realized/unrealized/FX/futures-MTM/MER
-  accounts.
+  Canonical accounts include per-currency `asset:cash` (unrestricted operating cash),
+  `asset:parked_cash`, per-short `asset:short_collateral:<SYMBOL>`, per-contract
+  `asset:futures_margin:<SYMBOL>`, `asset:securities:<SYMBOL>` (base-currency carrying value),
+  `liability:short_security:<SYMBOL>`, `liability:margin_loan` (margin/revolver debt),
+  `asset:fx_valuation`, `equity:capital`, dividend/interest/commission/realized/unrealized/
+  FX/futures-MTM/MER accounts.
 - **Reports**: running local balances per `(account, currency)`, base balances, trial balance
   (debits == credits), net assets (`assets + signed liabilities`), and an accounting identity
   check (`net_assets == contributed capital + retained earnings`).
@@ -102,8 +103,10 @@ exposing a local HTTP API on `localhost:38889/api/v1/`.
   ADV uses only bars with date <= execution day.
 - **Order planning**: target weights -> whole shares for equities, signed integer contracts for
   futures using Norgate point value/price. Negative equity weights open short positions (whole
-  shares); shorts post sale proceeds to cash and restrict collateral equal to
-  `short_collateral_ratio` (default 1.02 = 102%) of short market value per currency.
+  shares); shorts post sale proceeds to cash and pledge collateral equal to
+  `short_collateral_ratio` (default 1.02 = 102%) of short market value into a per-short ledger
+  subaccount `asset:short_collateral:<SYMBOL>` (daily mark-to-market; funded from cash/parked
+  cash/revolver as needed).
 - **Filters**: point-in-time index membership, minimum price, minimum trailing ADV dollars
   apply to opening/increasing orders. Exits/reductions remain allowed for any tradable name
   (so a name that loses eligibility is not trapped), still subject to the volume cap. Every
@@ -131,43 +134,60 @@ Day loop over trading days, every cash/position fact posted to the ledger:
 3. On non-execution days, attempt any unfilled residual orders at today's close.
 4. Apply cash dividends on the entitlement date to positions held at that day's close;
    short positions pay short dividends as an expense.
-5. Sync short collateral (`short_collateral_ratio` × short market value per currency) into
-   `asset:short_collateral` / restricted-cash tracking, release surplus on covers, accrue short
-   borrow fees (`short_borrow_bps`) to `liability:short_borrow_payable`, and realize P&L on
-   covers.
+5. Mark and sync per-short collateral subaccounts (`asset:short_collateral:<SYMBOL>`) to
+   `short_collateral_ratio` x short market value daily; increases are funded first from cash,
+   then parked cash, FX conversion or the revolver/margin facility (emitting
+   `short_collateral_pledge` / `short_collateral_release` events); covers release collateral
+   back to cash; accrue short borrow fees (`short_borrow_bps`) to
+   `liability:short_borrow_payable` and realize P&L on covers.
 6. Futures: settle daily variation margin to cash (`prev_qty * point_value * (settle -
-   prev_settle) + sum(trade_qty * point_value * (settle - trade_price))`), adjust initial
-   margin deposits (`contracts * margin`), and process configured continuous-contract rolls
-   (close old contract / open new contract at EOD auction proxy with spread/slippage/commission
-   and margin updates; emits a `futures_roll` event).
-7. Sweep free operating cash into `asset:parked_cash` (unless `cash_sweep_enabled=false`) and
-   accrue parking interest (`policy_rate - cash_parking_spread`); trades/margin calls disinvest
-   parked cash first before converting/borrowing. Capitalise margin-loan interest
-   (`policy_rate + margin_spread`), optionally auto-repay from positive base cash, optionally
-   charge MER.
-8. Revalue equity securities and monetary balances: equities to `qty * local_close * fx`
-   (unrealised gain/loss); foreign cash, parked cash and margin deposits through FX valuation
-   accounts with the offset to FX gain/loss.
+   prev_settle) + sum(trade_qty * point_value * (settle - trade_price))`), maintain
+   **per-contract** initial-margin subaccounts (`asset:futures_margin:<SYMBOL>`), transfer
+   margin explicitly old->new on rolls (`futures_margin_transfer`), and process configured
+   continuous-contract rolls (close old / open new at EOD auction proxy with spread/slippage/
+   commission; emits `futures_roll`). A contract's **excess margin** above its maintenance
+   requirement is drawn first to cover negative variation margin
+   (`futures_margin_vm_draw`) before operating cash, parked cash or the revolver are touched;
+   margin balances between maintenance and initial are left as a VM buffer and only replenished
+   to initial on a maintenance breach (margin call) or a position increase. Futures margin
+   earns no interest.
+7. Sweep all free operating cash into `asset:parked_cash` whenever `cash_sweep_enabled=true`
+   (even if the policy rate is zero) and accrue parking interest (`policy_rate - parking
+   spread`); trades/margin calls disinvest parked cash first before converting/borrowing.
+   Margin/revolver interest accrues daily at `policy_rate + margin_spread` and is capitalised;
+   auto-repayment from free cash respects the cash-buffer floor.
+8. Maintain the free-cash floor (`min_cash_pct`, default **2%** of NAV) across operating +
+   parked cash; shortfalls draw the revolver/margin facility (`cash_buffer_topup`) when
+   `allow_margin` and `allow_revolver` are enabled, otherwise emit `cash_buffer_shortfall`.
+9. Revalue equity securities and monetary balances: equities to `qty * local_close * fx`
+   (unrealised gain/loss); foreign cash, parked cash, per-short collateral and per-contract
+   margin subaccounts through FX valuation/translation with offset to FX gain/loss.
 
-Cash funding: shortfalls in a local currency are automatically converted from base cash with
-`fx_spread_bps`; if base cash is also insufficient the engine borrows in base currency (margin
-loan) when `allow_margin=True`, otherwise it raises `InsufficientCashError`. Selling proceeds
-stay in local currency (FX exposure); free cash is swept daily to parked cash and is
-liquid (disinvested before external funding). Restricted short collateral is never counted as
-
+Cash funding: shortfalls in a local currency are automatically funded from unrestricted cash,
+then parked cash, then (for foreign currency) FX conversion from base cash with
+`fx_spread_bps`; if base cash is insufficient the engine draws the **margin/revolver liability**
+(`liability:margin_loan`) when both `allow_margin` and `allow_revolver` are true, otherwise it
+raises `InsufficientCashError`. Parked cash is liquid and disinvested first. Restricted short
+collateral and futures margin live in their own ledger subaccounts and are never counted as free
+cash. Portfolio-level leverage (`max_gross_leverage`) is independent of the cash floor: an
+unlevered request reserves the floor out of own capital (e.g. 100% target -> 98% gross with 2%
+cash); a genuinely levered request within `max_gross_leverage` may borrow extra so the free-cash
+floor remains intact. `allow_revolver` is wired into the accounting engine as the debt facility
+switch alongside `allow_margin`.
 
 **Cash definitions (UI / API / report):**
-- `operating_cash`: full `asset:cash` balance in local currency, **including** the restricted
-  short-collateral ring-fence.
-- `restricted_cash`: short-sale collateral equal to `short_collateral_ratio` × short market value
-  per currency; not spendable.
-- `unrestricted_operating_cash` = `operating_cash - restricted_cash`.
-- `parked_cash`: free operating cash swept daily into `asset:parked_cash` (unless disabled),
-  earning policy rate − parking spread; still liquid and disinvested first before external
-  funding/FX/margin borrowing.
-- `free_cash` (free/available) = `unrestricted_operating_cash + parked_cash`.
-- `total_cash` = `operating_cash + parked_cash` (balance-sheet cash including restricted);
-  `total_base` / `total_cash_base` convert that total at the day's FX rate.
+- `operating_cash`: unrestricted `asset:cash` balance in local currency outside subaccounts.
+- `restricted_cash`: sum of per-short `asset:short_collateral:<SYMBOL>` subaccounts
+  (`short_collateral_ratio` x short market value); not spendable.
+- `unrestricted_operating_cash`: same as operating (retained field for compatibility).
+- `parked_cash`: free operating cash swept daily into `asset:parked_cash` (unless disabled);
+  still liquid and disinvested first before external funding/FX/margin borrowing.
+- `futures_margin_cash`: sum of per-contract `asset:futures_margin:<SYMBOL>` initial-margin
+  subaccounts.
+- `free_cash` (free/available) = `operating_cash + parked_cash`.
+- `total_cash` = `operating_cash + parked_cash + restricted_cash` (cash and equivalents incl.
+  restricted collateral; futures margin shown separately); `total_base` / `total_cash_base`
+  convert that total at the day's FX rate.
 
 ## API
 
@@ -188,9 +208,11 @@ liquid (disinvested before external funding). Restricted short collateral is nev
 - Accounting backtest responses include `benchmark` for `universe_index` runs: the index
   symbol/name/kind, aligned index NAV/returns, index performance metrics and portfolio-vs-index
   ex-post comparison metrics (IR, tracking error, active return, beta, alpha, capture, etc.).
-  Calendars/cash fields are explicit: `operating_cash` (full `asset:cash` incl. restricted),
-  `restricted_cash`, `unrestricted_operating_cash`, `parked_cash`, `free_cash`,
-  `total_cash` and base-currency values.
+  Calendars/cash fields are explicit: `operating_cash` (unrestricted `asset:cash` outside
+  subaccounts), `restricted_cash` (per-short `asset:short_collateral:<SYMBOL>`),
+  `unrestricted_operating_cash`, `parked_cash`, `futures_margin_cash` (per-contract
+  `asset:futures_margin:<SYMBOL>`), `free_cash`, `total_cash` and base-currency values, plus
+  `cash_subaccounts` rows in daily holdings.
 - Empty strategy weights (`{}` every day) are valid: the run holds 100% cash, sweeps into parked
   cash and earns policy-rate interest (used by the Cash Parking demo).
 - `GET /api/accounting/books`, `GET /api/accounting/books/{book_id}/trial-balance` — inspect
@@ -277,9 +299,12 @@ against persisted ledger entries) is still next.
   (mergers, spin-offs, symbol changes) need explicit capital-event handling.
 - Daily index constituent weights are not provided by Norgate (only membership flags); index
   allocation/attribution beyond index-level benchmark comparison needs another data source.
-- Broker-style margin (Reg T/CIRO) maintenance calls / liquidation engine is not simulated;
-  current margin is auto-borrow in base currency with interest, while short collateral is
-  tracked as restricted cash.
+- Broker-style margin (Reg T/CIRO) maintenance calls / forced-liquidation engine is not
+  simulated; current margin/revolver debt auto-funds shortfalls in base currency with daily
+  interest, while short collateral and futures margin are tracked in per-position/per-contract
+  ledger subaccounts. Futures maintenance-breach margin calls restore initial margin, but there
+  is no forced liquidation. Short-borrow payable accrues without a separate periodic settlement
+  leg.
 - FX attribution split between price and currency components for securities (currently total
   revaluation goes to unrealised gain; cash FX translation is separate).
 - Sandboxed strategy worker for untrusted strategy code.
@@ -297,9 +322,12 @@ against persisted ledger entries) is still next.
   accruals, futures rolls/skips, delistings and index-removal forced exits
   (`index_removal_exit`) based on point-in-time index membership.
 - **Short/cash/roll settings** (`short_collateral_ratio`, `short_borrow_bps`,
-  `cash_sweep_enabled`, `futures_contract_offset`, `futures_roll_days_before_expiry`) are
+  `cash_sweep_enabled`, `futures_contract_offset`, `futures_roll_days_before_expiry`,
+  `max_gross_leverage`, `min_cash_pct` default **2%**, `allow_margin`, `allow_revolver`) are
   exposed on the single Settings page and may be overridden for one run via
-  `STRATEGY_SETTINGS` / top-level constants.
+  `STRATEGY_SETTINGS` / top-level constants. Accounting and live target scaling reserve the
+  cash floor for unlevered targets and allow levered target weights (>1x) up to
+  `max_gross_leverage` while preserving the 2% free-cash floor.
 
 ## Progress, index change dates, strategy examples & overrides
 

@@ -22,7 +22,7 @@ _lock = threading.Lock()
 class EngineSettings(BaseModel):
     rebalance_frequency: str = "daily"  # daily | weekly | monthly
     base_currency: str = "CAD"
-    min_cash_pct: float = 0.0
+    min_cash_pct: float = 0.02
     max_gross_leverage: float = 1.0
 
     # Accounting engine defaults (the single place UI pages read these from; individual pages
@@ -73,7 +73,7 @@ class EngineSettings(BaseModel):
     reg_t_initial_margin_short: float = 1.50
     reg_t_maintenance_margin_long: float = 0.25
     reg_t_maintenance_margin_short: float = 0.30
-    allow_revolver: bool = False  # fund-level revolver switch -- see CostModel.allow_revolver
+    allow_revolver: bool = True  # margin/revolver borrowing permission (accounting + legacy CostModel)
 
     # US federal tax-lot estimation defaults (see app/analytics/taxes.py) -- mirrors the
     # cost-model pattern above: `tax_enabled=False` reproduces exactly today's behavior (no tax
@@ -176,4 +176,6 @@ def default_simulation_config(settings: EngineSettings):
         short_collateral_ratio=settings.short_collateral_ratio,
         short_borrow_bps=settings.short_borrow_bps,
         cash_sweep_enabled=settings.cash_sweep_enabled,
+        allow_revolver=settings.allow_revolver,
+        min_cash_pct=settings.min_cash_pct,
     )

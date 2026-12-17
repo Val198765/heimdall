@@ -111,6 +111,8 @@ def export_excel(run_id: str) -> bytes:
     frames = run_store.export_frames(run_id)
     if not frames:
         raise KeyError(f"unknown run {run_id!r}")
+    import xlsxwriter
+
     buf = io.BytesIO()
     sheet_names = {
         "summary": "Summary", "nav": "NAV", "returns": "Returns", "exposure": "Exposure",
@@ -118,20 +120,39 @@ def export_excel(run_id: str) -> bytes:
         "fills": "Fills", "rejected": "Rejected", "ledger": "Ledger",
         "trial_balance": "Trial Balance", "benchmark": "Benchmark",
     }
-    with pd.ExcelWriter(buf, engine="xlsxwriter") as writer:
+    workbook = xlsxwriter.Workbook(buf, {"in_memory": True, "constant_memory": False})
+    header_fmt = workbook.add_format({"bold": True, "font_color": "#FFFFFF", "bg_color": "#12304A"})
+    try:
         for name, df in frames.items():
             sheet = sheet_names.get(name, name[:31])
-            out = df if df is not None and not df.empty else pd.DataFrame({"empty": []})
-            out.to_excel(writer, sheet_name=sheet, index=False)
-            ws = writer.sheets[sheet]
+            ws = workbook.add_worksheet(sheet)
             ws.freeze_panes(1, 0)
-            if len(out.columns) <= 40:
-                for idx, col in enumerate(out.columns):
-                    try:
-                        width = min(36, max(12, len(str(col)) + 2))
-                        ws.set_column(idx, idx, width)
-                    except Exception:
-                        pass
+            if df is None or df.empty:
+                ws.write(0, 0, "empty", header_fmt)
+                continue
+            columns = [str(c) for c in df.columns]
+            ws.write_row(0, 0, columns, header_fmt)
+            for r_idx, row in enumerate(df.itertuples(index=False, name=None), start=1):
+                values = []
+                for v in row:
+                    if v is None:
+                        values.append(None)
+                    elif isinstance(v, float) and np.isnan(v):
+                        values.append(None)
+                    elif isinstance(v, pd.Timestamp):
+                        values.append(v.to_pydatetime().replace(tzinfo=None))
+                    elif isinstance(v, (np.integer, np.floating, np.bool_)):
+                        item = v.item()
+                        values.append(None if isinstance(item, float) and np.isnan(item) else item)
+                    else:
+                        values.append(v)
+                ws.write_row(r_idx, 0, values)
+            if len(df.columns) <= 40:
+                for idx, col in enumerate(columns):
+                    width = min(36, max(12, len(col) + 2))
+                    ws.set_column(idx, idx, width)
+    finally:
+        workbook.close()
     return buf.getvalue()
 
 
@@ -1025,7 +1046,7 @@ def export_pdf_factsheet(run_id: str) -> bytes:
         if isinstance(cash_df, pd.DataFrame) and not cash_df.empty:
             last_cash = cash_df[cash_df["date"] == cash_df["date"].max()]
             cash_total = float(last_cash["total_base"].sum()) if "total_base" in last_cash else 0.0
-            allocation_rows.append(("Cash and equivalents", cash_total / final_nav_f * 100.0))
+            allocation_rows.append(("Cash and equivalents (incl. restricted)", cash_total / final_nav_f * 100.0))
 
     if allocation_rows:
         alloc_chart = _allocation_chart(allocation_rows)
@@ -1103,16 +1124,17 @@ def export_pdf_factsheet(run_id: str) -> bytes:
         last_cash = cash_df[cash_df["date"] == last_cash_date]
         story.append(_p(f"Cash and Collateral Composition by Currency ({last_cash_date})", styles["h3"]))
         rows = [[
-            "Currency", "Operating (total)", "Restricted collateral", "Unrestricted operating",
-            "Parked (swept)", "Free / available", "Total cash", "Base value",
+            "Currency", "Operating", "Restricted collateral", "Parked (swept)",
+            "Futures margin", "Free / available", "Total cash", "Base value",
         ]]
         for r in last_cash.to_dict("records"):
             op = float(r.get("operating_cash", 0.0))
             parked = float(r.get("parked_cash", 0.0))
             restricted = float(r.get("restricted_cash", 0.0))
+            margin_cash = float(r.get("futures_margin_cash", 0.0) or 0.0)
             rows.append([
-                str(r.get("currency")), _fmt(op), _fmt(restricted), _fmt(op - restricted),
-                _fmt(parked), _fmt(op - restricted + parked), _fmt(op + parked), _fmt(r.get("total_base")),
+                str(r.get("currency")), _fmt(op), _fmt(restricted), _fmt(parked),
+                _fmt(margin_cash), _fmt(op + parked), _fmt(op + parked + restricted), _fmt(r.get("total_base")),
             ])
         available = CONTENT_W - 1.1 * cm
         story.append(_data_table(
@@ -1120,13 +1142,14 @@ def export_pdf_factsheet(run_id: str) -> bytes:
             right_cols=set(range(1, 8)), font_size=6.5, header_fill=SLATE,
         ))
         story.append(_p(
-            "<b>Cash definitions.</b> Operating (total) is the full <i>asset:cash</i> balance including the restricted "
-            "short-collateral ring-fence. Restricted collateral is set at short_collateral_ratio (default 102%) multiplied "
-            "by short market value and is not spendable. Unrestricted operating equals operating minus restricted. "
-            "Parked (swept) is free operating cash moved daily into <i>asset:parked_cash</i> earning the policy rate "
-            "minus the parking spread; it remains liquid and is disinvested before borrowing or FX conversion. "
-            "Free / available cash equals unrestricted operating plus parked cash. Total cash equals operating plus "
-            "parked cash and includes restricted collateral; base value converts total cash at the reporting-date FX rate.",
+            "<b>Cash definitions.</b> Operating is the unrestricted <i>asset:cash</i> balance outside subaccounts. "
+            "Restricted collateral is held in per-short ledger subaccounts (<i>asset:short_collateral:&lt;SYMBOL&gt;</i>) "
+            "at short_collateral_ratio (default 102%) multiplied by short market value, marked daily and auto-funded "
+            "from cash, parked cash or the revolver/margin facility when shorts move against the book. Parked (swept) "
+            "is <i>asset:parked_cash</i>, swept daily from free operating cash and counted as liquid before borrowing or FX. "
+            "Futures margin is held in per-contract ledger subaccounts (<i>asset:futures_margin:&lt;SYMBOL&gt;</i>) for initial "
+            "margin, with old-to-new contract transfers on roll. Free / available equals operating plus parked cash; total "
+            "cash equals operating plus parked plus restricted collateral, with futures margin shown separately.",
             styles["small"],
         ))
     else:

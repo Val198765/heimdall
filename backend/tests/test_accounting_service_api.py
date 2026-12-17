@@ -6,6 +6,7 @@ from datetime import date
 from decimal import Decimal
 
 import pandas as pd
+import pytest
 
 from app.accounting.execution import ExecutionConfig
 from app.accounting.instruments import AssetClass, Instrument
@@ -162,7 +163,6 @@ def test_api_request_model_serializes_result():
 
 
 def test_api_request_validation():
-    import pytest
     from pydantic import ValidationError
 
     with pytest.raises(ValidationError):
@@ -396,3 +396,35 @@ def test_service_attaches_point_in_time_index_benchmark():
     assert result.diagnostics["benchmark"]["symbol"] == "$SYNTHTR"
     summary = result.summary()
     assert "sharpe" in summary and "annualized_return" in summary
+
+
+def test_service_levered_book_keeps_2pct_free_cash_buffer():
+    from app.accounting.service import AccountingBacktestRequestData
+    from app.core.settings_store import EngineSettings
+
+    days = list(pd.bdate_range("2025-01-02", periods=6))
+
+    class FlatSource(FakeSource):
+        def load_bars_bulk(self, symbols, start, end):
+            return {s: _frame(self.days, [10.0] * len(self.days)) for s in symbols}
+
+    settings = EngineSettings(
+        base_currency="USD", aum=100_000.0, rebalance_frequency="daily",
+        max_gross_leverage=2.0, min_cash_pct=0.02, allow_margin=True, allow_revolver=True,
+        auto_repay_margin=False, cash_sweep_enabled=False, financing_spread=0.0,
+        auction_spread_bps=0.0, slippage_bps=0.0, impact_bps=0.0,
+        commission_per_share=0.0, min_commission=0.0, min_adv_dollars=0.0,
+        mer_annual=0.0,
+    )
+    req = AccountingBacktestRequestData.from_settings(
+        settings,
+        code='def on_rebalance(snapshot):\n    return {"AAA": 1.5}\n',
+        symbols=["AAA"], start=days[0].date(), end=days[-1].date(),
+    )
+    result = run_accounting_backtest(req, source=FlatSource(days))
+    exp = result.exposure.iloc[-1]
+    assert exp["margin_loan"] > 50_000
+    assert 0.0199 <= exp["free_cash"] / exp["nav"] <= 0.021
+    assert exp["gross_exposure"] > exp["nav"] * 1.4
+    assert any(e["event"] == "cash_buffer_topup" for e in result.events)
+    assert result.final_trial_balance["balanced"] is True

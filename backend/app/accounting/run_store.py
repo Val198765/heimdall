@@ -45,7 +45,7 @@ CREATE INDEX IF NOT EXISTS idx_holdings_run_date ON holdings(run_id, date);
 CREATE TABLE IF NOT EXISTS cash_history (
     run_id TEXT NOT NULL, date TEXT NOT NULL, currency TEXT NOT NULL,
     operating_cash REAL, parked_cash REAL, restricted_cash REAL, free_cash REAL,
-    fx_rate REAL, total_base REAL
+    fx_rate REAL, total_base REAL, futures_margin_cash REAL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_cash_run_date ON cash_history(run_id, date);
 CREATE TABLE IF NOT EXISTS events (
@@ -84,6 +84,10 @@ def _connect() -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(_SCHEMA)
+    # Lightweight migration for existing latest-run DBs created before per-contract margin.
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(cash_history)").fetchall()}
+    if "futures_margin_cash" not in cols:
+        conn.execute("ALTER TABLE cash_history ADD COLUMN futures_margin_cash REAL DEFAULT 0")
     return conn
 
 
@@ -162,13 +166,14 @@ def save_run(
             cash_hist = getattr(result, "cash_history", None)
             if isinstance(cash_hist, pd.DataFrame) and not cash_hist.empty:
                 conn.executemany(
-                    "INSERT INTO cash_history VALUES (?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO cash_history VALUES (?,?,?,?,?,?,?,?,?,?)",
                     [
                         (
                             run_id, str(r.get("date")), str(r.get("currency")),
                             float(r.get("operating_cash", 0.0)), float(r.get("parked_cash", 0.0)),
                             float(r.get("restricted_cash", 0.0)), float(r.get("free_cash", 0.0)),
                             float(r.get("fx_rate", 1.0)), float(r.get("total_base", 0.0)),
+                            float(r.get("futures_margin_cash", 0.0)),
                         )
                         for r in cash_hist.to_dict("records")
                     ],
@@ -304,23 +309,51 @@ def get_holdings(run_id: str, date_str: str | None = None) -> dict[str, Any]:
         cash = []
         for r in conn.execute(
             "SELECT currency, operating_cash, parked_cash, restricted_cash, free_cash, "
-            "fx_rate, total_base FROM cash_history WHERE run_id = ? AND date = ?",
+            "fx_rate, total_base, futures_margin_cash FROM cash_history "
+            "WHERE run_id = ? AND date = ?",
             (run_id, target),
         ).fetchall():
             c = dict(r)
             operating = float(c.get("operating_cash", 0.0))
             parked = float(c.get("parked_cash", 0.0))
             restricted = float(c.get("restricted_cash", 0.0))
-            # Clear definitions for UI/report:
-            # operating = full asset:cash balance (includes restricted short collateral)
-            # unrestricted_operating = operating - restricted
-            # total_cash = operating + parked (balance-sheet cash)
-            # free_cash = unrestricted_operating + parked (available before FX/margin)
-            c["total_cash"] = operating + parked
-            c["unrestricted_operating_cash"] = operating - restricted
-            c["free_cash"] = operating - restricted + parked
+            margin_cash = float(c.get("futures_margin_cash", 0.0) or 0.0)
+            # Ledger-backed definitions:
+            # operating = unrestricted asset:cash balance
+            # restricted = per-short asset:short_collateral subaccounts (ring-fenced)
+            # free_cash = operating + parked (available for trading/FX/margin)
+            # total_cash = operating + parked + restricted (cash & equivalents)
+            c["operating_cash"] = operating
+            c["unrestricted_operating_cash"] = operating
+            c["parked_cash"] = parked
+            c["restricted_cash"] = restricted
+            c["futures_margin_cash"] = margin_cash
+            c["free_cash"] = operating + parked
+            c["total_cash"] = operating + parked + restricted
             c["total_cash_base"] = float(c.get("total_base", 0.0))
             cash.append(c)
+        fx_by_ccy = {str(c["currency"]): float(c.get("fx_rate", 1.0) or 1.0) for c in cash}
+        subaccounts = []
+        for r in conn.execute(
+            "SELECT p.account, p.currency, SUM(p.amount) AS balance_local "
+            "FROM postings p JOIN ledger_entries e "
+            "ON e.run_id = p.run_id AND e.entry_id = p.entry_id "
+            "WHERE e.run_id = ? AND e.date <= ? AND "
+            "(p.account LIKE 'asset:short_collateral:%' OR p.account LIKE 'asset:futures_margin:%') "
+            "GROUP BY p.account, p.currency "
+            "HAVING ABS(SUM(p.amount)) > 1e-9 ORDER BY p.account",
+            (run_id, target),
+        ).fetchall():
+            account = str(r["account"])
+            ccy = str(r["currency"])
+            kind = "short_collateral" if account.startswith("asset:short_collateral:") else "futures_margin"
+            symbol = account.split(":", 2)[2] if account.count(":") >= 2 else account
+            bal = float(r["balance_local"])
+            subaccounts.append({
+                "kind": kind, "symbol": symbol, "account": account, "currency": ccy,
+                "balance_local": bal,
+                "balance_base": bal * fx_by_ccy.get(ccy, 1.0),
+            })
         run = conn.execute("SELECT result_json FROM runs WHERE run_id = ?", (run_id,)).fetchone()
         margin = {}
         if run is not None:
@@ -329,7 +362,10 @@ def get_holdings(run_id: str, date_str: str | None = None) -> dict[str, Any]:
                 if row.get("date") == target:
                     margin = row
                     break
-        return {"dates": all_dates, "date": target, "positions": positions, "cash": cash, "margin": margin}
+        return {
+            "dates": all_dates, "date": target, "positions": positions, "cash": cash,
+            "cash_subaccounts": subaccounts, "margin": margin,
+        }
     finally:
         conn.close()
 
@@ -459,9 +495,12 @@ def export_frames(run_id: str) -> dict[str, pd.DataFrame]:
             "SELECT * FROM cash_history WHERE run_id = ? ORDER BY date, currency", (run_id,)
         ).fetchall()])
         if not cash_df.empty:
-            cash_df["total_cash"] = cash_df["operating_cash"] + cash_df["parked_cash"]
-            cash_df["unrestricted_operating_cash"] = (
-                cash_df["operating_cash"] - cash_df["restricted_cash"]
+            if "futures_margin_cash" not in cash_df.columns:
+                cash_df["futures_margin_cash"] = 0.0
+            cash_df["unrestricted_operating_cash"] = cash_df["operating_cash"]
+            cash_df["free_cash"] = cash_df["operating_cash"] + cash_df["parked_cash"]
+            cash_df["total_cash"] = (
+                cash_df["operating_cash"] + cash_df["parked_cash"] + cash_df["restricted_cash"]
             )
             cash_df["total_cash_base"] = cash_df["total_base"]
         events_df = pd.DataFrame([json.loads(r["payload_json"]) for r in conn.execute(

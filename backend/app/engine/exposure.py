@@ -9,6 +9,8 @@ of this formula is exactly how `engine/share_accounting.py` silently diverged fr
 
 from __future__ import annotations
 
+from typing import Mapping
+
 
 def investable_fraction(min_cash_pct: float, max_gross_leverage: float) -> float:
     """The largest gross exposure (as a multiple of NAV) currently allowed.
@@ -42,3 +44,34 @@ def scale_to_investable_fraction(
     if gross <= cap or gross == 0:
         return 1.0
     return cap / gross
+
+
+def scale_target_weights(
+    weights: dict[str, float] | Mapping[str, float],
+    min_cash_pct: float,
+    max_gross_leverage: float | None,
+) -> dict[str, float]:
+    """Accounting/live target-weight scaling with an independent cash-buffer floor.
+
+    Unlevered strategies (gross <= 1.0) and caps <= 1.0 reserve ``min_cash_pct`` out of own
+    capital (gross capped at ``min(max_gross_leverage, 1 - min_cash_pct)``).  A genuinely
+    levered request (gross > 1.0 with ``max_gross_leverage > 1``) may use the full gross
+    leverage cap; the simulator borrows extra where needed to keep the free-cash floor intact.
+    """
+    out = {str(k): float(v) for k, v in weights.items()}
+    gross = sum(abs(v) for v in out.values())
+    if gross <= 0:
+        return out
+    cap = None if max_gross_leverage is None else max(0.0, float(max_gross_leverage))
+    if cap is None:
+        effective_cap = gross
+        if gross <= 1.0 + 1e-12 and min_cash_pct > 0:
+            effective_cap = min(gross, max(0.0, 1.0 - float(min_cash_pct)))
+    elif gross <= 1.0 + 1e-12 or cap <= 1.0 + 1e-12:
+        effective_cap = cap
+        if min_cash_pct > 0:
+            effective_cap = min(cap, max(0.0, 1.0 - float(min_cash_pct)))
+    else:
+        effective_cap = cap
+    scale = min(1.0, effective_cap / gross) if effective_cap > 0 else 0.0
+    return {k: v * scale for k, v in out.items()}

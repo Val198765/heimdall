@@ -1,3 +1,4 @@
+import pytest
 from app.live.rebalance import compute_rebalance_stats, generate_trade_list
 
 
@@ -201,3 +202,25 @@ def test_futures_contract_multiplier_sizes_contracts_and_notional():
     )
     assert stats.turnover_dollars == 500_000.0
     assert abs(stats.gross_exposure_after - 0.5) < 1e-9
+
+
+def test_live_levered_target_uses_full_leverage_cap_with_cash_floor():
+    # A genuinely levered target is not clipped to (1 - 2%) like an unlevered request; gross can
+    # reach max_gross_leverage while the accounting simulator borrows to keep the 2% cash floor.
+    trades = generate_trade_list(
+        target_weights={"AAA": 1.5, "BBB": -0.5},
+        current_positions={},
+        prices={"AAA": 100.0, "BBB": 100.0},
+        net_liquidation=10_000.0,
+        min_cash_pct=0.02,
+        max_gross_leverage=2.0,
+    )
+    by_symbol = {t.symbol: t for t in trades}
+    assert by_symbol["AAA"].target_qty == 150
+    assert by_symbol["BBB"].target_qty == -50
+    stats = compute_rebalance_stats(
+        trades, {"AAA": 1.5, "BBB": -0.5}, {}, {"AAA": 100.0, "BBB": 100.0}, 10_000.0,
+        min_cash_pct=0.02, max_gross_leverage=2.0,
+    )
+    assert stats.gross_exposure_after == pytest.approx(2.0)
+    assert stats.net_exposure_after == pytest.approx(1.0)

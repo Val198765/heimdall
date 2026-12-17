@@ -540,12 +540,12 @@ export function AccountingResultPanel({ result }: { result: AccountingResult | n
                       <thead>
                         <tr style={{ color: "var(--text-muted)" }}>
                           <th className="px-2 py-1 text-left">CCY</th>
-                          <th className="px-2 py-1 text-right" title="Total asset:cash balance, including restricted short collateral">Operating (total)</th>
-                          <th className="px-2 py-1 text-right" title="Ring-fenced short-sale collateral (short_collateral_ratio x short market value)">Restricted collateral</th>
-                          <th className="px-2 py-1 text-right" title="Operating cash minus restricted collateral">Unrestricted operating</th>
-                          <th className="px-2 py-1 text-right" title="Cash swept into asset:parked_cash earning policy rate minus spread; still liquid">Parked (swept)</th>
-                          <th className="px-2 py-1 text-right" title="Unrestricted operating cash + parked cash available for trading">Free / available</th>
-                          <th className="px-2 py-1 text-right" title="Operating cash + parked cash (balance-sheet cash including restricted collateral)">Total cash</th>
+                          <th className="px-2 py-1 text-right" title="Unrestricted asset:cash balance outside subaccounts">Operating</th>
+                          <th className="px-2 py-1 text-right" title="Per-short asset:short_collateral:<SYMBOL> subaccounts">Restricted collateral</th>
+                          <th className="px-2 py-1 text-right" title="asset:parked_cash swept cash earning policy rate minus spread">Parked (swept)</th>
+                          <th className="px-2 py-1 text-right" title="Per-contract asset:futures_margin:<SYMBOL> initial margin subaccounts">Futures margin</th>
+                          <th className="px-2 py-1 text-right" title="Operating + parked cash available for trading/FX/margin">Free / available</th>
+                          <th className="px-2 py-1 text-right" title="Operating + parked + restricted collateral (cash and equivalents; futures margin shown separately)">Total cash</th>
                           <th className="px-2 py-1 text-right" title="Total cash converted to base currency at the day's FX rate">Base value</th>
                         </tr>
                       </thead>
@@ -555,8 +555,8 @@ export function AccountingResultPanel({ result }: { result: AccountingResult | n
                             <td className="px-2 py-0.5">{c.currency}</td>
                             <td className="px-2 py-0.5 text-right">{fmtNum(c.operating_cash)}</td>
                             <td className="px-2 py-0.5 text-right" style={{ color: c.restricted_cash > 0 ? "var(--status-warning)" : undefined }}>{fmtNum(c.restricted_cash)}</td>
-                            <td className="px-2 py-0.5 text-right">{fmtNum(c.unrestricted_operating_cash)}</td>
                             <td className="px-2 py-0.5 text-right">{fmtNum(c.parked_cash)}</td>
+                            <td className="px-2 py-0.5 text-right">{fmtNum(c.futures_margin_cash ?? 0)}</td>
                             <td className="px-2 py-0.5 text-right">{fmtNum(c.free_cash)}</td>
                             <td className="px-2 py-0.5 text-right">{fmtNum(c.total_cash)}</td>
                             <td className="px-2 py-0.5 text-right">{fmtNum(c.total_cash_base)}</td>
@@ -565,15 +565,40 @@ export function AccountingResultPanel({ result }: { result: AccountingResult | n
                       </tbody>
                     </table>
                   </div>
+                  {(holdings?.cash_subaccounts ?? []).length > 0 && (
+                    <div className="mt-2 overflow-auto rounded border" style={{ borderColor: "var(--border)" }}>
+                      <table className="tabular w-full text-[11px]">
+                        <thead>
+                          <tr style={{ color: "var(--text-muted)" }}>
+                            <th className="px-2 py-1 text-left">Cash subaccount</th>
+                            <th className="px-2 py-1 text-left">Symbol</th>
+                            <th className="px-2 py-1 text-left">CCY</th>
+                            <th className="px-2 py-1 text-right">Balance (local)</th>
+                            <th className="px-2 py-1 text-right">Balance (base)</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {(holdings?.cash_subaccounts ?? []).map((sc) => (
+                            <tr key={sc.account} style={{ borderTop: "1px solid var(--border)" }}>
+                              <td className="px-2 py-0.5">{sc.kind === "short_collateral" ? "Short collateral" : "Futures margin"}</td>
+                              <td className="px-2 py-0.5">{sc.symbol}</td>
+                              <td className="px-2 py-0.5">{sc.currency}</td>
+                              <td className="px-2 py-0.5 text-right">{fmtNum(sc.balance_local)}</td>
+                              <td className="px-2 py-0.5 text-right">{fmtNum(sc.balance_base)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
                   <div className="mt-2 rounded border p-2 text-[10.5px] leading-relaxed" style={{ borderColor: "var(--border)", background: "var(--panel-raised)", color: "var(--text-muted)" }}>
                     <div className="panel-label mb-1">Cash definitions</div>
-                    <div><b style={{ color: "var(--text-secondary)" }}>Operating (total)</b> = full <code>asset:cash</code> balance, including the restricted collateral ring-fence.</div>
-                    <div><b style={{ color: "var(--text-secondary)" }}>Restricted collateral</b> = short-sale collateral (configured by <code>short_collateral_ratio</code>; default 102%) held against short positions; not spendable.</div>
-                    <div><b style={{ color: "var(--text-secondary)" }}>Unrestricted operating</b> = operating cash − restricted collateral.</div>
-                    <div><b style={{ color: "var(--text-secondary)" }}>Parked (swept)</b> = free cash swept daily into <code>asset:parked_cash</code>, earning policy rate − spread; still owned and liquid (disinvested first for trades/FX/margin).</div>
-                    <div><b style={{ color: "var(--text-secondary)" }}>Free / available</b> = unrestricted operating + parked cash; <b style={{ color: "var(--text-secondary)" }}>Total cash</b> = operating + parked (includes restricted collateral).</div>
-                  </div>
-                </div>
+                    <div><b style={{ color: "var(--text-secondary)" }}>Operating</b> = unrestricted <code>asset:cash</code> balance outside subaccounts.</div>
+                    <div><b style={{ color: "var(--text-secondary)" }}>Restricted collateral</b> = per-short ledger subaccounts (<code>asset:short_collateral:&lt;SYMBOL&gt;</code>) held at <code>short_collateral_ratio</code> (default 102%) x short market value, marked daily and funded automatically from cash/parked/revolver when shorts move against the book.</div>
+                    <div><b style={{ color: "var(--text-secondary)" }}>Parked (swept)</b> = <code>asset:parked_cash</code>, swept daily from free operating cash (unless disabled); liquid and disinvested first before borrowing/FX.</div>
+                    <div><b style={{ color: "var(--text-secondary)" }}>Futures margin</b> = per-contract ledger subaccounts (<code>asset:futures_margin:&lt;SYMBOL&gt;</code>) for initial margin, with old-to-new contract transfers on roll.</div>
+                    <div><b style={{ color: "var(--text-secondary)" }}>Free / available</b> = operating + parked; <b style={{ color: "var(--text-secondary)" }}>Total cash</b> = operating + parked + restricted collateral; futures margin is shown separately.</div>
+                  </div>                </div>
               </div>
             </>
           )}

@@ -1,7 +1,7 @@
 # Heimdall — Living Build Plan & Status
 
-**Last updated:** 2026-12-17 (after laptop restart recovery)
-**Current commit:** `b9cd924` on `dev` (synced with `origin/dev`)
+**Last updated:** 2026-12-17 (accounting subaccounts, 2% cash floor/leverage, performance and Docker verification)
+**Current commit:** `6b04293` on `dev` (latest pushed); current accounting/perf increment is in the working tree pending explicit user approval to commit/push
 **Purpose:** this is the single, frequently updated operating plan. Update the status snapshot,
 work queue and changelog here whenever a session ships, uncovers or re-prioritises work.
 `ROADMAP.md` is the historical archive; `FUTURE_IDEAS.md` / `ENGINE_ISSUES.md` hold deeper notes.
@@ -15,17 +15,17 @@ work queue and changelog here whenever a session ships, uncovers or re-prioritis
 | Docker-first runtime | ✅ Running | backend `:8000`, UI `:3000`, noVNC `:6080`, paper IB Gateway `:4002`; all healthy after restart |
 | Norgate Data Updater (NDU) | ✅ Connected | Windows host NDU at `:38889`; host auto-start supervisor at `:38890` |
 | IBKR paper account | ✅ Connected | `/api/live/account` connected (paper account), auto-login with current image; no 2FA needed |
-| Accounting engine | ✅ Authoritative | double-entry ledger, whole shares / integer futures, auction fills, ADV caps, FX/margin, shorts + 102% collateral, borrow fees, short dividends, cash parking, futures rolls, events |
+| Accounting engine | ✅ Authoritative | double-entry ledger, whole shares / integer futures, auction fills, ADV caps, FX/margin, per-short collateral subaccounts + 102% collateral, per-contract futures margin subaccounts + old→new roll transfers + excess-margin VM draw, borrow fees/dividends, cash parking, 2% independent free-cash floor backed by revolver/margin borrow, leverage >1x up to max_gross_leverage, futures rolls, events |
 | Strategy Console | ✅ Shipped | minimal code/universe/dates, saved strategy library (11 seeded examples), no run-history UI; defaults to point-in-time index universe + index benchmark (fixed tickers marked advanced); full ex-post stats table (Sharpe/Sortino/Calmar/Omega/drawdown/ulcer/VaR/CVaR/skew/kurtosis/etc.) + expanded benchmark comparison; result tabs Summary / Daily Holdings / Events / Ledger / Trades |
 | Portfolio Builder / Risk & Optimization | ✅ Shipped | ledger-backed sleeves, optimization and re-simulation; same cash/short/futures settings |
-| Exports | ✅ Shipped | CSV zip, Excel workbook, institutional PDF fact sheet (benchmark, monthly returns, charts, composition, cash definitions, costs, methodology, simulated disclaimer) |
+| Exports | ✅ Shipped | CSV zip, direct-xlsxwriter Excel workbook (fast), institutional 9-page PDF strategy review / board report (benchmark, monthly returns, charts, composition, cash/collateral operations, costs, methodology, risks, disclosures, simulated disclaimer) |
 | Index benchmark comparison | ✅ Shipped | `universe_index` runs attach Norgate index level series (e.g. `$SPTSX60TR.ca`) + ex-post IR/TE/alpha/beta/capture metrics; shown in UI and PDF |
 | Live paper trading | ✅ Core shipped / ⚠️ verify orders | unified accounting signal path, Settings/overrides, shorts, futures multipliers, MKT for futures/FX, symbol normalisation (`.ca`, share classes, dated futures), TSE routing; **no paper orders submitted yet** (previews only); read-only `GET /api/live/reconciliation` compares broker account/open orders with blotter |
-| Cash clarity | ✅ Shipped | API/UI/report define Operating (total), Restricted collateral, Unrestricted operating, Parked (swept), Free/available, Total cash, Base value |
+| Cash clarity | ✅ Shipped | API/UI/report define unrestricted Operating, per-short Restricted collateral, Parked (swept), per-contract Futures margin, Free/available, Total cash, Base value, plus per-subaccount ledger detail (`cash_subaccounts`) |
 | Strategies runtime sandbox | ✅ Fixed / ⚠️ bounded | guarded NumPy/Pandas internal imports; empty weights = 100% cash allowed; strategy timeout exists, no hard process kill for a hung call |
 | MCP / AI assistant | ✅ Accounting tools added | 6 read-only MCP tools now cover run accounting backtest, latest run, holdings, ledger, events and fact-sheet export; legacy research tools still exist for the old fast engine |
 | Scheduled EOD NAV snapshot | ✅ Shipped | `core/nav_snapshot.py` daemon thread captures a final weekday snapshot at 21:05 UTC (configurable via `HEIMDALL_NAV_SNAPSHOT_*`); dedupes per UTC day, safe under tests / broker errors |
-| Backend verification | ✅ 686 tests pass | `backend/.venv/Scripts/python.exe -m pytest -q`; ruff clean |
+| Backend verification | ✅ 696 tests pass | `backend/.venv/Scripts/python.exe -m pytest -q`; ruff clean |
 | Frontend verification | ✅ Clean | `npx tsc --noEmit`, `npm run lint`, `npm run build` |
 
 ### Startup after a reboot
@@ -93,6 +93,15 @@ cd frontend && npx tsc --noEmit -p tsconfig.json && npm run lint && npm run buil
   price/total-return series and current fundamentals — **no daily index constituent weights**.
   Index-level benchmark comparison is implemented; weighted index attribution needs another data
   source.
+- Current working tree (pending commit approval) — **Accounting subaccounts, independent cash floor/leverage, performance**
+  - Per-short collateral moved into ledger subaccounts `asset:short_collateral:<SYMBOL>` (daily mark-to-market, auto-funding, cover release, FX translation).
+  - Per-contract futures margin subaccounts `asset:futures_margin:<SYMBOL>` with explicit old→new `futures_margin_transfer` on roll; excess margin above maintenance is drawn for negative variation margin (`futures_margin_vm_draw`) before cash/parked/revolver; maintenance breach restores initial margin; margin earns no interest.
+  - Default `min_cash_pct = 2%` independent free-cash floor (Settings/service/API/live; existing saved settings missing the key inherit 2%); `allow_revolver` wired with `allow_margin`; leverage >1x within `max_gross_leverage` can borrow extra to keep the floor; shared `scale_target_weights` used by accounting and live rebalance sizing.
+  - Sequential auto-repay respects floor; cash sweep runs even at zero policy rate; cash history/API/UI/PDF updated to ledger-backed cash definitions and per-subaccount holdings detail.
+  - Performance: `_prepare_bars` lightweight rows (no per-row pandas Series), O(1) precomputed ADV lookup, direct xlsxwriter Excel export. Live host benchmark S&P/TSX Composite Equal Weight 3m: ~4.56s total / 1.68s engine (previously ~9.6s total / ~4.5-5.1s engine; data fetch still ~2.9s).
+  - Docker backend/frontend rebuilt and smoke-tested: S&P/TSX 60 long/short low-vol run (2.71s, 20 positions, 10 short-collateral subaccounts), PDF export HTTP 200 / 224KB, holdings cash fields/subaccounts correct; health/NDU/paper account/reconciliation green.
+  - Remaining known limitation: short-borrow payable accrues without a separate periodic paydown/settlement leg; cross-currency sweep is per-currency; no forced-liquidation engine; legacy Reg T research pages still use the old engine.
+
 - Current session (pending commit) — **Strategy ex-post + benchmark + agents' work**
   - Strategy Console ex-post metrics expanded in API/UI/PDF: Omega, VaR/CVaR, skewness/kurtosis,
     drawdown duration, ulcer index, positive-day rate, best/worst day; benchmark table expanded;
@@ -141,6 +150,14 @@ cd frontend && npx tsc --noEmit -p tsconfig.json && npm run lint && npm run buil
 - [ ] Decide whether to offer an **equal-weight PIT index composition approximation** in UI
       (clearly labelled as proxy, since Norgate has no historical weights).
 
+### P1 — Accounting/cash realism follow-ups (current increment)
+- [x] Per-short collateral ledger subaccounts, per-contract futures margin subaccounts, explicit roll margin transfer, excess-margin VM draw, no interest on margin.
+- [x] Independent 2% free-cash floor with leverage allowed to `max_gross_leverage`; revolver/margin borrowing gated by `allow_margin` + `allow_revolver`; auto-repay respects floor.
+- [x] Apply default 2% across Settings (including legacy saved settings missing the field), accounting service/API, live targets and MCP/accounting paths; shared accounting/live target scaling helper.
+- [x] API/UI/PDF cash definitions and per-subaccount holdings detail.
+- [x] Performance pass: lightweight bar rows, O(1) ADV lookup, direct xlsxwriter Excel export; verified on live S&P/TSX Composite data.
+- [ ] Optional next: short-borrow payable settlement/paydown, cross-currency treasury sweep, same-day sell-before-buy sequencing, maintenance-margin/forced-cover engine for equities.
+
 ### P2 — Robustness & realism backlog
 - [ ] **Hard process isolation for strategy code** (current mechanism bounds slow code between
       days but cannot forcibly kill a single hung `on_rebalance` call).
@@ -165,9 +182,9 @@ cd frontend && npx tsc --noEmit -p tsconfig.json && npm run lint && npm run buil
 
 ## 4. Definition of done for the next session
 
-- [ ] Stack restarted and health checks green (backend, frontend, NDU, paper Gateway).
-- [ ] Chosen P0/P1 items implemented with tests.
-- [ ] Backend suite passing + ruff clean; frontend tsc/eslint/build clean.
-- [ ] Live paper previews re-verified against Norgate live data and current paper account.
-- [ ] `docs/PLAN.md` status snapshot + work queue updated; `README`/relevant docs updated.
+- [x] Stack restarted/rebuilt and health checks green (backend, frontend, NDU, paper Gateway).
+- [x] Chosen accounting/cash/performance P1 items implemented with tests.
+- [x] Backend suite passing (696) + ruff clean; frontend tsc/eslint/build clean.
+- [x] Docker smoke tests re-verified (accounting short/collateral run, holdings cash fields, PDF export, live account/reconciliation).
+- [x] `docs/PLAN.md` status snapshot + work queue updated; `README`/`docs/ACCOUNTING.md`/`docs/API.md` updated.
 - [ ] Commit/push to `dev` only after explicit user approval per `AGENTS.md`.

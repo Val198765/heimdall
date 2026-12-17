@@ -29,6 +29,13 @@ CASH = "asset:cash"
 PARKED_CASH = "asset:parked_cash"
 SECURITIES = "asset:securities"
 SHORT_SECURITY = "liability:short_security"
+# Per-position / per-contract cash subaccounts (ledger-posted, not shadow memo balances).
+SHORT_COLLATERAL = "asset:short_collateral"
+SHORT_COLLATERAL_VALUATION = "asset:short_collateral_valuation"
+FUTURES_MARGIN = "asset:futures_margin"
+FUTURES_MARGIN_VALUATION = "asset:futures_margin_valuation"
+# Legacy aggregate accounts retained as constants for compatibility; the accounting engine now
+# posts per-contract futures margin into FUTURES_MARGIN:<SYMBOL>.
 MARGIN_DEPOSIT = "asset:margin_deposit"
 FX_VALUATION = "asset:fx_valuation"
 MARGIN_DEPOSIT_VALUATION = "asset:margin_deposit_valuation"

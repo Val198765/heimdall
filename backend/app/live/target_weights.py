@@ -117,7 +117,7 @@ class LiveTargetPortfolio:
     instruments: dict[str, Instrument] = field(default_factory=dict)
     signal_date: str = ""
     rebalance_frequency: str = "daily"
-    min_cash_pct: float = 0.0
+    min_cash_pct: float = 0.02
     max_gross_leverage: float = 1.0
     diagnostics: dict[str, Any] = field(default_factory=dict)
 

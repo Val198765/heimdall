@@ -114,6 +114,7 @@ class NorgateLiveSource:
             settings.norgate_api_url = api_url
         _apply_norgate_api_url_override()
         self._instrument_cache: dict[tuple[str, bool], Instrument] = {}
+        self._futures_contracts_cache: dict[str, list[str]] = {}
 
     # -- low-level helpers -----------------------------------------------------------------
     @staticmethod
@@ -376,6 +377,23 @@ class NorgateLiveSource:
                     done += 1
                     _emit(progress_cb, done, total, "Fetching instrument metadata")
         return out
+
+    # -- futures contract lists ------------------------------------------------------------
+    def list_futures_contracts(self, market: str) -> list[str]:
+        """List dated contract symbols for a Norgate futures market/session (in-memory cache)."""
+        key = market.strip().upper()
+        cached = self._futures_contracts_cache.get(key)
+        if cached is not None:
+            return list(cached)
+        import norgatedata
+
+        try:
+            with _translate_hard_exit(f"listing futures contracts for {key}"):
+                contracts = list(norgatedata.futures_market_session_contracts(key) or [])
+        except Exception:
+            contracts = []
+        self._futures_contracts_cache[key] = contracts
+        return list(contracts)
 
     # -- point-in-time index membership ----------------------------------------------------
     def load_index_membership(

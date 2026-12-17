@@ -1,0 +1,105 @@
+"""Run artifacts: daily holdings, ledger browsing, CSV/Excel/PDF exports."""
+
+from __future__ import annotations
+
+import io
+import zipfile
+from decimal import Decimal
+
+import pandas as pd
+from fastapi.testclient import TestClient
+
+from app.accounting import run_store
+from app.accounting.execution import ExecutionConfig
+from app.accounting.instruments import AssetClass, Instrument
+from app.accounting.simulator import AccountingBacktestEngine, SimulationConfig
+from app.api.accounting import _serialize_result
+from app.core.settings_store import EngineSettings
+
+
+def _make_result():
+    days = list(pd.bdate_range("2025-01-02", periods=4))
+    def bars(closes, divs=None):
+        return pd.DataFrame({
+            "open": closes, "high": closes, "low": closes, "close": closes,
+            "volume": [5_000_000.0] * len(days),
+            "dividend": divs or [0.0] * len(days),
+            "split_factor": [1.0] * len(days),
+        }, index=pd.DatetimeIndex(days))
+    inst = Instrument("AAA", AssetClass.EQUITY, "USD", tick_size=Decimal("0.01"))
+    cfg = SimulationConfig(
+        base_currency="USD", initial_capital=100_000, auto_repay_margin=False,
+        cash_sweep_enabled=True, short_collateral_ratio=1.02,
+        execution=ExecutionConfig(
+            auction_spread_bps=0, slippage_bps=0, impact_bps=0,
+            commission_per_share=0.0, min_commission=0.0, min_adv_dollars=0,
+        ),
+    )
+    res = AccountingBacktestEngine(cfg).run(
+        weights_by_signal={days[0]: {"AAA": 0.5}},
+        trading_days=days,
+        bars_by_symbol={"AAA": bars([10.0, 10.0, 10.5, 10.5], [0, 0.25, 0, 0])},
+        instruments={"AAA": inst},
+        policy_rates={"USD": pd.Series([0.05] * 4, index=days)},
+    )
+    return res, days
+
+
+def test_run_store_and_export_endpoints(client: TestClient, monkeypatch, tmp_path):
+    monkeypatch.setattr(run_store, "RUNS_DB_PATH", tmp_path / "runs.sqlite")
+    res, days = _make_result()
+    payload = _serialize_result(res)
+    run_id = run_store.save_run(
+        res, kind="backtest", name="Test Run", serialized=payload.model_dump(),
+        request={"symbols": ["AAA"]}, settings=EngineSettings().model_dump(),
+    )
+    assert run_id
+
+    runs = client.get("/api/accounting/runs")
+    assert runs.status_code == 200
+    assert runs.json()[0]["run_id"] == run_id
+    assert runs.json()[0]["ledger_balanced"] is True
+
+    detail = client.get(f"/api/accounting/runs/{run_id}")
+    assert detail.status_code == 200 and detail.json()["name"] == "Test Run"
+
+    holdings = client.get(f"/api/accounting/runs/{run_id}/holdings", params={"date": days[1].date().isoformat()})
+    body = holdings.json()
+    assert body["date"] == days[1].date().isoformat()
+    assert body["positions"][0]["symbol"] == "AAA"
+    assert body["positions"][0]["quantity"] == float(res.fills[0].quantity)
+    cash_ccy = {c["currency"]: c for c in body["cash"]}
+    assert cash_ccy["USD"]["parked_cash"] > 0
+
+    events = client.get(f"/api/accounting/runs/{run_id}/events").json()["events"]
+    assert any(e.get("event") == "dividend" for e in events)
+
+    ledger = client.get(f"/api/accounting/runs/{run_id}/ledger", params={"page_size": 200}).json()
+    assert ledger["total"] > 0
+    assert any("dividend" in e["description"].lower() for e in ledger["entries"])
+    assert all(abs(sum(p["base_amount"] for p in e["postings"])) < 0.01 for e in ledger["entries"])
+    accounts = ledger["accounts"]
+    assert any(a.startswith("asset:parked_cash") for a in accounts)
+
+    trades = client.get(f"/api/accounting/runs/{run_id}/trades").json()
+    assert len(trades["fills"]) == 1
+
+    csv_resp = client.get(f"/api/accounting/runs/{run_id}/export", params={"format": "csv"})
+    assert csv_resp.status_code == 200
+    zf = zipfile.ZipFile(io.BytesIO(csv_resp.content))
+    names = set(zf.namelist())
+    assert f"{run_id}_holdings.csv" in names
+    assert f"{run_id}_ledger.csv" in names
+    assert f"{run_id}_events.csv" in names
+    assert f"{run_id}_nav.csv" in names
+
+    xlsx_resp = client.get(f"/api/accounting/runs/{run_id}/export", params={"format": "excel"})
+    assert xlsx_resp.status_code == 200
+    import openpyxl
+    wb = openpyxl.load_workbook(io.BytesIO(xlsx_resp.content), read_only=True)
+    assert {"Summary", "NAV", "Daily Holdings", "Ledger"} <= set(wb.sheetnames)
+
+    pdf_resp = client.get(f"/api/accounting/runs/{run_id}/export", params={"format": "pdf"})
+    assert pdf_resp.status_code == 200
+    assert pdf_resp.content[:5] == b"%PDF-"
+    assert len(pdf_resp.content) > 2000

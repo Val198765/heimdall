@@ -47,6 +47,10 @@ class EngineSettings(BaseModel):
     fx_symbols: dict[str, str] = {}
     delisting_grace_sessions: int = 5
     delisting_haircut_bps: float = 1000.0
+    short_collateral_ratio: float = 1.02
+    cash_sweep_enabled: bool = True
+    futures_contract_offset: int = 0
+    futures_roll_days_before_expiry: int = 5
     norgate_max_workers: int = 12
     # Flat fallback annual rate used both for Sharpe/Sortino (risk-free rate) and as the
     # financing base rate (SOFR/T-bill proxy) -- the same synced historical short-rate series
@@ -169,4 +173,7 @@ def default_simulation_config(settings: EngineSettings):
         default_policy_rate=settings.default_policy_rate,
         delisting_grace_sessions=settings.delisting_grace_sessions,
         delisting_haircut_bps=settings.delisting_haircut_bps,
+        short_collateral_ratio=settings.short_collateral_ratio,
+        short_borrow_bps=settings.short_borrow_bps,
+        cash_sweep_enabled=settings.cash_sweep_enabled,
     )

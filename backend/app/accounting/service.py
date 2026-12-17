@@ -10,7 +10,9 @@ dividend, split, interest accrual and FX conversion flows through the double-ent
 
 from __future__ import annotations
 
+import calendar
 import inspect
+import re
 from bisect import bisect_right
 from dataclasses import dataclass, field
 from datetime import date, timedelta
@@ -182,6 +184,11 @@ class AccountingBacktestRequestData:
     auto_repay_margin: bool = True
     delisting_grace_sessions: int = 5
     delisting_haircut_bps: float = 1000.0
+    short_collateral_ratio: float = 1.02
+    short_borrow_bps: float = 30.0
+    cash_sweep_enabled: bool = True
+    futures_contract_offset: int = 0
+    futures_roll_days_before_expiry: int = 5
     max_gross_leverage: float | None = None
     min_cash_pct: float = 0.0
     applied_strategy_settings: dict[str, Any] = field(default_factory=dict)
@@ -238,6 +245,11 @@ class AccountingBacktestRequestData:
             auto_repay_margin=sim.auto_repay_margin,
             delisting_grace_sessions=sim.delisting_grace_sessions,
             delisting_haircut_bps=sim.delisting_haircut_bps,
+            short_collateral_ratio=effective.short_collateral_ratio,
+            short_borrow_bps=effective.short_borrow_bps,
+            cash_sweep_enabled=effective.cash_sweep_enabled,
+            futures_contract_offset=effective.futures_contract_offset,
+            futures_roll_days_before_expiry=effective.futures_roll_days_before_expiry,
             max_gross_leverage=effective.max_gross_leverage,
             min_cash_pct=effective.min_cash_pct,
             applied_strategy_settings=overrides.as_dict(),
@@ -274,6 +286,239 @@ def _emit(cb, done: int, total: int, phase: str) -> None:
             cb(int(done), int(total), phase)
         except Exception:
             pass
+
+
+_CONTRACT_FUT_RE = re.compile(r"^([A-Z0-9]+)-(\d{4})([FGHJKMNQUVXZ])$")
+_MONTH_CODES = {
+    "F": 1, "G": 2, "H": 3, "J": 4, "K": 5, "M": 6,
+    "N": 7, "Q": 8, "U": 9, "V": 10, "X": 11, "Z": 12,
+}
+
+
+def _contract_expiry(symbol: str, instrument) -> date | None:
+    """Best available expiry date for a Norgate futures contract: first-notice date if
+    available, otherwise the last calendar day of the contract month encoded in the symbol."""
+    if instrument is not None and getattr(instrument, "last_trade_date", None):
+        try:
+            val = instrument.last_trade_date
+            if isinstance(val, date):
+                return val
+            return date.fromisoformat(str(val)[:10])
+        except Exception:
+            pass
+    m = _CONTRACT_FUT_RE.match(symbol.strip().upper())
+    if not m:
+        return None
+    year = int(m.group(2))
+    month = _MONTH_CODES[m.group(3)]
+    # No first-notice date available (common for equity-index futures like ES): use the
+    # standard third-Friday-of-contract-month expiry convention as the proxy.
+    first_weekday = date(year, month, 1).weekday()  # Mon=0 .. Fri=4
+    first_friday = 1 + ((4 - first_weekday) % 7)
+    return date(year, month, first_friday + 14)
+
+
+def _expand_continuous_weights(
+    source,
+    weights_by_signal: Mapping[pd.Timestamp, Mapping[str, float]],
+    trading_days: list[pd.Timestamp],
+    raw_bars: dict[str, pd.DataFrame],
+    instruments: dict[str, Any],
+    *,
+    contract_offset: int,
+    roll_days_before_expiry: int,
+    start: date,
+    end: date,
+    progress_cb=None,
+) -> tuple[
+    dict[pd.Timestamp, dict[str, float]],
+    dict[str, pd.DataFrame],
+    dict[str, Any],
+    dict[pd.Timestamp, list[tuple[str, str]]],
+    dict[str, Any],
+]:
+    """Resolve continuous futures aliases (e.g. `&ES`) in strategy target weights to actual
+    dated contracts using roll configuration (`contract_offset`: 0=front, 1=next deferred, ...;
+    roll before expiry/first-notice by `roll_days_before_expiry` calendar days).  Returns
+    updated weights/bars/instruments, per-day roll events (old->new) and a diagnostic summary."""
+    aliases = sorted({
+        sym for weights in weights_by_signal.values() for sym in weights if sym.startswith("&")
+    })
+    if not aliases:
+        return (
+            {pd.Timestamp(k): dict(v) for k, v in weights_by_signal.items()},
+            raw_bars, instruments, {}, {},
+        )
+    days_sorted = sorted(pd.Timestamp(d) for d in trading_days)
+    next_day = {days_sorted[i]: days_sorted[i + 1] for i in range(len(days_sorted) - 1)}
+    weights_new: dict[pd.Timestamp, dict[str, float]] = {
+        pd.Timestamp(k): dict(v) for k, v in weights_by_signal.items()
+    }
+    raw_bars = dict(raw_bars)
+    instruments = dict(instruments)
+    roll_events: dict[pd.Timestamp, list[tuple[str, str]]] = {}
+    summary: dict[str, Any] = {}
+    offset = max(0, int(contract_offset))
+    days_before = max(0, int(roll_days_before_expiry))
+    start_floor = start - timedelta(days=120)
+    end_ceiling = end + timedelta(days=3 * 365)
+
+    for alias in aliases:
+        market = alias[1:].split("_")[0].upper()
+        list_fn = getattr(source, "list_futures_contracts", None)
+        contracts = list(list_fn(market)) if list_fn is not None else []
+        if not contracts:
+            raise ValueError(
+                f"Continuous futures alias {alias!r} needs a Norgate futures contract list for "
+                f"market {market!r}; none returned (check entitlement/symbol)."
+            )
+        def def_alias(done, total, phase, _a=alias):
+            _emit(progress_cb, done, total, f"{_a}: Resolving roll schedule — {phase}")
+        candidates = []
+        for c in contracts:
+            m = _CONTRACT_FUT_RE.match(c.strip().upper())
+            if not m:
+                continue
+            year = int(m.group(2))
+            month = _MONTH_CODES[m.group(3)]
+            exp = date(year, month, calendar.monthrange(year, month)[1])
+            if start_floor <= exp <= end_ceiling:
+                candidates.append(c)
+        if not candidates:
+            raise ValueError(f"No dated contracts found for continuous alias {alias!r} ({market})")
+        missing_meta = [c for c in candidates if c not in instruments]
+        meta = {}
+        if missing_meta:
+            try:
+                meta = _invoke_source(
+                    source.load_instruments_bulk, missing_meta, minimal=True,
+                    progress_cb=def_alias,
+                )
+            except TypeError:
+                meta = _invoke_source(source.load_instruments_bulk, missing_meta, progress_cb=def_alias)
+        contract_list = []
+        for c in candidates:
+            inst = instruments.get(c) or meta.get(c)
+            if inst is None:
+                continue
+            exp = _contract_expiry(c, inst)
+            if exp is None:
+                continue
+            contract_list.append((exp, c, inst))
+            instruments[c] = inst
+        if not contract_list:
+            raise ValueError(f"Could not load Norgate metadata for {market} futures contracts")
+        contract_list.sort(key=lambda item: (item[0], item[1]))
+
+        def eligible_on(day_ts: pd.Timestamp) -> list[tuple[date, str]]:
+            d = day_ts.date() if hasattr(day_ts, "date") else day_ts
+            eligible = [
+                (exp, sym) for exp, sym, _inst in contract_list
+                if (exp - timedelta(days=days_before)) > d and exp >= d
+            ]
+            eligible.sort(key=lambda item: (item[0], item[1]))
+            return eligible
+
+        # Stateful selection: the initial contract is the `contract_offset`-th nearest
+        # eligible contract (0 = front, 1 = next deferred, ... -> longer-dated preference).
+        # Stay in it until it enters its roll window, then move to the next eligible contract
+        # (which is again the nearest one from that point on).
+        sel_by_day: dict[pd.Timestamp, str | None] = {}
+        current_contract: str | None = None
+        for ts in days_sorted:
+            eligible = eligible_on(ts)
+            eligible_syms = [sym for _, sym in eligible]
+            if current_contract is not None and current_contract in eligible_syms:
+                sel_by_day[ts] = current_contract
+                continue
+            if not eligible:
+                sel_by_day[ts] = None
+                current_contract = None
+                continue
+            if current_contract is None:
+                pick = eligible[min(offset, len(eligible) - 1)][1]
+            else:
+                # Current contract entered its roll window (or disappeared): roll to the
+                # nearest eligible contract, not skip another deferred tenor.
+                pick = eligible[0][1]
+            sel_by_day[ts] = pick
+            current_contract = pick
+        selected_syms = sorted({s for s in sel_by_day.values() if s})
+        missing_inst = [s for s in selected_syms if s not in instruments]
+        if missing_inst:
+            more = _invoke_source(source.load_instruments_bulk, missing_inst, minimal=True, progress_cb=def_alias)
+            instruments.update(more)
+        missing_bars = [s for s in selected_syms if s not in raw_bars or raw_bars[s].empty]
+        if missing_bars:
+            fetched = _invoke_source(
+                source.load_bars_bulk, missing_bars, max(start - timedelta(days=10), start_floor),
+                end, progress_cb=def_alias,
+            )
+            for sym, df in fetched.items():
+                if df is not None and not df.empty:
+                    raw_bars[sym] = df
+
+        # Map alias target weights to the dated contract selected for the execution day.
+        for sig_ts, weights in list(weights_new.items()):
+            if alias not in weights:
+                continue
+            w = weights.pop(alias)
+            exec_ts = next_day.get(sig_ts, sig_ts)
+            contract = sel_by_day.get(exec_ts)
+            if contract is None and exec_ts not in sel_by_day:
+                eligible = eligible_on(exec_ts)
+                if eligible:
+                    contract = eligible[min(offset, len(eligible) - 1)][1]
+            if contract is not None:
+                weights[contract] = weights.get(contract, 0.0) + w
+
+        rolls = []
+        prev = None
+        for ts in days_sorted:
+            cur = sel_by_day.get(ts)
+            if prev is not None and cur is not None and cur != prev:
+                roll_events.setdefault(ts, []).append((prev, cur))
+                rolls.append({"date": ts.date().isoformat(), "from": prev, "to": cur})
+            prev = cur
+        summary[alias] = {
+            "market": market,
+            "contract_offset": offset,
+            "roll_days_before_expiry": days_before,
+            "contracts_used": selected_syms,
+            "rolls": rolls,
+        }
+        _emit(progress_cb, 1, 1, f"{alias}: Roll schedule resolved ({len(rolls)} roll(s))")
+    # Drop continuous aliases from target weights completely if they have no contract mapping.
+    for weights in weights_new.values():
+        for alias in list(weights):
+            if alias.startswith("&"):
+                weights.pop(alias, None)
+    return weights_new, raw_bars, instruments, roll_events, summary
+
+
+def _annotate_index_removals(result: SimulationResult, membership, index_name: str | None) -> None:
+    """Tag equity sells of names no longer in the point-in-time index as forced index exits."""
+    if not membership or not index_name:
+        return
+    ordered = sorted(membership)
+    ts_ordered = [pd.Timestamp(d) for d in ordered]
+    def member(symbol: str, day: date) -> bool:
+        pos = bisect_right(ts_ordered, pd.Timestamp(day).normalize()) - 1
+        if pos < 0:
+            return False
+        return symbol in membership[ordered[pos]]
+    for fill in result.fills:
+        if fill.asset_class != "equity" or fill.side.upper() != "SELL":
+            continue
+        if not member(fill.symbol, fill.date):
+            result.events.append({
+                "date": fill.date.isoformat() if hasattr(fill.date, "isoformat") else str(fill.date),
+                "event": "index_removal_exit",
+                "symbol": fill.symbol,
+                "quantity": float(fill.quantity),
+                "price": float(fill.fill_price),
+                "index": index_name,
+            })
 
 
 def _prepare_universe(
@@ -422,6 +667,9 @@ def _simulation_config(
     auto_repay_margin: bool,
     delisting_grace_sessions: int,
     delisting_haircut_bps: float,
+    short_collateral_ratio: float = 1.02,
+    short_borrow_bps: float = 30.0,
+    cash_sweep_enabled: bool = True,
 ) -> SimulationConfig:
     return SimulationConfig(
         base_currency=base_currency,
@@ -436,6 +684,9 @@ def _simulation_config(
         auto_repay_margin=auto_repay_margin,
         delisting_grace_sessions=delisting_grace_sessions,
         delisting_haircut_bps=delisting_haircut_bps,
+        short_collateral_ratio=short_collateral_ratio,
+        short_borrow_bps=short_borrow_bps,
+        cash_sweep_enabled=cash_sweep_enabled,
     )
 
 
@@ -484,10 +735,16 @@ def run_accounting_backtest(
             day: _scale_weights(w, request.max_gross_leverage, request.min_cash_pct)
             for day, w in weights_by_signal.items()
         }
+    weights_by_signal, raw_bars, instruments, roll_events, roll_summary = _expand_continuous_weights(
+        source, weights_by_signal, trading_days, prepared.raw_bars, prepared.instruments,
+        contract_offset=request.futures_contract_offset,
+        roll_days_before_expiry=request.futures_roll_days_before_expiry,
+        start=request.start, end=request.end, progress_cb=progress_cb,
+    )
     fx_rates, policy_rates, used_fx, used_rates = _load_fx_and_rates(
         source,
         base=base,
-        instruments=prepared.instruments,
+        instruments=instruments,
         start=request.start,
         end=request.end,
         fx_symbols=request.fx_symbols,
@@ -507,16 +764,20 @@ def run_accounting_backtest(
         auto_repay_margin=request.auto_repay_margin,
         delisting_grace_sessions=request.delisting_grace_sessions,
         delisting_haircut_bps=request.delisting_haircut_bps,
+        short_collateral_ratio=request.short_collateral_ratio,
+        short_borrow_bps=request.short_borrow_bps,
+        cash_sweep_enabled=request.cash_sweep_enabled,
     )
     result = AccountingBacktestEngine(sim_cfg).run(
         weights_by_signal=weights_by_signal,
         trading_days=trading_days,
-        bars_by_symbol=prepared.raw_bars,
-        instruments=InstrumentMaster(prepared.instruments),
+        bars_by_symbol=raw_bars,
+        instruments=InstrumentMaster(instruments),
         fx_rates=fx_rates,
         policy_rates=policy_rates,
         index_membership=membership_lookup_from_map(prepared.membership),
         progress_cb=progress_cb,
+        roll_events=roll_events,
     )
     if run_diag is not None:
         result.diagnostics["strategy_runner"] = {
@@ -532,6 +793,9 @@ def run_accounting_backtest(
     result.diagnostics["fx_symbols_used"] = used_fx
     if request.applied_strategy_settings:
         result.diagnostics["strategy_settings_overrides"] = request.applied_strategy_settings
+    if roll_summary:
+        result.diagnostics["futures_rolls"] = roll_summary
+    _annotate_index_removals(result, prepared.membership, request.universe_index)
     return result
 
 
@@ -569,6 +833,11 @@ class MultiSleeveRequestData:
     auto_repay_margin: bool = True
     delisting_grace_sessions: int = 5
     delisting_haircut_bps: float = 1000.0
+    short_collateral_ratio: float = 1.02
+    short_borrow_bps: float = 30.0
+    cash_sweep_enabled: bool = True
+    futures_contract_offset: int = 0
+    futures_roll_days_before_expiry: int = 5
     max_gross_leverage: float | None = None
     min_cash_pct: float = 0.0
     optimize_mode: str = "blend"  # blend | risk_aversion | target_te
@@ -642,6 +911,11 @@ class MultiSleeveRequestData:
             auto_repay_margin=sim.auto_repay_margin,
             delisting_grace_sessions=sim.delisting_grace_sessions,
             delisting_haircut_bps=sim.delisting_haircut_bps,
+            short_collateral_ratio=effective.short_collateral_ratio,
+            short_borrow_bps=effective.short_borrow_bps,
+            cash_sweep_enabled=effective.cash_sweep_enabled,
+            futures_contract_offset=effective.futures_contract_offset,
+            futures_roll_days_before_expiry=effective.futures_roll_days_before_expiry,
             max_gross_leverage=effective.max_gross_leverage,
             min_cash_pct=effective.min_cash_pct,
             optimize_mode=optimize_mode,
@@ -804,6 +1078,18 @@ def _run_sleeves_and_combine(
         auto_repay_margin=request.auto_repay_margin,
         delisting_grace_sessions=request.delisting_grace_sessions,
         delisting_haircut_bps=request.delisting_haircut_bps,
+        short_collateral_ratio=request.short_collateral_ratio,
+        short_borrow_bps=request.short_borrow_bps,
+        cash_sweep_enabled=request.cash_sweep_enabled,
+    )
+    # Resolve continuous futures aliases for the final blended weights (and note per-sleeve
+    # expansion happens before each standalone sleeve simulation in optimization).
+    combined_preview, days_preview = _combine_sleeves(sleeve_weights, allocations)
+    _, all_raw_bars, all_instruments, final_roll_events, final_roll_summary = _expand_continuous_weights(
+        source, combined_preview, days_preview, all_raw_bars, all_instruments,
+        contract_offset=request.futures_contract_offset,
+        roll_days_before_expiry=request.futures_roll_days_before_expiry,
+        start=request.start, end=request.end, progress_cb=progress_cb,
     )
     fx_rates, policy_rates, used_fx, used_rates = _load_fx_and_rates(
         source,
@@ -823,15 +1109,22 @@ def _run_sleeves_and_combine(
         for i, sleeve in enumerate(request.sleeves):
             prep_i = prepared_by_sleeve[i]
             combined_one, days = _combine_sleeves([sleeve_weights[i]], [1.0])
+            combined_one, sleeve_bars, sleeve_inst, sleeve_rolls, _ = _expand_continuous_weights(
+                source, combined_one, days, prep_i.raw_bars, prep_i.instruments,
+                contract_offset=request.futures_contract_offset,
+                roll_days_before_expiry=request.futures_roll_days_before_expiry,
+                start=request.start, end=request.end, progress_cb=None,
+            )
             res = AccountingBacktestEngine(sim_cfg).run(
                 weights_by_signal=combined_one,
                 trading_days=days,
-                bars_by_symbol=prep_i.raw_bars,
-                instruments=InstrumentMaster(prep_i.instruments),
+                bars_by_symbol=sleeve_bars,
+                instruments=InstrumentMaster(sleeve_inst),
                 fx_rates=fx_rates,
                 policy_rates=policy_rates,
                 index_membership=membership_lookup_from_map(prep_i.membership),
                 progress_cb=(lambda done, total, phase, _n=sleeve.name: _emit(progress_cb, done, total, f"Simulating sleeve {_n}")) if progress_cb else None,
+                roll_events=sleeve_rolls,
             )
             sleeve_results[sleeve.name] = res
             sleeve_returns[sleeve.name] = res.returns.dropna()
@@ -876,15 +1169,23 @@ def _run_sleeves_and_combine(
             day: _scale_weights(w, request.max_gross_leverage, request.min_cash_pct)
             for day, w in combined.items()
         }
+    combined, final_bars, final_instruments, final_roll_events, final_roll_summary = _expand_continuous_weights(
+        source, combined, days, all_raw_bars, all_instruments,
+        contract_offset=request.futures_contract_offset,
+        roll_days_before_expiry=request.futures_roll_days_before_expiry,
+        start=request.start, end=request.end,
+        progress_cb=(lambda done, total, phase: _emit(progress_cb, done, total, f"Futures roll schedule: {phase}")) if progress_cb else None,
+    )
     result = AccountingBacktestEngine(sim_cfg).run(
         weights_by_signal=combined,
         trading_days=days,
-        bars_by_symbol=all_raw_bars,
-        instruments=InstrumentMaster(all_instruments),
+        bars_by_symbol=final_bars,
+        instruments=InstrumentMaster(final_instruments),
         fx_rates=fx_rates,
         policy_rates=policy_rates,
         index_membership=membership_lookup_from_map(membership_for_execution),
         progress_cb=(lambda done, total, phase: _emit(progress_cb, done, total, "Simulating blended portfolio")) if progress_cb else None,
+        roll_events=final_roll_events,
     )
     meta = {
         "sleeves": [
@@ -902,6 +1203,10 @@ def _run_sleeves_and_combine(
     result.diagnostics["fx_symbols_used"] = used_fx
     if request.applied_sleeve_overrides:
         result.diagnostics["strategy_settings_overrides"] = request.applied_sleeve_overrides
+    if final_roll_summary:
+        result.diagnostics["futures_rolls"] = final_roll_summary
+    if membership_for_execution and all_universes_same_index:
+        _annotate_index_removals(result, membership_for_execution, membership_index_used)
     return result, meta
 
 

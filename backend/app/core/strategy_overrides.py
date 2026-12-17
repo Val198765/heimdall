@@ -61,6 +61,11 @@ _ALLOWED_FIELDS = {
     "delisting_grace_sessions",
     "delisting_haircut_bps",
     "norgate_max_workers",
+    "short_collateral_ratio",
+    "short_borrow_bps",
+    "cash_sweep_enabled",
+    "futures_contract_offset",
+    "futures_roll_days_before_expiry",
 }
 
 _ALIASES = {

@@ -34,6 +34,11 @@ type EngineSettings = {
   fx_symbols: Record<string, string>;
   delisting_grace_sessions: number;
   delisting_haircut_bps: number;
+  short_collateral_ratio: number;
+  short_borrow_bps: number;
+  cash_sweep_enabled: boolean;
+  futures_contract_offset: number;
+  futures_roll_days_before_expiry: number;
   norgate_max_workers: number;
   [key: string]: unknown;
 };
@@ -389,6 +394,30 @@ export default function SettingsPage() {
             <input type="checkbox" checked={settings.auto_repay_margin} onChange={(e) => update("auto_repay_margin", e.target.checked)} />
             Auto-repay margin from base cash
           </label>
+          <label className="flex items-end gap-2 pb-1 text-[12px]">
+            <input type="checkbox" checked={settings.cash_sweep_enabled} onChange={(e) => update("cash_sweep_enabled", e.target.checked)} />
+            Sweep free cash into parked cash
+          </label>
+          <Field label="Short collateral ratio (x)" hint="1.02 = 102% rule (proceeds + 2% own cash restricted)">
+            <input
+              className="input"
+              type="number"
+              step="0.01"
+              min="1"
+              value={settings.short_collateral_ratio}
+              onChange={(e) => num("short_collateral_ratio", e.target.value)}
+            />
+          </Field>
+          <Field label="Short borrow fee (bps / year)">
+            <input
+              className="input"
+              type="number"
+              step="1"
+              min="0"
+              value={settings.short_borrow_bps}
+              onChange={(e) => num("short_borrow_bps", e.target.value)}
+            />
+          </Field>
           <label className="col-span-2 block">
             <span className="panel-label mb-1 block">Policy rate symbols (currency:NORGATE_SYMBOL)</span>
             <input
@@ -407,6 +436,33 @@ export default function SettingsPage() {
               onChange={(e) => setFxSymbolsText(e.target.value)}
             />
           </label>
+        </div>
+      </section>
+
+      {/* Futures & roll config */}
+      <section className="panel p-3">
+        <div className="panel-label mb-2">Futures Contract Selection &amp; Roll Configuration</div>
+        <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+          <Field label="Contract offset (0 = front, 1 = next deferred…)" hint="Preferred maturity: higher values hold longer-dated contracts">
+            <input
+              className="input"
+              type="number"
+              min="0"
+              max="8"
+              value={settings.futures_contract_offset}
+              onChange={(e) => num("futures_contract_offset", e.target.value)}
+            />
+          </Field>
+          <Field label="Roll N days before expiry / first notice" hint="Calendar days; used when continuous &ES-style targets roll">
+            <input
+              className="input"
+              type="number"
+              min="0"
+              max="60"
+              value={settings.futures_roll_days_before_expiry}
+              onChange={(e) => num("futures_roll_days_before_expiry", e.target.value)}
+            />
+          </Field>
         </div>
       </section>
 

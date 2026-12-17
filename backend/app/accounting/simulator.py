@@ -43,7 +43,12 @@ from app.accounting.ledger import (
     CASH,
     CAPITAL,
     COMMISSION_EXPENSE,
+    DIVIDEND_EXPENSE,
     DIVIDEND_INCOME,
+    PARKED_CASH,
+    SHORT_BORROW_EXPENSE,
+    SHORT_BORROW_PAYABLE,
+    SHORT_SECURITY,
     FX_GAIN,
     FX_LOSS,
     FX_VALUATION,
@@ -94,6 +99,12 @@ class SimulationConfig:
     # Five sessions avoids liquidating names on a cross-market holiday or short halt.
     delisting_grace_sessions: int = 5
     delisting_haircut_bps: float = 1000.0
+    # Short equity collateral policy: 1.02 = 102% of short market value must be held as
+    # restricted collateral (sale proceeds + 2% own cash), never double-counted as free cash.
+    short_collateral_ratio: float = 1.02
+    short_borrow_bps: float = 30.0
+    cash_sweep_enabled: bool = True
+    capture_history: bool = True
 
     def __post_init__(self) -> None:
         self.base_currency = self.base_currency.upper()
@@ -109,6 +120,10 @@ class SimulationConfig:
             raise ValueError("delisting_grace_sessions must be >= 1")
         if self.delisting_haircut_bps < 0:
             raise ValueError("delisting_haircut_bps cannot be negative")
+        if self.short_collateral_ratio < 1.0:
+            raise ValueError("short_collateral_ratio must be >= 1.0")
+        if self.short_borrow_bps < 0:
+            raise ValueError("short_borrow_bps cannot be negative")
 
 
 @dataclass
@@ -116,7 +131,8 @@ class PositionState:
     symbol: str
     instrument: Instrument
     quantity: Decimal = Decimal("0")
-    carrying_base: Decimal = Decimal("0")  # equities: ledger carrying value in base currency
+    carrying_base: Decimal = Decimal("0")  # long equities: ledger carrying value in base currency
+    liability_base: Decimal = Decimal("0")  # short equities: liability carrying value in base currency
     last_price_local: Decimal | None = None
 
     @property
@@ -138,6 +154,8 @@ class SimulationResult:
     final_trial_balance: dict[str, Any]
     diagnostics: dict[str, Any]
     events: list[dict[str, Any]] = field(default_factory=list)
+    holdings_history: pd.DataFrame = field(default_factory=pd.DataFrame)
+    cash_history: pd.DataFrame = field(default_factory=pd.DataFrame)
 
     def summary(self) -> dict[str, Any]:
         return {
@@ -211,6 +229,7 @@ class AccountingBacktestEngine:
         policy_rates: Mapping[str, pd.Series] | None = None,
         index_membership: Any = None,
         progress_cb=None,
+        roll_events: Mapping[Any, Any] | None = None,
     ) -> SimulationResult:
         cfg = self.config
         monitor = ResourceMonitor("accounting_backtest")
@@ -225,6 +244,7 @@ class AccountingBacktestEngine:
         self._positions: dict[str, PositionState] = {}
         self._futures_prev: dict[str, tuple[Decimal, Decimal]] = {}
         self._margin_local: dict[str, Decimal] = {}
+        self._restricted_cash_local: dict[str, Decimal] = {}
         self._fills: list[Fill] = []
         self._rejected: list[RejectedOrder] = []
         self._residuals: list[OrderRequest] = []
@@ -233,6 +253,10 @@ class AccountingBacktestEngine:
         self._index_membership = index_membership
         self._fx_rates_raw = fx_rates or {}
         self._policy_rates_raw = policy_rates or {}
+        self._roll_events: dict[pd.Timestamp, list[tuple[str, str]]] = {}
+        for raw_day, pairs in (roll_events or {}).items():
+            ts_key = pd.Timestamp(raw_day).normalize()
+            self._roll_events.setdefault(ts_key, []).extend(list(pairs))
 
         days = self._normalise_days(trading_days)
         if not days:
@@ -255,6 +279,8 @@ class AccountingBacktestEngine:
         nav_rows: list[float] = []
         exposure_rows: list[dict[str, Any]] = []
         cash_rows: list[dict[str, float]] = []
+        holdings_history_rows: list[dict[str, Any]] = []
+        cash_history_rows: list[dict[str, Any]] = []
         adv_cache: dict[tuple[str, pd.Timestamp], AdvSnapshot] = {}
 
         for ts in days:
@@ -267,6 +293,10 @@ class AccountingBacktestEngine:
             with monitor.stage("mark_to_market"):
                 if execute_weights is not None:
                     self._mark_to_market(ts)
+                    self._sync_short_collateral(ts)
+                    self._mark_to_market(ts)
+            with monitor.stage("futures_roll"):
+                self._process_roll_events(ts, day_trades, fx_map)
             day_bars = _DayBars(self._bars_by_day, ts)
             adv_lookup = _AdvLookup(self._adv_metrics, ts, adv_cache)
 
@@ -336,16 +366,24 @@ class AccountingBacktestEngine:
                 self._apply_corporate_actions(ts, fx_map)
             with monitor.stage("futures_settlement"):
                 self._settle_futures(ts, day_trades, fx_map)
+            with monitor.stage("mark_to_market"):
+                self._mark_to_market(ts)
+                self._sync_short_collateral(ts)
+                self._mark_to_market(ts)
             with monitor.stage("cash_interest"):
                 self._accrue_interest(ts, fx_map)
                 self._charge_mer(ts, fx_map)
             with monitor.stage("mark_to_market"):
                 self._mark_to_market(ts)
+                self._sync_short_collateral(ts)
 
             nav = self._ledger.net_assets()
             nav_rows.append(float(nav))
             exposure_rows.append(self._exposure_row(ts, nav))
             cash_rows.append(self._cash_row(ts))
+            if cfg.capture_history:
+                holdings_history_rows.extend(self._holdings_history_rows(ts, nav))
+                cash_history_rows.extend(self._cash_history_rows(ts))
             if progress_cb is not None:
                 try:
                     progress_cb(len(nav_rows), len(days), "Simulating ledger")
@@ -372,6 +410,8 @@ class AccountingBacktestEngine:
                 "unrealized_gain": float(income.get(UNREALIZED_GAIN, Decimal("0"))),
                 "futures_mtm": float(income.get(FUTURES_MTM, Decimal("0"))),
                 "mer": float(income.get(MER_EXPENSE, Decimal("0"))),
+                "short_borrow_expense": float(income.get(SHORT_BORROW_EXPENSE, Decimal("0"))),
+                "dividend_expense": float(income.get(DIVIDEND_EXPENSE, Decimal("0"))),
             }
             trial = self._ledger.trial_balance()
             diagnostics = monitor.snapshot()
@@ -388,6 +428,8 @@ class AccountingBacktestEngine:
             final_trial_balance=trial,
             diagnostics=diagnostics,
             events=self._events,
+            holdings_history=pd.DataFrame(holdings_history_rows),
+            cash_history=pd.DataFrame(cash_history_rows),
         )
 
     # ----------------------------------------------------------------------------------
@@ -587,36 +629,63 @@ class AccountingBacktestEngine:
         self._events.append({"date": ts.date().isoformat(), "event": "margin_borrow",
                              "amount": float(amount)})
 
-    def _ensure_cash(self, ts: pd.Timestamp, currency: str, amount_local: Decimal) -> None:
-        """Make sure `currency` cash covers `amount_local`, borrowing/converting as configured."""
+    def _restricted(self, currency: str) -> Decimal:
+        return self._restricted_cash_local.get(currency, Decimal("0"))
+
+    def _free_cash(self, currency: str) -> Decimal:
+        return self._ledger.local_balance(CASH, currency) - self._restricted(currency)
+
+    def _disinvest_parked(self, ts: pd.Timestamp, currency: str, amount_local: Decimal) -> Decimal:
         if amount_local <= 0:
+            return Decimal("0")
+        parked = self._ledger.local_balance(PARKED_CASH, currency)
+        transfer = min(max(parked, Decimal("0")), amount_local)
+        if transfer > 0:
+            fx = self._fx(ts, currency)
+            self._post(
+                ts,
+                f"Disinvest parked cash {currency}",
+                [
+                    Posting.local(CASH, transfer, currency, fx),
+                    Posting.local(PARKED_CASH, -transfer, currency, fx),
+                ],
+                metadata={"event": "cash_sweep_disinvest", "currency": currency},
+            )
+        return transfer
+
+    def _ensure_base_liquidity(self, ts: pd.Timestamp, amount_base: Decimal) -> None:
+        if amount_base <= 0:
             return
-        available = self._ledger.local_balance(CASH, currency)
-        shortfall = amount_local - available
-        if shortfall <= 0:
+        free = self._free_cash(self._base)
+        if free >= amount_base:
+            return
+        need = amount_base - free
+        need -= self._disinvest_parked(ts, self._base, need)
+        if need > 0:
+            if not self.config.allow_margin:
+                raise InsufficientCashError(
+                    f"insufficient {self._base} cash: need {amount_base}, free {free}"
+                )
+            self._borrow_base(ts, need)
+
+    def _add_cash(self, ts: pd.Timestamp, currency: str, amount_local: Decimal) -> None:
+        """Raise local cash externally (conversion from base or base-currency borrowing)."""
+        if amount_local <= 0:
             return
         if currency == self._base:
             if not self.config.allow_margin:
                 raise InsufficientCashError(
-                    f"insufficient {currency} cash: need {amount_local}, have {available}"
+                    f"insufficient {currency} cash: need {amount_local}"
                 )
-            self._borrow_base(ts, shortfall)
+            self._borrow_base(ts, amount_local)
             return
         fx = self._fx(ts, currency)
-        base_paid = shortfall * fx * (_ONE + d(self.config.fx_spread_bps) / d("10000"))
-        base_available = self._ledger.local_balance(CASH, self._base)
-        if base_available < base_paid:
-            need = base_paid - base_available
-            if not self.config.allow_margin:
-                raise InsufficientCashError(
-                    f"insufficient {self._base} cash for FX conversion: need {base_paid}, "
-                    f"have {base_available}"
-                )
-            self._borrow_base(ts, need)
-        base_to = shortfall * fx
+        base_paid = amount_local * fx * (_ONE + d(self.config.fx_spread_bps) / d("10000"))
+        self._ensure_base_liquidity(ts, base_paid)
+        base_to = amount_local * fx
         loss = base_paid - base_to
         postings = [
-            Posting.local(CASH, shortfall, currency, fx),
+            Posting.local(CASH, amount_local, currency, fx),
             Posting.local(CASH, -base_paid, self._base, _ONE),
         ]
         if loss > 0:
@@ -628,7 +697,57 @@ class AccountingBacktestEngine:
             metadata={"event": "fx_conversion", "from": self._base, "to": currency},
         )
         self._events.append({"date": ts.date().isoformat(), "event": "fx_conversion",
-                             "from": self._base, "to": currency, "local_amount": float(shortfall)})
+                             "from": self._base, "to": currency,
+                             "local_amount": float(amount_local)})
+
+    def _ensure_cash(self, ts: pd.Timestamp, currency: str, amount_local: Decimal) -> None:
+        """Ensure *free* (unrestricted) `currency` cash covers `amount_local`."""
+        if amount_local <= 0:
+            return
+        shortfall = amount_local - self._free_cash(currency)
+        if shortfall <= 0:
+            return
+        shortfall -= self._disinvest_parked(ts, currency, shortfall)
+        if shortfall > 0:
+            self._add_cash(ts, currency, shortfall)
+
+    def _required_short_collateral_local(self, pos: PositionState) -> Decimal:
+        if pos.is_future or pos.quantity >= 0 or pos.last_price_local is None:
+            return Decimal("0")
+        return abs(pos.quantity) * pos.last_price_local * d(self.config.short_collateral_ratio)
+
+    def _sync_short_collateral(self, ts: pd.Timestamp) -> None:
+        """Keep restricted cash equal to `short_collateral_ratio` x short market value per
+        currency.  Collateral is carved out of CASH (never counted as free cash twice); any
+        shortfall is funded by parked cash disinvestment, FX conversion or margin borrowing."""
+        required: dict[str, Decimal] = {}
+        for pos in self._positions.values():
+            req = self._required_short_collateral_local(pos)
+            if req > 0:
+                ccy = pos.instrument.currency
+                required[ccy] = required.get(ccy, Decimal("0")) + req
+        for ccy in set(self._restricted_cash_local) | set(required):
+            target = required.get(ccy, Decimal("0"))
+            if target <= 0:
+                self._restricted_cash_local.pop(ccy, None)
+                continue
+            balance = self._ledger.local_balance(CASH, ccy)
+            if balance < target:
+                deficit = target - balance
+                deficit -= self._disinvest_parked(ts, ccy, deficit)
+                if deficit > 0:
+                    self._add_cash(ts, ccy, deficit)
+            self._restricted_cash_local[ccy] = target
+
+    def _release_short_collateral(self, currency: str, amount_local: Decimal) -> None:
+        if amount_local <= 0:
+            return
+        current = self._restricted_cash_local.get(currency, Decimal("0"))
+        remaining = current - amount_local
+        if remaining <= _TOL:
+            self._restricted_cash_local.pop(currency, None)
+        else:
+            self._restricted_cash_local[currency] = remaining
 
     # ----------------------------------------------------------------------------------
     # trade application
@@ -643,50 +762,78 @@ class AccountingBacktestEngine:
             return self._apply_futures_fill(ts, fill, inst, fx)
         return self._apply_equity_fill(ts, fill, inst, fx)
 
+    def _equity_fill_price(self, fill: Fill) -> Decimal:
+        return fill.fill_price
+
     def _apply_equity_fill(
         self, ts: pd.Timestamp, fill: Fill, inst: Instrument, fx: Decimal
     ) -> list[tuple[str, Decimal, Decimal]]:
-        account = f"{SECURITIES}:{fill.symbol}"
+        """Apply an equity fill, splitting position flips into close/open legs."""
+        side = fill.side.upper()
+        qty = fill.quantity
         commission = fill.commission_local
-        notional = fill.notional_local
-        if fill.side == "BUY":
-            total_local = notional + commission
-            self._ensure_cash(ts, inst.currency, total_local)
-            self._post(
-                ts,
-                f"Buy {fill.quantity} {fill.symbol} @ {fill.fill_price}",
-                [
-                    Posting.base(account, notional * fx, self._base),
-                    Posting.local(COMMISSION_EXPENSE, commission, inst.currency, fx),
-                    Posting.local(CASH, -(total_local), inst.currency, fx),
-                ],
-                reference=f"fill:{fill.symbol}:{ts.date().isoformat()}:BUY",
-                metadata={"symbol": fill.symbol, "side": "BUY"},
-            )
-            pos = self._positions.get(fill.symbol)
-            if pos is None:
-                pos = PositionState(fill.symbol, inst)
-                self._positions[fill.symbol] = pos
-            pos.quantity += fill.quantity
-            pos.carrying_base += notional * fx
-            pos.last_price_local = fill.fill_price
-            return []
-        # SELL (long-only)
+        price = fill.fill_price
         pos = self._positions.get(fill.symbol)
-        if pos is None or pos.quantity < fill.quantity - _TOL:
-            raise RuntimeError(
-                f"cannot sell {fill.quantity} {fill.symbol}: position is "
-                f"{pos.quantity if pos else 0}"
-            )
-        carrying_removed = pos.carrying_base * (fill.quantity / pos.quantity)
-        proceeds_local = notional - commission
-        gross_base = notional * fx
-        commission_base = commission * fx
-        proceeds_base = proceeds_local * fx
-        realized_plug = carrying_removed - gross_base
+        current = pos.quantity if pos is not None else Decimal("0")
+
+        if side == "SELL":
+            if current > 0:
+                close_q = qty if qty <= current else current
+                comm_part = commission * close_q / qty
+                self._close_long(ts, fill, inst, fx, close_q, comm_part, price)
+                remainder = qty - close_q
+                if remainder > _TOL:
+                    self._open_short(ts, fill, inst, fx, remainder, commission - comm_part, price)
+            else:
+                self._open_short(ts, fill, inst, fx, qty, commission, price)
+        else:  # BUY
+            if current < 0:
+                cover_q = qty if qty <= abs(current) else abs(current)
+                comm_part = commission * cover_q / qty
+                self._cover_short(ts, fill, inst, fx, cover_q, comm_part, price)
+                remainder = qty - cover_q
+                if remainder > _TOL:
+                    self._open_long(ts, fill, inst, fx, remainder, commission - comm_part, price)
+            else:
+                self._open_long(ts, fill, inst, fx, qty, commission, price)
+        return []
+
+    def _open_long(self, ts, fill, inst, fx, qty, commission, price):
+        notional = qty * price
+        total = notional + commission
+        self._ensure_cash(ts, inst.currency, total)
+        account = f"{SECURITIES}:{fill.symbol}"
         self._post(
             ts,
-            f"Sell {fill.quantity} {fill.symbol} @ {fill.fill_price}",
+            f"Buy {qty} {fill.symbol} @ {price}",
+            [
+                Posting.base(account, notional * fx, self._base),
+                Posting.local(COMMISSION_EXPENSE, commission, inst.currency, fx),
+                Posting.local(CASH, -total, inst.currency, fx),
+            ],
+            reference=f"fill:{fill.symbol}:{ts.date().isoformat()}:BUY",
+            metadata={"symbol": fill.symbol, "side": "BUY"},
+        )
+        pos = self._positions.get(fill.symbol)
+        if pos is None:
+            pos = PositionState(fill.symbol, inst)
+            self._positions[fill.symbol] = pos
+        pos.quantity += qty
+        pos.carrying_base += notional * fx
+        pos.last_price_local = price
+
+    def _close_long(self, ts, fill, inst, fx, qty, commission, price):
+        pos = self._positions.get(fill.symbol)
+        if pos is None or pos.quantity < qty - _TOL:
+            raise RuntimeError(f"cannot sell {qty} {fill.symbol}: position is {pos.quantity if pos else 0}")
+        notional = qty * price
+        carrying_removed = pos.carrying_base * (qty / pos.quantity)
+        proceeds_local = notional - commission
+        realized_plug = carrying_removed - notional * fx
+        account = f"{SECURITIES}:{fill.symbol}"
+        self._post(
+            ts,
+            f"Sell {qty} {fill.symbol} @ {price}",
             [
                 Posting.local(CASH, proceeds_local, inst.currency, fx),
                 Posting.local(COMMISSION_EXPENSE, commission, inst.currency, fx),
@@ -696,13 +843,143 @@ class AccountingBacktestEngine:
             reference=f"fill:{fill.symbol}:{ts.date().isoformat()}:SELL",
             metadata={"symbol": fill.symbol, "side": "SELL"},
         )
-        # sanity: proceeds_base + commission_base - carrying_removed + realized_plug == 0
-        assert abs(proceeds_base + commission_base - carrying_removed + realized_plug) <= _TOL
-        pos.quantity -= fill.quantity
+        pos.quantity -= qty
         pos.carrying_base -= carrying_removed
         if abs(pos.quantity) <= _TOL:
             self._positions.pop(fill.symbol, None)
-        return []
+
+    def _open_short(self, ts, fill, inst, fx, qty, commission, price):
+        notional = qty * price
+        liability = notional * fx
+        account = f"{SHORT_SECURITY}:{fill.symbol}"
+        self._post(
+            ts,
+            f"Short sell {qty} {fill.symbol} @ {price}",
+            [
+                Posting.local(CASH, notional, inst.currency, fx),
+                Posting.base(account, -liability, self._base),
+                Posting.local(COMMISSION_EXPENSE, commission, inst.currency, fx),
+                Posting.local(CASH, -commission, inst.currency, fx),
+            ],
+            reference=f"fill:{fill.symbol}:{ts.date().isoformat()}:SHORT",
+            metadata={"symbol": fill.symbol, "side": "SELL", "position_effect": "open_short"},
+        )
+        pos = self._positions.get(fill.symbol)
+        if pos is None:
+            pos = PositionState(fill.symbol, inst)
+            self._positions[fill.symbol] = pos
+        pos.quantity -= qty
+        pos.liability_base += liability
+        pos.last_price_local = price
+        self._sync_short_collateral(ts)
+        self._events.append({
+            "date": ts.date().isoformat(), "event": "short_sale", "symbol": fill.symbol,
+            "quantity": float(qty), "price": float(price),
+            "collateral_required_local": float(qty * price * d(self.config.short_collateral_ratio)),
+        })
+
+    def _cover_short(self, ts, fill, inst, fx, qty, commission, price):
+        pos = self._positions.get(fill.symbol)
+        if pos is None or pos.quantity > -qty + _TOL:
+            raise RuntimeError(f"cannot cover {qty} {fill.symbol}: position is {pos.quantity if pos else 0}")
+        abs_qty = abs(pos.quantity)
+        notional = qty * price
+        liability_removed = pos.liability_base * (qty / abs_qty)
+        released = self._required_short_collateral_local(pos) * (qty / abs_qty)
+        self._release_short_collateral(inst.currency, released)
+        total = notional + commission
+        self._ensure_cash(ts, inst.currency, total)
+        account = f"{SHORT_SECURITY}:{fill.symbol}"
+        realized_plug = notional * fx - liability_removed
+        self._post(
+            ts,
+            f"Cover short {qty} {fill.symbol} @ {price}",
+            [
+                Posting.base(account, liability_removed, self._base),
+                Posting.local(COMMISSION_EXPENSE, commission, inst.currency, fx),
+                Posting.local(CASH, -total, inst.currency, fx),
+                Posting.base(REALIZED_GAIN, realized_plug, self._base),
+            ],
+            reference=f"fill:{fill.symbol}:{ts.date().isoformat()}:COVER",
+            metadata={"symbol": fill.symbol, "side": "BUY", "position_effect": "cover_short"},
+        )
+        pos.quantity += qty
+        pos.liability_base -= liability_removed
+        if abs(pos.quantity) <= _TOL:
+            self._positions.pop(fill.symbol, None)
+        self._sync_short_collateral(ts)
+        self._events.append({
+            "date": ts.date().isoformat(), "event": "short_cover", "symbol": fill.symbol,
+            "quantity": float(qty), "price": float(price),
+        })
+
+    def _process_roll_events(self, ts: pd.Timestamp, day_trades: list, fx_map: Mapping[str, Decimal]) -> None:
+        """Roll dated futures positions at today's close proxy: close old contract, open the new
+        contract for the same signed contract count, paying two auction spreads + commissions."""
+        from decimal import ROUND_CEILING, ROUND_FLOOR
+
+        for old_sym, new_sym in self._roll_events.get(ts, []):
+            pos = self._positions.get(old_sym)
+            if pos is None or abs(pos.quantity) <= _TOL or not pos.is_future:
+                continue
+            old_bar = self._bar(old_sym, ts)
+            new_bar = self._bar(new_sym, ts)
+            if old_bar is None or new_bar is None:
+                self._events.append({
+                    "date": ts.date().isoformat(), "event": "futures_roll_skipped",
+                    "from": old_sym, "to": new_sym, "reason": "missing_contract_bar",
+                })
+                continue
+            old_inst = self._master.get(old_sym)
+            new_inst = self._master.get(new_sym)
+            signed_qty = pos.quantity
+            qty = abs(signed_qty)
+            cfg = self.config.execution
+            total_bps = d(cfg.auction_spread_bps + cfg.slippage_bps)
+
+            def make_roll_fill(sym, inst, side, close_px, reason):
+                sign = Decimal("1") if side == "BUY" else Decimal("-1")
+                raw_px = close_px * (_ONE + sign * total_bps / Decimal("10000"))
+                tick = inst.tick_size if inst.tick_size > 0 else d("0.01")
+                rounding = ROUND_CEILING if side == "BUY" else ROUND_FLOOR
+                px = (raw_px / tick).to_integral_value(rounding=rounding) * tick
+                if px <= 0:
+                    px = close_px
+                comm = qty * d(cfg.futures_commission_per_contract)
+                if cfg.commission_bps:
+                    comm += qty * px * inst.point_value * d(cfg.commission_bps) / Decimal("10000")
+                return Fill(
+                    symbol=sym, side=side, quantity=qty, date=ts.date(),
+                    close_price=close_px, fill_price=px,
+                    notional_local=qty * px * inst.point_value, commission_local=comm,
+                    currency=inst.currency, participation=Decimal("0"), total_bps=total_bps,
+                    asset_class="future", order_reason=reason, multiplier=inst.point_value,
+                )
+
+            old_close = d(float(old_bar["close"]))
+            new_close = d(float(new_bar["close"]))
+            close_side = "SELL" if signed_qty > 0 else "BUY"
+            open_side = "BUY" if signed_qty > 0 else "SELL"
+            close_fill = make_roll_fill(old_sym, old_inst, close_side, old_close, "futures_roll_close")
+            open_fill = make_roll_fill(new_sym, new_inst, open_side, new_close, "futures_roll_open")
+            self._fills.append(close_fill)
+            day_trades.extend(self._apply_fill(ts, close_fill, fx_map))
+            self._fills.append(open_fill)
+            day_trades.extend(self._apply_fill(ts, open_fill, fx_map))
+            roll_spread_cost_local = (
+                abs(close_fill.fill_price - old_close) * qty * old_inst.point_value
+                + abs(open_fill.fill_price - new_close) * qty * new_inst.point_value
+            )
+            self._events.append({
+                "date": ts.date().isoformat(), "event": "futures_roll",
+                "from": old_sym, "to": new_sym, "contracts": float(qty),
+                "side": "long" if signed_qty > 0 else "short",
+                "old_close": float(old_close), "new_close": float(new_close),
+                "old_fill": float(close_fill.fill_price), "new_fill": float(open_fill.fill_price),
+                "commission_local": float(close_fill.commission_local + open_fill.commission_local),
+                "roll_spread_cost_local": float(roll_spread_cost_local),
+                "currency": old_inst.currency,
+            })
 
     def _apply_futures_fill(
         self, ts: pd.Timestamp, fill: Fill, inst: Instrument, fx: Decimal
@@ -781,21 +1058,23 @@ class AccountingBacktestEngine:
                 continue
             inst = pos.instrument
             fx = self._fx(ts, inst.currency)
+            from decimal import ROUND_CEILING, ROUND_FLOOR
+
             last_price = pos.last_price_local
             haircut = d(cfg.delisting_haircut_bps) / d("10000")
-            fill_price = last_price * (_ONE - haircut)
-            # Round the liquidation price down to a sensible cent/tick.
+            is_short = pos.quantity < 0
+            raw_fill = last_price * (_ONE + haircut) if is_short else last_price * (_ONE - haircut)
             tick = inst.tick_size if inst.tick_size > 0 else d("0.01")
-            from decimal import ROUND_FLOOR
-
-            fill_price = (fill_price / tick).to_integral_value(rounding=ROUND_FLOOR) * tick
+            rounding = ROUND_CEILING if is_short else ROUND_FLOOR
+            fill_price = (raw_fill / tick).to_integral_value(rounding=rounding) * tick
             if fill_price <= 0:
                 fill_price = last_price
-            notional = pos.quantity * fill_price
+            qty = abs(pos.quantity)
+            notional = qty * fill_price
             fill = Fill(
                 symbol=sym,
-                side="SELL",
-                quantity=pos.quantity,
+                side="BUY" if is_short else "SELL",
+                quantity=qty,
                 date=ts.date(),
                 close_price=last_price,
                 fill_price=fill_price,
@@ -815,7 +1094,8 @@ class AccountingBacktestEngine:
                     "date": ts.date().isoformat(),
                     "event": "delisting_liquidation",
                     "symbol": sym,
-                    "quantity": float(pos.quantity),
+                    "quantity": float(qty),
+                    "side": fill.side,
                     "last_price": float(last_price),
                     "liquidation_price": float(fill_price),
                     "haircut_bps": float(cfg.delisting_haircut_bps),
@@ -831,8 +1111,10 @@ class AccountingBacktestEngine:
             if bar is None:
                 continue
             div = float(bar.get("dividend", 0.0) or 0.0)
-            if div > 0 and pos.quantity > 0:
-                fx = self._fx(ts, pos.instrument.currency)
+            if div <= 0:
+                continue
+            fx = self._fx(ts, pos.instrument.currency)
+            if pos.quantity > 0:
                 div_local = pos.quantity * d(div)
                 self._post(
                     ts,
@@ -843,6 +1125,29 @@ class AccountingBacktestEngine:
                     ],
                     metadata={"symbol": sym, "event": "dividend"},
                 )
+                self._events.append({
+                    "date": ts.date().isoformat(), "event": "dividend", "symbol": sym,
+                    "amount_per_share": div, "quantity": float(pos.quantity),
+                    "cash_local": float(div_local), "currency": pos.instrument.currency,
+                })
+            elif pos.quantity < 0:
+                # Short seller owes the dividend to the stock lender.
+                div_local = abs(pos.quantity) * d(div)
+                self._ensure_cash(ts, pos.instrument.currency, div_local)
+                self._post(
+                    ts,
+                    f"Dividend paid on short {sym} {div}/share",
+                    [
+                        Posting.local(DIVIDEND_EXPENSE, div_local, pos.instrument.currency, fx),
+                        Posting.local(CASH, -div_local, pos.instrument.currency, fx),
+                    ],
+                    metadata={"symbol": sym, "event": "short_dividend_paid"},
+                )
+                self._events.append({
+                    "date": ts.date().isoformat(), "event": "short_dividend_paid", "symbol": sym,
+                    "amount_per_share": div, "quantity": float(abs(pos.quantity)),
+                    "cash_local": float(div_local), "currency": pos.instrument.currency,
+                })
 
     def _settle_futures(
         self,
@@ -950,8 +1255,47 @@ class AccountingBacktestEngine:
     def _accrue_interest(self, ts: pd.Timestamp, fx_map: Mapping[str, Decimal]) -> None:
         cfg = self.config
         day_count = d(cfg.interest_day_count)
-        cash_local = self._ledger.account_local_balances(CASH)
-        for ccy, balance in cash_local.items():
+        # 1. Auto-repay margin loan from base operating/parked cash, respecting restrictions.
+        if cfg.auto_repay_margin:
+            loan = -self._ledger.base_balance(MARGIN_LOAN)
+            if loan > 0:
+                base_parked = self._ledger.local_balance(PARKED_CASH, self._base)
+                if base_parked > 0:
+                    self._disinvest_parked(ts, self._base, min(loan, base_parked))
+                free_base = self._free_cash(self._base)
+                if free_base > 0:
+                    repay = min(loan, free_base)
+                    self._post(
+                        ts,
+                        "Automatic margin repayment from base cash",
+                        [
+                            Posting.base(MARGIN_LOAN, repay, self._base),
+                            Posting.base(CASH, -repay, self._base),
+                        ],
+                        metadata={"event": "margin_repayment"},
+                    )
+        # 2. Sweep free operating cash into parked cash (never touching restricted collateral).
+        if cfg.cash_sweep_enabled:
+            for ccy in list(self._ledger.account_local_balances(CASH)):
+                free = self._free_cash(ccy)
+                if free <= 0:
+                    continue
+                rate = self._policy(ts, ccy) - d(cfg.cash_parking_spread)
+                if rate <= 0:
+                    continue
+                fx = self._fx(ts, ccy)
+                self._post(
+                    ts,
+                    f"Sweep operating cash to parked cash {ccy}",
+                    [
+                        Posting.local(PARKED_CASH, free, ccy, fx),
+                        Posting.local(CASH, -free, ccy, fx),
+                    ],
+                    metadata={"event": "cash_sweep", "currency": ccy},
+                )
+        # 3. Interest earned on parked cash (or operating cash if sweep disabled).
+        income_account = PARKED_CASH if cfg.cash_sweep_enabled else CASH
+        for ccy, balance in self._ledger.account_local_balances(income_account).items():
             if balance <= 0:
                 continue
             rate = self._policy(ts, ccy) - d(cfg.cash_parking_spread)
@@ -963,11 +1307,12 @@ class AccountingBacktestEngine:
                 ts,
                 f"Cash parking interest {ccy}",
                 [
-                    Posting.local(CASH, interest, ccy, fx),
+                    Posting.local(income_account, interest, ccy, fx),
                     Posting.local(INTEREST_INCOME, -interest, ccy, fx),
                 ],
                 metadata={"event": "cash_parking_interest", "currency": ccy},
             )
+        # 4. Margin loan interest.
         loan = -self._ledger.base_balance(MARGIN_LOAN)
         if loan > 0:
             rate = self._policy(ts, self._base) + d(cfg.margin_spread)
@@ -982,19 +1327,25 @@ class AccountingBacktestEngine:
                     ],
                     metadata={"event": "margin_interest"},
                 )
-        if cfg.auto_repay_margin:
-            loan = -self._ledger.base_balance(MARGIN_LOAN)
-            base_cash = self._ledger.local_balance(CASH, self._base)
-            if loan > 0 and base_cash > 0:
-                repay = min(loan, base_cash)
+        # 5. Short borrow fees accrue as a payable (no cash double-count).
+        borrow_bps = d(cfg.short_borrow_bps)
+        if borrow_bps > 0:
+            for pos in self._positions.values():
+                if pos.is_future or pos.quantity >= 0 or pos.last_price_local is None:
+                    continue
+                fx = self._fx(ts, pos.instrument.currency)
+                short_mv_base = abs(pos.quantity) * pos.last_price_local * fx
+                fee = short_mv_base * borrow_bps / d("10000") / day_count
+                if fee <= 0:
+                    continue
                 self._post(
                     ts,
-                    "Automatic margin repayment from base cash",
+                    f"Short borrow fee accrual {pos.symbol}",
                     [
-                        Posting.base(MARGIN_LOAN, repay, self._base),
-                        Posting.base(CASH, -repay, self._base),
+                        Posting.base(SHORT_BORROW_EXPENSE, fee, self._base),
+                        Posting.base(SHORT_BORROW_PAYABLE, -fee, self._base),
                     ],
-                    metadata={"event": "margin_repayment"},
+                    metadata={"symbol": pos.symbol, "event": "short_borrow_accrual"},
                 )
 
     def _charge_mer(self, ts: pd.Timestamp, fx_map: Mapping[str, Decimal]) -> None:
@@ -1017,7 +1368,7 @@ class AccountingBacktestEngine:
 
     def _mark_to_market(self, ts: pd.Timestamp) -> None:
         base = self._base
-        # 1. Equities: revalue security asset accounts to qty * local close * fx.
+        # 1. Equities: revalue long asset accounts / short liability accounts to market.
         for sym, pos in self._positions.items():
             if pos.is_future:
                 continue
@@ -1032,26 +1383,50 @@ class AccountingBacktestEngine:
             if pos.last_price_local is None:
                 continue
             fx = self._fx(ts, pos.instrument.currency)
-            target = pos.quantity * pos.last_price_local * fx
-            delta = target - pos.carrying_base
-            if abs(delta) > _TOL:
-                account = f"{SECURITIES}:{sym}"
-                self._post(
-                    ts,
-                    f"Mark to market {sym}",
-                    [
-                        Posting.base(account, delta, base),
-                        Posting.base(UNREALIZED_GAIN, -delta, base),
-                    ],
-                    metadata={"symbol": sym, "event": "mark_to_market"},
-                )
-                pos.carrying_base = target
-        # 2. FX translation of all foreign-currency cash.
+            if pos.quantity >= 0:
+                target = pos.quantity * pos.last_price_local * fx
+                delta = target - pos.carrying_base
+                if abs(delta) > _TOL:
+                    account = f"{SECURITIES}:{sym}"
+                    self._post(
+                        ts,
+                        f"Mark to market {sym}",
+                        [
+                            Posting.base(account, delta, base),
+                            Posting.base(UNREALIZED_GAIN, -delta, base),
+                        ],
+                        metadata={"symbol": sym, "event": "mark_to_market"},
+                    )
+                    pos.carrying_base = target
+            else:
+                target = abs(pos.quantity) * pos.last_price_local * fx
+                # Signed liability account balance is -liability_base.
+                signed_delta = pos.liability_base - target
+                if abs(signed_delta) > _TOL:
+                    account = f"{SHORT_SECURITY}:{sym}"
+                    self._post(
+                        ts,
+                        f"Mark to market short {sym}",
+                        [
+                            Posting.base(account, signed_delta, base),
+                            Posting.base(UNREALIZED_GAIN, -signed_delta, base),
+                        ],
+                        metadata={"symbol": sym, "event": "mark_to_market_short"},
+                    )
+                    pos.liability_base = target
+        # 2. FX translation of all foreign-currency cash and parked cash.
         cash_local = self._ledger.account_local_balances(CASH)
+        parked_local = self._ledger.account_local_balances(PARKED_CASH)
         target_cash_base = sum(
             (bal * self._fx(ts, ccy) for ccy, bal in cash_local.items()), Decimal("0")
+        ) + sum(
+            (bal * self._fx(ts, ccy) for ccy, bal in parked_local.items()), Decimal("0")
         )
-        current_cash_base = self._ledger.base_balance(CASH) + self._ledger.base_balance(FX_VALUATION)
+        current_cash_base = (
+            self._ledger.base_balance(CASH)
+            + self._ledger.base_balance(PARKED_CASH)
+            + self._ledger.base_balance(FX_VALUATION)
+        )
         diff = target_cash_base - current_cash_base
         if abs(diff) > _TOL:
             self._post(
@@ -1086,30 +1461,121 @@ class AccountingBacktestEngine:
     # reporting rows
     # ----------------------------------------------------------------------------------
     def _exposure_row(self, ts: pd.Timestamp, nav: Decimal) -> dict[str, Any]:
-        cash_base = self._ledger.base_balance(CASH) + self._ledger.base_balance(FX_VALUATION)
-        securities_base = Decimal("0")
+        cash_base = (
+            self._ledger.base_balance(CASH)
+            + self._ledger.base_balance(PARKED_CASH)
+            + self._ledger.base_balance(FX_VALUATION)
+        )
+        parked_base = sum(
+            (bal * self._fx(ts, ccy) for ccy, bal in self._ledger.account_local_balances(PARKED_CASH).items()),
+            Decimal("0"),
+        )
+        restricted_base = sum(
+            (amt * self._fx(ts, ccy) for ccy, amt in self._restricted_cash_local.items()),
+            Decimal("0"),
+        )
+        operating_base = cash_base - parked_base
+        # Parked cash is liquid (disinvested before borrowing/converting); free cash includes it.
+        free_cash_base = operating_base - restricted_base + parked_base
+        long_securities = Decimal("0")
+        short_securities = Decimal("0")
         futures_notional_base = Decimal("0")
-        for sym, pos in self._positions.items():
+        for pos in self._positions.values():
             if pos.instrument.is_future:
                 if pos.last_price_local is not None:
                     fx = self._fx(ts, pos.instrument.currency)
-                    futures_notional_base += abs(pos.quantity) * pos.instrument.point_value * pos.last_price_local * fx
-            else:
-                securities_base += pos.carrying_base
+                    futures_notional_base += (
+                        abs(pos.quantity) * pos.instrument.point_value * pos.last_price_local * fx
+                    )
+            elif pos.quantity > 0:
+                long_securities += pos.carrying_base
+            elif pos.quantity < 0:
+                short_securities += pos.liability_base
         margin_deposit_base = self._ledger.base_balance(
             MARGIN_DEPOSIT
         ) + self._ledger.base_balance(MARGIN_DEPOSIT_VALUATION)
         margin_loan = -self._ledger.base_balance(MARGIN_LOAN)
+        borrow_payable = -self._ledger.base_balance(SHORT_BORROW_PAYABLE)
         return {
             "nav": float(nav),
             "cash": float(cash_base),
-            "securities": float(securities_base),
+            "operating_cash": float(operating_base),
+            "parked_cash": float(parked_base),
+            "restricted_cash": float(restricted_base),
+            "free_cash": float(free_cash_base),
+            "securities": float(long_securities),
+            "short_securities": float(short_securities),
             "futures_notional": float(futures_notional_base),
             "futures_margin_deposit": float(margin_deposit_base),
             "margin_loan": float(margin_loan),
-            "gross_exposure": float(securities_base + futures_notional_base),
+            "short_borrow_payable": float(borrow_payable),
+            "gross_exposure": float(long_securities + short_securities + futures_notional_base),
         }
 
     def _cash_row(self, ts: pd.Timestamp) -> dict[str, float]:
         cash_local = self._ledger.account_local_balances(CASH)
-        return {ccy: float(bal) for ccy, bal in cash_local.items()}
+        parked_local = self._ledger.account_local_balances(PARKED_CASH)
+        rows: dict[str, float] = {}
+        for ccy in sorted(set(cash_local) | set(parked_local) | set(self._restricted_cash_local)):
+            operating = cash_local.get(ccy, Decimal("0"))
+            parked = parked_local.get(ccy, Decimal("0"))
+            restricted = self._restricted_cash_local.get(ccy, Decimal("0"))
+            rows[ccy] = float(operating + parked)
+            rows[f"{ccy}__operating"] = float(operating)
+            rows[f"{ccy}__parked"] = float(parked)
+            rows[f"{ccy}__restricted"] = float(restricted)
+            rows[f"{ccy}__free"] = float(operating - restricted + parked)
+        return rows
+
+    def _holdings_history_rows(self, ts: pd.Timestamp, nav: Decimal) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        nav_f = float(nav) if nav else 0.0
+        for sym, pos in sorted(self._positions.items()):
+            if pos.quantity == 0:
+                continue
+            fx = self._fx(ts, pos.instrument.currency)
+            price = pos.last_price_local if pos.last_price_local is not None else Decimal("0")
+            if pos.is_future:
+                mv_base = abs(pos.quantity) * pos.instrument.point_value * price * fx
+                mv_local = abs(pos.quantity) * pos.instrument.point_value * price
+                side = "long" if pos.quantity > 0 else "short"
+            else:
+                mv_base = abs(pos.quantity) * price * fx
+                mv_local = abs(pos.quantity) * price
+                side = "long" if pos.quantity > 0 else "short"
+            rows.append({
+                "date": ts.date().isoformat(),
+                "symbol": sym,
+                "asset_class": pos.instrument.asset_class.value,
+                "side": side,
+                "quantity": float(pos.quantity),
+                "currency": pos.instrument.currency,
+                "price_local": float(price),
+                "fx_rate": float(fx),
+                "market_value_local": float(mv_local),
+                "market_value_base": float(mv_base),
+                "weight": float(mv_base / d(nav_f)) if nav_f else 0.0,
+                "carrying_base": float(pos.carrying_base if pos.quantity > 0 else -pos.liability_base),
+            })
+        return rows
+
+    def _cash_history_rows(self, ts: pd.Timestamp) -> list[dict[str, Any]]:
+        cash_local = self._ledger.account_local_balances(CASH)
+        parked_local = self._ledger.account_local_balances(PARKED_CASH)
+        rows: list[dict[str, Any]] = []
+        for ccy in sorted(set(cash_local) | set(parked_local) | set(self._restricted_cash_local)):
+            operating = cash_local.get(ccy, Decimal("0"))
+            parked = parked_local.get(ccy, Decimal("0"))
+            restricted = self._restricted_cash_local.get(ccy, Decimal("0"))
+            fx = self._fx(ts, ccy)
+            rows.append({
+                "date": ts.date().isoformat(),
+                "currency": ccy,
+                "operating_cash": float(operating),
+                "parked_cash": float(parked),
+                "restricted_cash": float(restricted),
+                "free_cash": float(operating - restricted + parked),
+                "fx_rate": float(fx),
+                "total_base": float((operating + parked) * fx),
+            })
+        return rows

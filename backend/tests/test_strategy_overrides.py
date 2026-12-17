@@ -116,14 +116,22 @@ def on_rebalance(snapshot):
     assert "A" in req.applied_sleeve_overrides
 
 
-def test_strategy_examples_endpoint_and_empty_library(client: TestClient, tmp_path, monkeypatch):
-    from app.core import strategy_store
+def test_example_strategies_are_normal_library_entries(client: TestClient, tmp_path, monkeypatch):
+    import json as _json
+    from app.core import strategy_examples, strategy_store
 
-    monkeypatch.setattr(strategy_store, "STRATEGIES_PATH", tmp_path / "strategies.json")
-    assert client.get("/api/strategy-library").json() == []
-    resp = client.get("/api/strategy-library/examples")
+    seeded = tmp_path / "strategies.json"
+    seeded.write_text(_json.dumps([
+        {"id": ex["id"], "name": ex["name"], "code": ex["code"],
+         "symbols": ex.get("symbols"), "universe_index": ex.get("universe_index")}
+        for ex in strategy_examples.STRATEGY_EXAMPLES
+    ]))
+    monkeypatch.setattr(strategy_store, "STRATEGIES_PATH", seeded)
+    resp = client.get("/api/strategy-library")
     assert resp.status_code == 200
-    examples = resp.json()
-    assert len(examples) >= 3
-    assert {e["id"] for e in examples} >= {"equal_weight", "momentum_top_n"}
-    assert all("on_rebalance" in e["code"] for e in examples)
+    strategies = resp.json()
+    assert len(strategies) >= 8
+    assert any(s["name"] == "Long/Short Low Volatility (Dollar-Neutral)" for s in strategies)
+    assert any(s["name"].startswith("ES Futures Trend") for s in strategies)
+    # No separate examples endpoint/silo in the API.
+    assert client.get("/api/strategy-library/examples").status_code == 405 or client.get("/api/strategy-library/examples").status_code == 404

@@ -1,0 +1,509 @@
+"""Persistent backtest run artifacts for daily holdings, ledger browsing and exports.
+
+Only our own accounting/trade/position/ledger records are stored -- never raw Norgate price
+history.  SQLite in backend/data/accounting_runs.sqlite keeps querying/pagination cheap.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import sqlite3
+import threading
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from app.core.atomic_store import write_text_atomic  # noqa: F401 (kept for API parity)
+
+RUNS_DB_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "accounting_runs.sqlite"
+_lock = threading.Lock()
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS runs (
+    run_id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    base_currency TEXT,
+    summary_json TEXT NOT NULL,
+    diagnostics_json TEXT,
+    settings_json TEXT,
+    request_json TEXT,
+    result_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS holdings (
+    run_id TEXT NOT NULL, date TEXT NOT NULL, symbol TEXT NOT NULL, asset_class TEXT,
+    side TEXT, quantity REAL, currency TEXT, price_local REAL, fx_rate REAL,
+    market_value_local REAL, market_value_base REAL, weight REAL, carrying_base REAL
+);
+CREATE INDEX IF NOT EXISTS idx_holdings_run_date ON holdings(run_id, date);
+CREATE TABLE IF NOT EXISTS cash_history (
+    run_id TEXT NOT NULL, date TEXT NOT NULL, currency TEXT NOT NULL,
+    operating_cash REAL, parked_cash REAL, restricted_cash REAL, free_cash REAL,
+    fx_rate REAL, total_base REAL
+);
+CREATE INDEX IF NOT EXISTS idx_cash_run_date ON cash_history(run_id, date);
+CREATE TABLE IF NOT EXISTS events (
+    run_id TEXT NOT NULL, seq INTEGER NOT NULL, date TEXT, event TEXT, symbol TEXT,
+    payload_json TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_events_run_date ON events(run_id, date);
+CREATE TABLE IF NOT EXISTS fills (
+    run_id TEXT NOT NULL, seq INTEGER NOT NULL, date TEXT, symbol TEXT, side TEXT,
+    quantity REAL, close_price REAL, fill_price REAL, notional_local REAL,
+    commission_local REAL, currency TEXT, participation REAL, total_bps REAL,
+    asset_class TEXT, order_reason TEXT
+);
+CREATE TABLE IF NOT EXISTS rejected (
+    run_id TEXT NOT NULL, seq INTEGER NOT NULL, date TEXT, symbol TEXT, side TEXT,
+    requested_quantity REAL, reason TEXT, target_weight REAL
+);
+CREATE TABLE IF NOT EXISTS ledger_entries (
+    run_id TEXT NOT NULL, entry_id INTEGER NOT NULL, date TEXT NOT NULL,
+    description TEXT, reference TEXT, metadata_json TEXT,
+    PRIMARY KEY (run_id, entry_id)
+);
+CREATE INDEX IF NOT EXISTS idx_ledger_run_date ON ledger_entries(run_id, date);
+CREATE TABLE IF NOT EXISTS postings (
+    run_id TEXT NOT NULL, entry_id INTEGER NOT NULL, sequence INTEGER NOT NULL,
+    account TEXT NOT NULL, amount REAL, currency TEXT, base_amount REAL, fx_rate REAL
+);
+CREATE INDEX IF NOT EXISTS idx_postings_run_entry ON postings(run_id, entry_id);
+CREATE INDEX IF NOT EXISTS idx_postings_run_account ON postings(run_id, account);
+"""
+
+
+def _connect() -> sqlite3.Connection:
+    RUNS_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(RUNS_DB_PATH), check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.executescript(_SCHEMA)
+    return conn
+
+
+def _metrics_from_nav(nav: list[dict]) -> dict[str, Any]:
+    if not nav:
+        return {}
+    values = [float(p["nav"]) for p in nav]
+    s = pd.Series(values)
+    returns = s.pct_change().dropna()
+    total_return = values[-1] / values[0] - 1.0 if values[0] else None
+    n = len(returns)
+    ann_return = None
+    ann_vol = None
+    sharpe = None
+    max_dd = None
+    if values and max(values) > 0:
+        peak = np.maximum.accumulate(np.array(values))
+        dd = (np.array(values) - peak) / peak
+        max_dd = float(dd.min()) if len(dd) else None
+    if n > 1:
+        ann_return = float((1.0 + returns.mean()) ** 252 - 1.0) if returns.mean() > -1 else None
+        ann_vol = float(returns.std(ddof=1) * math.sqrt(252))
+        if ann_vol and ann_vol > 0:
+            sharpe = float((returns.mean() * 252) / ann_vol)
+    return {
+        "total_return": total_return,
+        "annualized_return": ann_return,
+        "annualized_vol": ann_vol,
+        "sharpe": sharpe,
+        "max_drawdown": max_dd,
+        "trading_days": len(values),
+    }
+
+
+def save_run(
+    result,
+    *,
+    kind: str,
+    name: str,
+    serialized: dict[str, Any],
+    request: dict[str, Any] | None = None,
+    settings: dict[str, Any] | None = None,
+) -> str:
+    """Persist a run result and its detailed history; returns run_id."""
+    run_id = uuid.uuid4().hex[:12]
+    created_at = datetime.now(timezone.utc).isoformat()
+    summary = {
+        **serialized.get("summary", {}),
+        **_metrics_from_nav(serialized.get("nav", [])),
+    }
+    summary["ledger_balanced"] = serialized.get("trial_balance", {}).get("balanced")
+    summary["cost_totals"] = serialized.get("cost_totals", {})
+    with _lock:
+        conn = _connect()
+        try:
+            conn.execute(
+                "INSERT INTO runs(run_id, created_at, kind, name, base_currency, summary_json, "
+                "diagnostics_json, settings_json, request_json, result_json) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (
+                    run_id, created_at, kind, name,
+                    serialized.get("trial_balance", {}).get("base_currency"),
+                    json.dumps(summary, default=str),
+                    json.dumps(serialized.get("diagnostics", {}), default=str),
+                    json.dumps(settings or {}, default=str),
+                    json.dumps(request or {}, default=str),
+                    json.dumps(serialized, default=str),
+                ),
+            )
+            holdings = getattr(result, "holdings_history", None)
+            if isinstance(holdings, pd.DataFrame) and not holdings.empty:
+                conn.executemany(
+                    "INSERT INTO holdings VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    [
+                        (
+                            run_id, str(r.get("date")), str(r.get("symbol")),
+                            r.get("asset_class"), r.get("side"), float(r.get("quantity", 0.0)),
+                            r.get("currency"), float(r.get("price_local", 0.0)),
+                            float(r.get("fx_rate", 1.0)), float(r.get("market_value_local", 0.0)),
+                            float(r.get("market_value_base", 0.0)), float(r.get("weight", 0.0)),
+                            float(r.get("carrying_base", 0.0)),
+                        )
+                        for r in holdings.to_dict("records")
+                    ],
+                )
+            cash_hist = getattr(result, "cash_history", None)
+            if isinstance(cash_hist, pd.DataFrame) and not cash_hist.empty:
+                conn.executemany(
+                    "INSERT INTO cash_history VALUES (?,?,?,?,?,?,?,?,?)",
+                    [
+                        (
+                            run_id, str(r.get("date")), str(r.get("currency")),
+                            float(r.get("operating_cash", 0.0)), float(r.get("parked_cash", 0.0)),
+                            float(r.get("restricted_cash", 0.0)), float(r.get("free_cash", 0.0)),
+                            float(r.get("fx_rate", 1.0)), float(r.get("total_base", 0.0)),
+                        )
+                        for r in cash_hist.to_dict("records")
+                    ],
+                )
+            events = serialized.get("events", []) or []
+            conn.executemany(
+                "INSERT INTO events VALUES (?,?,?,?,?,?)",
+                [
+                    (
+                        run_id, i, str(e.get("date", "")), str(e.get("event", "")),
+                        str(e.get("symbol") or e.get("from") or ""), json.dumps(e, default=str),
+                    )
+                    for i, e in enumerate(events)
+                ],
+            )
+            fills = serialized.get("fills", []) or []
+            conn.executemany(
+                "INSERT INTO fills VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                [
+                    (
+                        run_id, i, f.get("date"), f.get("symbol"), f.get("side"),
+                        float(f.get("quantity", 0.0)), float(f.get("close_price", 0.0)),
+                        float(f.get("fill_price", 0.0)), float(f.get("notional_local", 0.0)),
+                        float(f.get("commission_local", 0.0)), f.get("currency"),
+                        float(f.get("participation", 0.0)), float(f.get("total_bps", 0.0)),
+                        f.get("asset_class"), f.get("order_reason", ""),
+                    )
+                    for i, f in enumerate(fills)
+                ],
+            )
+            rejected = serialized.get("rejected", []) or []
+            conn.executemany(
+                "INSERT INTO rejected VALUES (?,?,?,?,?,?,?,?)",
+                [
+                    (
+                        run_id, i, r.get("date"), r.get("symbol"), r.get("side"),
+                        float(r.get("requested_quantity", 0.0)), r.get("reason"),
+                        float(r.get("target_weight", 0.0)),
+                    )
+                    for i, r in enumerate(rejected)
+                ],
+            )
+            entry_rows = []
+            posting_rows = []
+            for entry in result.ledger.entries:
+                entry_rows.append(
+                    (
+                        run_id, entry.id, entry.date.isoformat(), entry.description,
+                        entry.reference, json.dumps(entry.metadata or {}, default=str),
+                    )
+                )
+                for i, p in enumerate(entry.postings):
+                    posting_rows.append(
+                        (
+                            run_id, entry.id, i, p.account, float(p.amount), p.currency,
+                            float(p.base_amount), float(p.fx_rate),
+                        )
+                    )
+            conn.executemany("INSERT INTO ledger_entries VALUES (?,?,?,?,?,?)", entry_rows)
+            conn.executemany("INSERT INTO postings VALUES (?,?,?,?,?,?,?,?)", posting_rows)
+            conn.commit()
+        finally:
+            conn.close()
+    return run_id
+
+
+def list_runs(limit: int = 50) -> list[dict[str, Any]]:
+    if not RUNS_DB_PATH.exists():
+        return []
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT run_id, created_at, kind, name, base_currency, summary_json "
+            "FROM runs ORDER BY created_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        out = []
+        for r in rows:
+            summary = json.loads(r["summary_json"])
+            out.append({
+                "run_id": r["run_id"], "created_at": r["created_at"], "kind": r["kind"],
+                "name": r["name"], "base_currency": r["base_currency"],
+                "final_nav": summary.get("final_nav"),
+                "total_return": summary.get("total_return"),
+                "annualized_return": summary.get("annualized_return"),
+                "annualized_vol": summary.get("annualized_vol"),
+                "sharpe": summary.get("sharpe"),
+                "max_drawdown": summary.get("max_drawdown"),
+                "fills": summary.get("fills"),
+                "rejected": summary.get("rejected"),
+                "ledger_balanced": summary.get("ledger_balanced"),
+                "trading_days": summary.get("trading_days"),
+            })
+        return out
+    finally:
+        conn.close()
+
+
+def get_run(run_id: str) -> dict[str, Any] | None:
+    if not RUNS_DB_PATH.exists():
+        return None
+    conn = _connect()
+    try:
+        r = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        if r is None:
+            return None
+        return {
+            "run_id": r["run_id"], "created_at": r["created_at"], "kind": r["kind"],
+            "name": r["name"], "base_currency": r["base_currency"],
+            "summary": json.loads(r["summary_json"]),
+            "diagnostics": json.loads(r["diagnostics_json"] or "{}"),
+            "settings": json.loads(r["settings_json"] or "{}"),
+            "request": json.loads(r["request_json"] or "{}"),
+            "result": {**json.loads(r["result_json"]), "run_id": r["run_id"]},
+        }
+    finally:
+        conn.close()
+
+
+def get_holdings(run_id: str, date_str: str | None = None) -> dict[str, Any]:
+    if not RUNS_DB_PATH.exists():
+        return {"dates": [], "date": None, "positions": [], "cash": [], "margin": {}}
+    conn = _connect()
+    try:
+        dates = [r[0] for r in conn.execute(
+            "SELECT DISTINCT date FROM holdings WHERE run_id = ? ORDER BY date", (run_id,)
+        ).fetchall()]
+        cash_dates = [r[0] for r in conn.execute(
+            "SELECT DISTINCT date FROM cash_history WHERE run_id = ? ORDER BY date", (run_id,)
+        ).fetchall()]
+        all_dates = sorted(set(dates) | set(cash_dates))
+        if not all_dates:
+            return {"dates": [], "date": None, "positions": [], "cash": [], "margin": {}}
+        target = date_str if date_str in all_dates else all_dates[-1]
+        positions = [
+            dict(r) for r in conn.execute(
+                "SELECT symbol, asset_class, side, quantity, currency, price_local, fx_rate, "
+                "market_value_local, market_value_base, weight, carrying_base "
+                "FROM holdings WHERE run_id = ? AND date = ? ORDER BY ABS(market_value_base) DESC",
+                (run_id, target),
+            ).fetchall()
+        ]
+        cash = [
+            dict(r) for r in conn.execute(
+                "SELECT currency, operating_cash, parked_cash, restricted_cash, free_cash, "
+                "fx_rate, total_base FROM cash_history WHERE run_id = ? AND date = ?",
+                (run_id, target),
+            ).fetchall()
+        ]
+        run = conn.execute("SELECT result_json FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        margin = {}
+        if run is not None:
+            result = json.loads(run["result_json"])
+            for row in result.get("exposure", []):
+                if row.get("date") == target:
+                    margin = row
+                    break
+        return {"dates": all_dates, "date": target, "positions": positions, "cash": cash, "margin": margin}
+    finally:
+        conn.close()
+
+
+def get_ledger(
+    run_id: str,
+    *,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    account: str | None = None,
+    page: int = 1,
+    page_size: int = 100,
+) -> dict[str, Any]:
+    if not RUNS_DB_PATH.exists():
+        return {"entries": [], "total": 0, "page": page, "page_size": page_size}
+    page = max(1, page)
+    page_size = max(1, min(page_size, 500))
+    conn = _connect()
+    try:
+        where = ["run_id = ?"]
+        params: list[Any] = [run_id]
+        if date_from:
+            where.append("date >= ?")
+            params.append(date_from)
+        if date_to:
+            where.append("date <= ?")
+            params.append(date_to)
+        if account:
+            where.append("entry_id IN (SELECT entry_id FROM postings WHERE run_id = ? AND account LIKE ?)")
+            params.extend([run_id, f"{account}%"])
+        clause = " AND ".join(where)
+        total = conn.execute(f"SELECT COUNT(*) FROM ledger_entries WHERE {clause}", params).fetchone()[0]
+        rows = conn.execute(
+            f"SELECT entry_id, date, description, reference, metadata_json FROM ledger_entries "
+            f"WHERE {clause} ORDER BY date, entry_id LIMIT ? OFFSET ?",
+            [*params, page_size, (page - 1) * page_size],
+        ).fetchall()
+        entry_ids = [r["entry_id"] for r in rows]
+        postings_by_entry: dict[int, list[dict]] = {}
+        if entry_ids:
+            placeholders = ",".join("?" for _ in entry_ids)
+            for p in conn.execute(
+                f"SELECT entry_id, sequence, account, amount, currency, base_amount, fx_rate "
+                f"FROM postings WHERE run_id = ? AND entry_id IN ({placeholders}) "
+                f"ORDER BY entry_id, sequence",
+                [run_id, *entry_ids],
+            ):
+                postings_by_entry.setdefault(p["entry_id"], []).append({
+                    "account": p["account"], "amount": p["amount"], "currency": p["currency"],
+                    "base_amount": p["base_amount"], "fx_rate": p["fx_rate"],
+                })
+        entries = [
+            {
+                "entry_id": r["entry_id"], "date": r["date"], "description": r["description"],
+                "reference": r["reference"], "metadata": json.loads(r["metadata_json"] or "{}"),
+                "postings": postings_by_entry.get(r["entry_id"], []),
+            }
+            for r in rows
+        ]
+        accounts = [r[0] for r in conn.execute(
+            "SELECT DISTINCT account FROM postings WHERE run_id = ? ORDER BY account", (run_id,)
+        ).fetchall()]
+        return {
+            "entries": entries, "total": int(total), "page": page, "page_size": page_size,
+            "accounts": accounts,
+        }
+    finally:
+        conn.close()
+
+
+def get_events(run_id: str) -> list[dict[str, Any]]:
+    if not RUNS_DB_PATH.exists():
+        return []
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT seq, date, event, symbol, payload_json FROM events WHERE run_id = ? ORDER BY seq",
+            (run_id,),
+        ).fetchall()
+        return [json.loads(r["payload_json"]) for r in rows]
+    finally:
+        conn.close()
+
+
+def get_trades(run_id: str) -> dict[str, Any]:
+    if not RUNS_DB_PATH.exists():
+        return {"fills": [], "rejected": []}
+    conn = _connect()
+    try:
+        fills = [dict(r) for r in conn.execute(
+            "SELECT date, symbol, side, quantity, close_price, fill_price, notional_local, "
+            "commission_local, currency, participation, total_bps, asset_class, order_reason "
+            "FROM fills WHERE run_id = ? ORDER BY seq", (run_id,),
+        ).fetchall()]
+        rejected = [dict(r) for r in conn.execute(
+            "SELECT date, symbol, side, requested_quantity, reason, target_weight "
+            "FROM rejected WHERE run_id = ? ORDER BY seq", (run_id,),
+        ).fetchall()]
+        return {"fills": fills, "rejected": rejected}
+    finally:
+        conn.close()
+
+
+def export_frames(run_id: str) -> dict[str, pd.DataFrame]:
+    """Return DataFrames for export/reporting (empty dict items if missing)."""
+    if not RUNS_DB_PATH.exists():
+        return {}
+    conn = _connect()
+    try:
+        run = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        if run is None:
+            return {}
+        result = json.loads(run["result_json"])
+        summary = json.loads(run["summary_json"])
+        summary_df = pd.DataFrame([
+            {"metric": k, "value": v if not isinstance(v, (dict, list)) else json.dumps(v)}
+            for k, v in {**summary, **{"run_id": run_id, "name": run["name"], "kind": run["kind"],
+                                     "created_at": run["created_at"],
+                                     "base_currency": run["base_currency"]}}.items()
+        ])
+        nav_df = pd.DataFrame(result.get("nav", []))
+        returns_df = pd.DataFrame(result.get("returns", []))
+        holdings_df = pd.DataFrame([dict(r) for r in conn.execute(
+            "SELECT * FROM holdings WHERE run_id = ? ORDER BY date, symbol", (run_id,)
+        ).fetchall()])
+        cash_df = pd.DataFrame([dict(r) for r in conn.execute(
+            "SELECT * FROM cash_history WHERE run_id = ? ORDER BY date, currency", (run_id,)
+        ).fetchall()])
+        events_df = pd.DataFrame([json.loads(r["payload_json"]) for r in conn.execute(
+            "SELECT payload_json FROM events WHERE run_id = ? ORDER BY seq", (run_id,)
+        ).fetchall()])
+        fills_df = pd.DataFrame([dict(r) for r in conn.execute(
+            "SELECT date, symbol, side, quantity, close_price, fill_price, notional_local, "
+            "commission_local, currency, participation, total_bps, asset_class, order_reason "
+            "FROM fills WHERE run_id = ? ORDER BY seq", (run_id,)
+        ).fetchall()])
+        rejected_df = pd.DataFrame([dict(r) for r in conn.execute(
+            "SELECT date, symbol, side, requested_quantity, reason, target_weight "
+            "FROM rejected WHERE run_id = ? ORDER BY seq", (run_id,)
+        ).fetchall()])
+        ledger_rows = []
+        for r in conn.execute(
+            "SELECT e.entry_id, e.date, e.description, e.reference, e.metadata_json, "
+            "p.sequence, p.account, p.amount, p.currency, p.base_amount, p.fx_rate "
+            "FROM ledger_entries e JOIN postings p ON p.run_id = e.run_id AND p.entry_id = e.entry_id "
+            "WHERE e.run_id = ? ORDER BY e.date, e.entry_id, p.sequence", (run_id,)
+        ).fetchall():
+            ledger_rows.append({
+                "entry_id": r["entry_id"], "date": r["date"], "description": r["description"],
+                "reference": r["reference"], "account": r["account"], "amount": r["amount"],
+                "currency": r["currency"], "base_amount": r["base_amount"], "fx_rate": r["fx_rate"],
+            })
+        ledger_df = pd.DataFrame(ledger_rows)
+        tb_rows = result.get("trial_balance", {}).get("rows", [])
+        trial_df = pd.DataFrame(tb_rows)
+        exposure_df = pd.DataFrame(result.get("exposure", []))
+        return {
+            "summary": summary_df,
+            "nav": nav_df,
+            "returns": returns_df,
+            "exposure": exposure_df,
+            "holdings": holdings_df,
+            "cash_history": cash_df,
+            "events": events_df,
+            "fills": fills_df,
+            "rejected": rejected_df,
+            "ledger": ledger_df,
+            "trial_balance": trial_df,
+        }
+    finally:
+        conn.close()

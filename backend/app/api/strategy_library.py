@@ -1,6 +1,5 @@
 from fastapi import APIRouter, HTTPException
 
-from app.core.strategy_examples import list_examples
 from app.core.strategy_store import (
     SavedStrategy,
     create_strategy,
@@ -16,11 +15,6 @@ router = APIRouter(prefix="/strategy-library", tags=["strategy-library"])
 def get_strategies() -> list[SavedStrategy]:
     return list_strategies()
 
-
-@router.get("/examples")
-def get_strategy_examples() -> list[dict]:
-    """Simple example strategies to load into the Strategy Console and optionally save."""
-    return list_examples()
 
 
 @router.post("", response_model=SavedStrategy)

@@ -18,13 +18,13 @@ type SavedStrategy = {
   universe_index: string | null;
 };
 
-type StrategyExample = {
-  id: string;
+
+type RunSummary = {
+  run_id: string;
+  created_at: string;
+  kind: string;
   name: string;
-  description: string;
-  code: string;
-  symbols?: string[] | null;
-  universe_index?: string | null;
+  total_return: number | null;
 };
 
 const DEFAULT_CODE = `# on_rebalance receives every day's snapshot (bars with history up to and
@@ -45,7 +45,6 @@ export default function StrategiesPage() {
   const [strategyName, setStrategyName] = useState("");
   const [strategyId, setStrategyId] = useState<string | null>(null);
   const [library, setLibrary] = useState<SavedStrategy[]>([]);
-  const [examples, setExamples] = useState<StrategyExample[]>([]);
   const [saveStatus, setSaveStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
 
   const [universeMode, setUniverseMode] = useState<"symbols" | "index">("symbols");
@@ -57,14 +56,29 @@ export default function StrategiesPage() {
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<AccountingResult | null>(null);
   const [progress, setProgress] = useState<JobProgress | null>(null);
+  const [recentRuns, setRecentRuns] = useState<RunSummary[]>([]);
 
   const refreshLibrary = () => {
     apiGet<SavedStrategy[]>("/strategy-library").then(setLibrary).catch(() => setLibrary([]));
   };
+  const refreshRuns = () => {
+    apiGet<RunSummary[]>("/accounting/runs").then(setRecentRuns).catch(() => setRecentRuns([]));
+  };
+
   useEffect(() => {
     refreshLibrary();
-    apiGet<StrategyExample[]>("/strategy-library/examples").then(setExamples).catch(() => setExamples([]));
+    refreshRuns();
   }, []);
+
+  const loadRun = async (runId: string) => {
+    if (!runId) return;
+    try {
+      const detail = await apiGet<{ result: AccountingResult }>(`/accounting/runs/${runId}`);
+      setResult(detail.result);
+    } catch {
+      setResult(null);
+    }
+  };
 
   const loadStrategy = (id: string) => {
     const s = library.find((x) => x.id === id);
@@ -89,21 +103,7 @@ export default function StrategiesPage() {
     setSaveStatus("idle");
   };
 
-  const loadExample = (exampleId: string) => {
-    const ex = examples.find((e) => e.id === exampleId);
-    if (!ex) return;
-    setStrategyId(null);
-    setStrategyName(ex.name);
-    setCode(ex.code);
-    if (ex.universe_index) {
-      setUniverseMode("index");
-      setUniverseIndex(ex.universe_index);
-    } else if (ex.symbols && ex.symbols.length > 0) {
-      setUniverseMode("symbols");
-      setSymbols(ex.symbols.join(","));
-    }
-    setSaveStatus("idle");
-  };
+
 
   const runBacktest = async () => {
     setRunning(true);
@@ -122,6 +122,7 @@ export default function StrategiesPage() {
         setProgress,
       );
       setResult(res);
+      refreshRuns();
     } finally {
       setProgress(null);
       setRunning(false);
@@ -185,19 +186,21 @@ export default function StrategiesPage() {
                 <option key={s.id} value={s.id}>{s.name}</option>
               ))}
             </select>
-            <select
-              className="input w-52"
-              value=""
-              onChange={(e) => { if (e.target.value) loadExample(e.target.value); }}
-            >
-              <option value="">Load example…</option>
-              {examples.map((ex) => (
-                <option key={ex.id} value={ex.id}>{ex.name}</option>
-              ))}
-            </select>
             <button className="rounded px-2 py-1 text-[11px]" style={{ background: "var(--panel-raised)" }} onClick={newStrategy}>
               New
             </button>
+            <select
+              className="input w-52"
+              value=""
+              onChange={(e) => { if (e.target.value) void loadRun(e.target.value); }}
+            >
+              <option value="">Load past run…</option>
+              {recentRuns.map((r) => (
+                <option key={r.run_id} value={r.run_id}>
+                  {r.name} · {r.total_return != null ? `${(r.total_return * 100).toFixed(1)}%` : "—"}
+                </option>
+              ))}
+            </select>
             <input
               className="input w-44"
               placeholder="Strategy name"

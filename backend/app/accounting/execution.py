@@ -272,19 +272,8 @@ def plan_target_orders(
         fx = max(d(fx_rates.get(inst.currency, Decimal("1"))), Decimal("0.00000001"))
         nav_local = nav / fx
         if inst.asset_class == AssetClass.EQUITY:
-            if weight < -1e-12:
-                rejected.append(
-                    RejectedOrder(
-                        symbol, "SELL", Decimal("0"), "short_equity_not_supported", day, weight
-                    )
-                )
-                # Keep existing long position if a negative target was requested -- do not
-                # silently liquidate on an unsupported signal.
-                target_qty = max(current, Decimal("0"))
-            else:
-                target_qty = d(round(float(weight_dec * nav_local / price)))
-                if target_qty < 0:
-                    target_qty = Decimal("0")
+            # Negative weights are short positions; whole-share signed target.
+            target_qty = d(round(float(weight_dec * nav_local / price)))
         elif inst.asset_class == AssetClass.FUTURE:
             contract_notional = price * inst.point_value
             if contract_notional <= 0:

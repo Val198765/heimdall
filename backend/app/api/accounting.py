@@ -5,9 +5,11 @@ from __future__ import annotations
 from datetime import date
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query, Response
 from pydantic import BaseModel, Field, model_validator
 
+from app.accounting import reporting as run_reporting
+from app.accounting import run_store
 from app.accounting.service import (
     AccountingBacktestRequestData,
     MultiSleeveRequestData,
@@ -28,6 +30,7 @@ _DB_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "accounting.
 
 
 class AccountingBacktestRequest(BaseModel):
+    name: str | None = None
     code: str
     symbols: list[str] | None = None
     universe_index: str | None = None
@@ -62,6 +65,7 @@ class SleeveInput(BaseModel):
 
 
 class PortfolioRunRequest(BaseModel):
+    name: str | None = None
     sleeves: list[SleeveInput]
     start: date
     end: date
@@ -95,6 +99,7 @@ class OptimizeRequest(PortfolioRunRequest):
 class AccountingBacktestResponse(BaseModel):
     ok: bool
     error: str | None = None
+    run_id: str | None = None
     nav: list[dict] = []
     returns: list[dict] = []
     cost_totals: dict = {}
@@ -273,33 +278,54 @@ def _start_accounting_job(work) -> dict:
     return {"job_id": job.id}
 
 
+def _run_name(request, default_kind: str) -> str:
+    name = getattr(request, "name", None)
+    if name:
+        return str(name)
+    universe = getattr(request, "universe_index", None) or ", ".join(getattr(request, "symbols", None) or [])
+    if universe:
+        return f"{universe} ({request.start}..{request.end})"
+    return f"{default_kind} ({request.start}..{request.end})"
+
+
+def _finalize_run(result, *, kind: str, request, request_dict: dict) -> AccountingBacktestResponse:
+    payload = _serialize_result(result)
+    if payload.ok:
+        try:
+            payload.run_id = run_store.save_run(
+                result,
+                kind=kind,
+                name=_run_name(request, kind),
+                serialized=payload.model_dump(),
+                request=request_dict,
+                settings=load_settings().model_dump(),
+            )
+        except Exception:
+            payload.run_id = None
+    return payload
+
+
 @router.post("/backtest/run", response_model=AccountingBacktestResponse)
 def run_accounting_backtest_route(request: AccountingBacktestRequest) -> AccountingBacktestResponse:
-    settings = load_settings()
     try:
-        data = AccountingBacktestRequestData.from_settings(
-            settings,
-            code=request.code,
-            symbols=request.symbols,
-            universe_index=request.universe_index,
-            start=request.start,
-            end=request.end,
-            lookback_days=request.lookback_days,
-            rebalance_frequency=request.rebalance_frequency,
-        )
+        data = _build_backtest_data(request)
         result = run_accounting_backtest(data)
     except Exception as exc:  # noqa: BLE001 - surface errors cleanly, same as /backtest/run
         return AccountingBacktestResponse(
             ok=False, error=safe_error_message(exc, "accounting_backtest")
         )
-    return _serialize_result(result)
+    return _finalize_run(result, kind="backtest", request=request, request_dict=request.model_dump(mode="json"))
 
 
 @router.post("/backtest/start")
 def start_accounting_backtest_route(request: AccountingBacktestRequest) -> dict:
     def work(progress_cb):
         data = _build_backtest_data(request)
-        return _serialize_result(run_accounting_backtest(data, progress_cb=progress_cb))
+        result = run_accounting_backtest(data, progress_cb=progress_cb)
+        return _finalize_run(
+            result, kind="backtest", request=request,
+            request_dict=request.model_dump(mode="json"),
+        )
     return _start_accounting_job(work)
 
 
@@ -307,7 +333,11 @@ def start_accounting_backtest_route(request: AccountingBacktestRequest) -> dict:
 def start_portfolio_backtest_route(request: PortfolioRunRequest) -> dict:
     def work(progress_cb):
         data = _build_portfolio_data(request)
-        return _serialize_result(run_accounting_portfolio(data, progress_cb=progress_cb))
+        result = run_accounting_portfolio(data, progress_cb=progress_cb)
+        return _finalize_run(
+            result, kind="portfolio", request=request,
+            request_dict=request.model_dump(mode="json"),
+        )
     return _start_accounting_job(work)
 
 
@@ -315,7 +345,11 @@ def start_portfolio_backtest_route(request: PortfolioRunRequest) -> dict:
 def start_optimize_route(request: OptimizeRequest) -> dict:
     def work(progress_cb):
         data = _build_portfolio_data(request, optimize=True, request_opt=request)
-        return _serialize_result(run_accounting_optimize(data, progress_cb=progress_cb))
+        result = run_accounting_optimize(data, progress_cb=progress_cb)
+        return _finalize_run(
+            result, kind="optimize", request=request,
+            request_dict=request.model_dump(mode="json"),
+        )
     return _start_accounting_job(work)
 
 
@@ -336,52 +370,102 @@ def _to_sleeves(sleeves: list[SleeveInput]) -> list[SleeveRequestData]:
 
 @router.post("/portfolio/run", response_model=AccountingBacktestResponse)
 def run_portfolio_backtest_route(request: PortfolioRunRequest) -> AccountingBacktestResponse:
-    settings = load_settings()
     try:
-        data = MultiSleeveRequestData.from_settings(
-            settings,
-            sleeves=_to_sleeves(request.sleeves),
-            start=request.start,
-            end=request.end,
-            lookback_days=request.lookback_days,
-            rebalance_frequency=request.rebalance_frequency,
-            optimize_mode="blend",
-        )
+        data = _build_portfolio_data(request)
         result = run_accounting_portfolio(data)
     except Exception as exc:  # noqa: BLE001
         return AccountingBacktestResponse(
             ok=False, error=safe_error_message(exc, "accounting_portfolio")
         )
-    return _serialize_result(result)
+    return _finalize_run(result, kind="portfolio", request=request, request_dict=request.model_dump(mode="json"))
 
 
 @router.post("/optimize", response_model=AccountingBacktestResponse)
 def run_optimize_route(request: OptimizeRequest) -> AccountingBacktestResponse:
-    settings = load_settings()
-    bounds = {
-        name: (float(pair[0]), float(pair[1]))
-        for name, pair in request.bounds.items()
-        if len(pair) == 2
-    }
     try:
-        data = MultiSleeveRequestData.from_settings(
-            settings,
-            sleeves=_to_sleeves(request.sleeves),
-            start=request.start,
-            end=request.end,
-            lookback_days=request.lookback_days,
-            rebalance_frequency=request.rebalance_frequency,
-            optimize_mode=request.optimize_mode,
-            risk_aversion=request.risk_aversion,
-            target_tracking_error=request.target_tracking_error,
-            bounds=bounds,
-        )
+        data = _build_portfolio_data(request, optimize=True, request_opt=request)
         result = run_accounting_optimize(data)
     except Exception as exc:  # noqa: BLE001
         return AccountingBacktestResponse(
             ok=False, error=safe_error_message(exc, "accounting_optimize")
         )
-    return _serialize_result(result)
+    return _finalize_run(result, kind="optimize", request=request, request_dict=request.model_dump(mode="json"))
+
+
+@router.get("/runs")
+def list_accounting_runs(limit: int = Query(50, ge=1, le=500)) -> list[dict]:
+    return run_store.list_runs(limit=limit)
+
+
+@router.get("/runs/{run_id}")
+def get_accounting_run(run_id: str) -> dict:
+    run = run_store.get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail=f"unknown run {run_id!r}")
+    return run
+
+
+@router.get("/runs/{run_id}/holdings")
+def get_run_holdings(run_id: str, date: str | None = None) -> dict:
+    if run_store.get_run(run_id) is None:
+        raise HTTPException(status_code=404, detail=f"unknown run {run_id!r}")
+    return run_store.get_holdings(run_id, date)
+
+
+@router.get("/runs/{run_id}/ledger")
+def get_run_ledger(
+    run_id: str,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    account: str | None = None,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(100, ge=1, le=500),
+) -> dict:
+    if run_store.get_run(run_id) is None:
+        raise HTTPException(status_code=404, detail=f"unknown run {run_id!r}")
+    return run_store.get_ledger(
+        run_id, date_from=date_from, date_to=date_to, account=account,
+        page=page, page_size=page_size,
+    )
+
+
+@router.get("/runs/{run_id}/events")
+def get_run_events(run_id: str) -> dict:
+    if run_store.get_run(run_id) is None:
+        raise HTTPException(status_code=404, detail=f"unknown run {run_id!r}")
+    return {"events": run_store.get_events(run_id)}
+
+
+@router.get("/runs/{run_id}/trades")
+def get_run_trades(run_id: str) -> dict:
+    if run_store.get_run(run_id) is None:
+        raise HTTPException(status_code=404, detail=f"unknown run {run_id!r}")
+    return run_store.get_trades(run_id)
+
+
+@router.get("/runs/{run_id}/export")
+def export_run(run_id: str, format: str = Query("csv", pattern="^(csv|excel|pdf)$")) -> Response:
+    if run_store.get_run(run_id) is None:
+        raise HTTPException(status_code=404, detail=f"unknown run {run_id!r}")
+    try:
+        if format == "csv":
+            data = run_reporting.export_csv_zip(run_id)
+            return Response(content=data, media_type="application/zip", headers={
+                "Content-Disposition": f'attachment; filename="heimdall_{run_id}.zip"'
+            })
+        if format == "excel":
+            data = run_reporting.export_excel(run_id)
+            return Response(content=data, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", headers={
+                "Content-Disposition": f'attachment; filename="heimdall_{run_id}.xlsx"'
+            })
+        data = run_reporting.export_pdf_factsheet(run_id)
+        return Response(content=data, media_type="application/pdf", headers={
+            "Content-Disposition": f'attachment; filename="heimdall_{run_id}_factsheet.pdf"'
+        })
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=safe_error_message(exc, "export_run")) from exc
 
 
 @router.get("/books")

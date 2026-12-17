@@ -291,3 +291,7 @@ terms of service.
 Apache 2.0 — see [LICENSE](LICENSE). Note that a [Norgate Data](https://norgatedata.com/)
 subscription (and its Windows-only Data Updater) is required to pull real price/index data;
 that's a separate paid third-party service, not covered by this repo's license.
+
+## Docker-first runtime
+
+`docker compose up --build` (or `scripts/setup/docker_up.ps1` on Windows) starts backend (:8000), frontend (:3000), paper IB Gateway and noVNC (:6080). Norgate's NDU stays on the Windows host; containers reach it at `host.docker.internal:38889`, and Start NDU works through `scripts/setup/ndu_supervisor.py` on the host (:38890). No market data is written to the Docker volume; it holds only settings, strategies, portfolios, notebooks, ledger/blotter and run artifacts. Docker Desktop must be running (with WSL integration if launching from WSL).

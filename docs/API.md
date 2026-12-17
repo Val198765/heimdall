@@ -408,3 +408,24 @@ Execution, cash, leverage, currency and delisting defaults now come from `GET/PU
 
 - `GET /api/strategy-library/examples` returns simple example strategies; the library starts empty.
 - Strategy code may declare `STRATEGY_SETTINGS = {...}` (or uppercase top-level constants such as `MAX_GROSS_LEVERAGE = 1.5`, `MIN_CASH_PCT = 0.05`) to override Settings for that run only; global Settings are not modified. Single-strategy runs honor all allowed fields; multi-sleeve books use global book-level execution/cash settings while each sleeve may set its own rebalance frequency / warmup.
+
+## Run artifacts, daily holdings, ledger & exports
+
+Every successful accounting backtest/portfolio/optimize run is persisted as a `run_id` (app-owned results/trades/positions/ledger only; no vendor market data).
+
+- `GET /api/accounting/runs` — recent runs with summary metrics.
+- `GET /api/accounting/runs/{run_id}` — full stored result + settings/request snapshot.
+- `GET /api/accounting/runs/{run_id}/holdings?date=YYYY-MM-DD` — daily positions (qty/side/price/value/weight), cash by currency split into operating / parked / restricted / free, margin/loan summary.
+- `GET /api/accounting/runs/{run_id}/ledger?date_from=&date_to=&account=&page=&page_size=` — paginated double-entry journal with debit/credit postings and account list.
+- `GET /api/accounting/runs/{run_id}/events` — dividends, splits, short dividends, short sales/covers, futures rolls/roll-skips, delisting/index-removal forced exits, borrow accruals.
+- `GET /api/accounting/runs/{run_id}/trades` — fills and rejected orders.
+- `GET /api/accounting/runs/{run_id}/export?format=csv|excel|pdf` — CSV zip (summary/nav/returns/exposure/holdings/cash/events/fills/rejected/ledger/trial balance), multi-sheet Excel workbook, or PDF strategy fact sheet.
+
+## Accounting engine additions
+
+- **Short equities**: negative weights allowed; short-sale proceeds are cash but collateral is restricted at `short_collateral_ratio` (default 1.02 = 102% of short market value) per currency. Restricted cash is never counted as free cash; short borrow fees accrue as a payable; short dividends are paid as expense. Daily holdings/cash snapshots expose restricted vs free vs parked cash.
+- **Cash parking**: free operating cash is swept daily into `asset:parked_cash` earning policy rate minus parking spread; trades/margin calls disinvest parked cash before converting/borrowing.
+- **Futures roll config** (Settings / `STRATEGY_SETTINGS`): `futures_contract_offset` (0 = front, 1 = next deferred, etc. for longer-dated preference) and `futures_roll_days_before_expiry` (calendar days; uses first-notice date or third-Friday fallback). Continuous aliases like `&ES` resolve to dated contracts, auto-roll with close/open fills, commissions, spread costs, margin updates, and a `futures_roll` event.
+- **Events**: dividends (long/short), splits, short sales/covers, futures roll/roll-skipped, delisting liquidation, index-removal exits (equity sells of names no longer in the point-in-time index).
+- **Settings**: short collateral ratio, short borrow bps, cash sweep toggle, futures roll offset/days; all exposed in the single Settings page and allowed in per-strategy code overrides.
+- **Examples**: the Strategy Library is seeded with example strategies as normal library entries (no separate examples silo): equal weight, momentum, trend, low vol, long/short low vol, cash parking, liquidity filtered, short-term reversal, ES futures roll (front), ES futures roll (longer-dated), per-strategy overrides demo.

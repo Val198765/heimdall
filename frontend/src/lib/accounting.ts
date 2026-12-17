@@ -34,6 +34,7 @@ export type PortfolioMeta = {
 export type AccountingResult = {
   ok: boolean;
   error: string | null;
+  run_id?: string | null;
   nav: { date: string; nav: number }[];
   returns: { date: string; return: number }[];
   cost_totals: Record<string, number>;
@@ -121,3 +122,56 @@ export async function runAccountingJob(
     return EMPTY_ACCOUNTING_RESULT(String(e));
   }
 }
+
+
+export type HoldingPosition = {
+  symbol: string;
+  asset_class: string;
+  side: string;
+  quantity: number;
+  currency: string;
+  price_local: number;
+  fx_rate: number;
+  market_value_local: number;
+  market_value_base: number;
+  weight: number;
+  carrying_base: number;
+};
+export type CashRow = {
+  currency: string;
+  operating_cash: number;
+  parked_cash: number;
+  restricted_cash: number;
+  free_cash: number;
+  fx_rate: number;
+  total_base: number;
+};
+export type HoldingsResponse = {
+  dates: string[];
+  date: string | null;
+  positions: HoldingPosition[];
+  cash: CashRow[];
+  margin: Record<string, number>;
+};
+export type LedgerPosting = {
+  account: string;
+  amount: number;
+  currency: string;
+  base_amount: number;
+  fx_rate: number;
+};
+export type LedgerEntry = {
+  entry_id: number;
+  date: string;
+  description: string;
+  reference: string | null;
+  metadata: Record<string, unknown>;
+  postings: LedgerPosting[];
+};
+export type LedgerResponse = {
+  entries: LedgerEntry[];
+  total: number;
+  page: number;
+  page_size: number;
+  accounts?: string[];
+};

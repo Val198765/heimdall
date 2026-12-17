@@ -208,7 +208,7 @@ def test_volume_cap_clips_and_carries_residual():
     assert out.fills[0].participation == Decimal("0.03")
 
 
-def test_plan_target_orders_whole_shares_and_rejects_short_equity():
+def test_plan_target_orders_whole_shares_and_short_equity_orders():
     instruments = InstrumentMaster({"AAA": _equity("AAA"), "SHORT": _equity("SHORT")})
     orders, rejected = plan_target_orders(
         {"AAA": 0.5, "SHORT": -0.2},
@@ -219,9 +219,11 @@ def test_plan_target_orders_whole_shares_and_rejects_short_equity():
         instruments,
         day=date(2025, 1, 6),
     )
-    assert orders[0].symbol == "AAA"
-    assert orders[0].quantity == Decimal("1515")  # round(50,000 / 33)
-    assert any(r.symbol == "SHORT" and r.reason == "short_equity_not_supported" for r in rejected)
+    by_symbol = {o.symbol: o for o in orders}
+    assert by_symbol["AAA"].side == "BUY" and by_symbol["AAA"].quantity == Decimal("1515")
+    assert by_symbol["SHORT"].side == "SELL" and by_symbol["SHORT"].quantity == Decimal("2000")
+    assert by_symbol["SHORT"].target_quantity == Decimal("-2000")
+    assert rejected == []
 
 
 # ---------------------------------------------------------------------------------------
@@ -563,3 +565,114 @@ def test_plan_target_orders_missing_price_does_not_raise_decimal_type_error():
     )
     assert orders == []
     assert any(r.symbol == "AAA" and r.reason == "no_price" for r in rejected)
+
+
+def test_simulator_short_equity_collateral_102_rule_and_cover():
+    days = _days(4)
+    bars = {"AAA": _bars(days, [10.0, 10.0, 12.0, 8.0])}
+    cfg = SimulationConfig(
+        initial_capital=100_000,
+        auto_repay_margin=False,
+        margin_spread=0.0,
+        short_borrow_bps=0.0,
+        short_collateral_ratio=1.02,
+        execution=ExecutionConfig(
+            auction_spread_bps=0, slippage_bps=0, impact_bps=0,
+            commission_per_share=0.0, min_commission=0.0, min_adv_dollars=0,
+        ),
+    )
+    result = AccountingBacktestEngine(cfg).run(
+        weights_by_signal={days[0]: {"AAA": -0.5}, days[2]: {}},
+        trading_days=days,
+        bars_by_symbol=bars,
+        instruments={"AAA": _equity("AAA")},
+    )
+    # Day1 opens a 5,000 share short at 10 -> 50,000 proceeds, 51,000 restricted collateral.
+    exp1 = result.exposure.iloc[1]
+    assert exp1["short_securities"] == pytest.approx(50_000.0)
+    assert exp1["restricted_cash"] == pytest.approx(51_000.0)
+    assert exp1["cash"] == pytest.approx(150_000.0)
+    assert exp1["free_cash"] == pytest.approx(99_000.0)
+    assert result.nav.iloc[1] == pytest.approx(100_000.0)
+    # Day2 price 12: liability 60,000, collateral requirement 61,200, NAV 90,000.
+    exp2 = result.exposure.iloc[2]
+    assert exp2["short_securities"] == pytest.approx(60_000.0)
+    assert exp2["restricted_cash"] == pytest.approx(61_200.0)
+    assert result.nav.iloc[2] == pytest.approx(90_000.0)
+    # Day3 cover at 8 -> gain 10,000 overall; no short left, collateral released.
+    assert result.exposure.iloc[3]["short_securities"] == pytest.approx(0.0)
+    assert result.exposure.iloc[3]["restricted_cash"] == pytest.approx(0.0)
+    assert result.nav.iloc[3] == pytest.approx(110_000.0)
+    assert result.cost_totals["unrealized_gain"] == pytest.approx(10_000.0)
+    assert result.final_trial_balance["balanced"] is True
+    assert any(e["event"] == "short_sale" for e in result.events)
+    assert any(e["event"] == "short_cover" for e in result.events)
+    identity = result.ledger.equity_and_earnings()
+    assert abs(identity["accounting_identity_error"]) <= Decimal("0.0001")
+    # Daily holdings/cash history captured.
+    assert set(result.holdings_history["side"]) == {"short"}
+    day1_cash = result.cash_history[result.cash_history["date"] == days[1].date().isoformat()].iloc[0]
+    assert day1_cash["restricted_cash"] == pytest.approx(51_000.0)
+    assert day1_cash["free_cash"] == pytest.approx(99_000.0)
+
+
+def test_simulator_short_dividend_and_borrow_accrual():
+    days = _days(4)
+    bars = {"AAA": _bars(days, [10.0] * 4, dividends=[0, 0, 1.0, 0])}
+    rates = pd.Series([0.05] * 4, index=days)
+    cfg = SimulationConfig(
+        initial_capital=100_000,
+        auto_repay_margin=False,
+        margin_spread=0.0,
+        short_borrow_bps=365.0,  # 1%/yr -> easy to assert
+        short_collateral_ratio=1.02,
+        execution=ExecutionConfig(
+            auction_spread_bps=0, slippage_bps=0, impact_bps=0,
+            commission_per_share=0.0, min_commission=0.0, min_adv_dollars=0,
+        ),
+    )
+    result = AccountingBacktestEngine(cfg).run(
+        weights_by_signal={days[0]: {"AAA": -0.5}},
+        trading_days=days,
+        bars_by_symbol=bars,
+        instruments={"AAA": _equity("AAA")},
+        policy_rates={"USD": rates},
+    )
+    # Short dividend: shorted shares x 1.0 expense paid in cash.
+    short_qty = abs(result.fills[0].quantity)
+    assert result.cost_totals["dividend_expense"] == pytest.approx(float(short_qty))
+    assert any(e["event"] == "short_dividend_paid" for e in result.events)
+    assert result.cost_totals["short_borrow_expense"] > 0
+    assert result.final_trial_balance["balanced"] is True
+
+
+def test_simulator_cash_sweep_parks_idle_cash_and_disinvests_for_purchase():
+    days = _days(4)
+    bars = {"AAA": _bars(days, [10.0, 10.0, 10.0, 10.0])}
+    rates = pd.Series([0.05] * 4, index=days)
+    cfg = SimulationConfig(
+        initial_capital=100_000,
+        auto_repay_margin=False,
+        cash_sweep_enabled=True,
+        execution=ExecutionConfig(
+            auction_spread_bps=0, slippage_bps=0, impact_bps=0,
+            commission_per_share=0.0, min_commission=0.0, min_adv_dollars=0,
+        ),
+    )
+    result = AccountingBacktestEngine(cfg).run(
+        weights_by_signal={days[0]: {"AAA": 0.5}},
+        trading_days=days,
+        bars_by_symbol=bars,
+        instruments={"AAA": _equity("AAA")},
+        policy_rates={"USD": rates},
+    )
+    # Day0: all 100k parked. Day1: 50k disinvested to buy stock, remaining parked earns interest.
+    assert result.exposure.iloc[0]["parked_cash"] > 100_000.0
+    assert result.exposure.iloc[1]["parked_cash"] == pytest.approx(50_000.0, rel=0.01)
+    assert result.exposure.iloc[1]["operating_cash"] == pytest.approx(0.0, abs=0.01)
+    assert result.cost_totals["interest_income"] > 0
+    # Ledger has both sweep and disinvest entries.
+    descriptions = [e.description for e in result.ledger.entries]
+    assert any("Sweep operating cash" in d for d in descriptions)
+    assert any("Disinvest parked cash" in d for d in descriptions)
+    assert result.final_trial_balance["balanced"] is True

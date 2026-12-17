@@ -2,20 +2,17 @@
 #
 #   docker compose up --build        # backend on http://localhost:8000/api, UI on :3000
 #
-# What stays host-side, by design:
-#   - Norgate Data Updater (Windows-only app): the container reaches it over HTTP via
-#     HEIMDALL_NORGATE_API_URL (below) and auto-syncs the Parquet cache itself, once per day.
-#     `/app/data` lives in a native Docker volume (backend_data, below), not a host bind mount
-#     -- every read/write to it (settings, saved strategies, the Norgate cache, the blotter)
-#     stays inside the Linux VM instead of crossing the Windows<->container filesystem bridge,
-#     which measured 300-800x slower per file access than native (see
-#     docs/ENGINE_ISSUES.md §12 -- that section's fix consolidated the price cache into one
-#     file; this removes the bridge for every other read too, and for the one file that's left).
-#     Trade-off: a host-side `scripts/sync_norgate_cache.py` run can no longer write into the
-#     same place the container reads (a native volume isn't a host directory) -- run it inside
-#     the container instead (`docker compose exec backend python scripts/sync_norgate_cache.py
-#     ...`), or run the whole backend natively (not in Docker) per the Quickstart above, where
-#     there's no bridge in the first place.
+# Primary runtime: backend + frontend + paper IB Gateway + noVNC in Docker.
+#
+# Host-side by design (cannot run in a Linux container):
+#   - Norgate Data Updater (NDU, Windows-only): containers call its HTTP API via
+#     HEIMDALL_NORGATE_API_URL=http://host.docker.internal:38889/api/v1/.
+#   - NDU auto-start supervisor: scripts/setup/ndu_supervisor.py on the Windows host at
+#     :38890; the container calls HEIMDALL_NDU_SUPERVISOR_URL to launch NDU on demand.
+#
+# No local market-data database exists: Norgate data is fetched per run into container memory
+# and discarded. The native Docker volume `backend_data` holds only app state (settings,
+# strategies, portfolios, notebooks, accounting ledger/blotter/run artifacts).
 #
 # The IB Gateway now runs IN the stack (ibgateway service, paper mode). It logs in
 # automatically with the credentials in the project-root .env (IBKR_USERNAME/IBKR_PASSWORD);
@@ -50,8 +47,7 @@ services:
       # makes NDU host access work on plain Docker Engine (Linux) too.
       - "host.docker.internal:host-gateway"
     environment:
-      # Market data is fetched per run in memory from Norgate's NDU HTTP API. The legacy
-      # Parquet-cache auto-sync is OFF by default (no persistent vendor-data cache).
+      # No market-data cache/sync: data is fetched per run in memory from Norgate's NDU.
       HEIMDALL_AUTO_SYNC_ENABLED: "false"
       # Reach the containerized IB Gateway (paper) over the compose network: service name
       # `ibgateway`, port 4004 -- the image exposes its paper API there via socat (the
@@ -61,10 +57,7 @@ services:
       HEIMDALL_IBKR_HOST: ibgateway
       HEIMDALL_IBKR_PORT: "4004"
       # Reach the host's Norgate Data Updater (Windows-only app; this container is Linux).
-      # NDU is a plain HTTP API on :38889 and the `norgatedata` base URL is overridable
-      # (app/data/norgate_feed.py), so the NDU status indicator goes green, the live fallback
-      # leg can pull uncached symbols, and the auto-sync loop refreshes the shared cache
-      # (HEIMDALL_AUTO_SYNC_ENABLED above).
+      # All market data (bars, membership, FX, rates, metadata) is fetched per run in memory.
       HEIMDALL_NORGATE_API_URL: "http://host.docker.internal:38889/api/v1/"
       # NDU auto-start: the container cannot launch a Windows exe itself, so it calls the tiny
       # Windows-host helper scripts/setup/ndu_supervisor.py over host.docker.internal:38890.
@@ -73,15 +66,8 @@ services:
       HEIMDALL_NDU_SUPERVISOR_URL: "http://host.docker.internal:38890"
       # HEIMDALL_NDU_SUPERVISOR_TOKEN: ""
     volumes:
-      # Runtime state: settings/library JSON, the Parquet cache, the blotter. A native Docker
-      # volume, not a host bind mount -- see the file-level comment at the top of this file for
-      # why. Not visible as a plain directory from the host; use `docker compose exec backend
-      # ls /app/data` (or `docker compose cp`) to inspect it, or `docker volume inspect
-      # nordgate_portfolio_terminal_backend_data` for its on-disk location if you need direct
-      # host access. No uid/gid dance needed the way the old bind mount required: the
-      # Dockerfile creates `/app/data` owned by uid 1000 (heimdall) before this mount point is
-      # ever used, and Docker seeds a fresh named volume from the image's existing directory
-      # (contents + ownership) the first time it's mounted -- a bind mount doesn't get that.
+      # Application state only (settings, strategies, portfolios, notebooks, accounting
+      # ledger/blotter/run artifacts) in a native Docker volume -- no vendor market data.
       - backend_data:/app/data
     depends_on:
       ibgateway:
@@ -171,7 +157,5 @@ services:
       - ibgateway
 
 volumes:
-  # Native Docker volume for the backend's /app/data (settings, saved strategies/portfolios,
-  # the Norgate Parquet cache, the blotter) -- see the backend service's `volumes:` comment
-  # above for why this replaced a host bind mount.
+  # Native Docker volume for backend application state (no market data).
   backend_data:

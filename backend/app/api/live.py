@@ -357,9 +357,11 @@ def get_ex_post_performance(
 @router.get("/portfolios/{portfolio_id}/preview", response_model=RebalanceResponse)
 def preview_rebalance(
     portfolio_id: str,
-    min_cash_pct: float = Query(0.0, ge=0.0, lt=1.0),
+    min_cash_pct: float | None = Query(None, ge=0.0, lt=1.0),
     max_gross_leverage: float | None = Query(None, gt=0.0, le=20.0),
 ) -> RebalanceResponse:
+    if min_cash_pct is None:
+        min_cash_pct = load_settings().min_cash_pct
     prepared = _prepare_rebalance(portfolio_id, min_cash_pct, max_gross_leverage)
     if isinstance(prepared, RebalanceResponse):
         return prepared
@@ -460,13 +462,15 @@ def _execute_submission(
 @router.post("/portfolios/{portfolio_id}/rebalance", response_model=RebalanceResponse)
 def submit_rebalance(
     portfolio_id: str,
-    min_cash_pct: float = Query(0.0, ge=0.0, lt=1.0),
+    min_cash_pct: float | None = Query(None, ge=0.0, lt=1.0),
     max_gross_leverage: float | None = Query(None, gt=0.0, le=20.0),
     idempotency_key: str | None = None,
 ) -> RebalanceResponse:
     """Submits a rebalance. `idempotency_key` (optional): send the same value when retrying the
     same submission so the blotter records it only once (a retried HTTP request must not
-    double-log)."""
+    double-log).  Cash floor / leverage come from the global Settings unless explicitly passed."""
+    if min_cash_pct is None:
+        min_cash_pct = load_settings().min_cash_pct
     prepared = _prepare_rebalance(portfolio_id, min_cash_pct, max_gross_leverage)
     if isinstance(prepared, RebalanceResponse):
         return prepared

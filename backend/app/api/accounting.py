@@ -8,34 +8,22 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, model_validator
 
-from app.accounting.execution import ExecutionConfig
-from app.accounting.service import AccountingBacktestRequestData, run_accounting_backtest
+from app.accounting.service import (
+    AccountingBacktestRequestData,
+    MultiSleeveRequestData,
+    SleeveRequestData,
+    run_accounting_backtest,
+    run_accounting_optimize,
+    run_accounting_portfolio,
+)
 from app.accounting.store import LedgerStore
 from app.core.safe_errors import safe_error_message
+from app.core.settings_store import load_settings
 from app.data.norgate_live_source import NorgateLiveSource
 
 router = APIRouter(prefix="/accounting", tags=["accounting"])
 
 _DB_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "accounting.sqlite"
-
-
-class ExecutionParams(BaseModel):
-    max_participation_rate: float = Field(0.03, gt=0, le=1)
-    adv_window: int = Field(30, ge=1, le=252)
-    auction_spread_bps: float = Field(2.0, ge=0)
-    slippage_bps: float = Field(3.0, ge=0)
-    impact_bps: float = Field(5.0, ge=0)
-    commission_per_share: float = Field(0.005, ge=0)
-    min_commission: float = Field(1.0, ge=0)
-    commission_bps: float = Field(0.0, ge=0)
-    futures_commission_per_contract: float = Field(2.5, ge=0)
-    min_price: float = Field(1.0, ge=0)
-    min_adv_dollars: float = Field(1_000_000.0, ge=0)
-    carry_residual: bool = True
-    max_residual_calendar_days: int = Field(5, ge=0, le=60)
-
-    def to_dataclass(self) -> ExecutionConfig:
-        return ExecutionConfig(**self.model_dump())
 
 
 class AccountingBacktestRequest(BaseModel):
@@ -44,20 +32,8 @@ class AccountingBacktestRequest(BaseModel):
     universe_index: str | None = None
     start: date
     end: date
-    base_currency: str = Field("USD", min_length=3, max_length=3)
-    initial_capital: float = Field(1_000_000.0, gt=0)
     lookback_days: int = Field(0, ge=0, le=3650)
     rebalance_frequency: str | None = None
-    execution: ExecutionParams = Field(default_factory=ExecutionParams)
-    cash_parking_spread: float = Field(0.0, ge=0)
-    margin_spread: float = Field(0.01, ge=0)
-    fx_spread_bps: float = Field(5.0, ge=0)
-    allow_margin: bool = True
-    mer_annual: float = Field(0.0, ge=0)
-    default_policy_rate: float = Field(0.0, ge=-0.25, le=1.0)
-    policy_rate_symbols: dict[str, str] = Field(default_factory=dict)
-    fx_symbols: dict[str, str] = Field(default_factory=dict)
-    max_workers: int = Field(8, ge=1, le=32)
 
     @model_validator(mode="after")
     def _validate(self) -> "AccountingBacktestRequest":
@@ -67,6 +43,51 @@ class AccountingBacktestRequest(BaseModel):
             raise ValueError("`start` must be before `end`")
         if self.rebalance_frequency not in (None, "daily", "weekly", "monthly"):
             raise ValueError("rebalance_frequency must be daily, weekly or monthly")
+        return self
+
+
+class SleeveInput(BaseModel):
+    name: str = "Sleeve"
+    code: str
+    symbols: list[str] | None = None
+    universe_index: str | None = None
+    weight: float = 1.0
+
+    @model_validator(mode="after")
+    def _validate(self) -> "SleeveInput":
+        if bool(self.symbols) == bool(self.universe_index):
+            raise ValueError("Each sleeve needs exactly one of `symbols` or `universe_index`")
+        return self
+
+
+class PortfolioRunRequest(BaseModel):
+    sleeves: list[SleeveInput]
+    start: date
+    end: date
+    lookback_days: int = Field(0, ge=0, le=3650)
+    rebalance_frequency: str | None = None
+
+    @model_validator(mode="after")
+    def _validate(self) -> "PortfolioRunRequest":
+        if not self.sleeves:
+            raise ValueError("At least one sleeve is required")
+        if self.start >= self.end:
+            raise ValueError("`start` must be before `end`")
+        if self.rebalance_frequency not in (None, "daily", "weekly", "monthly"):
+            raise ValueError("rebalance_frequency must be daily, weekly or monthly")
+        return self
+
+
+class OptimizeRequest(PortfolioRunRequest):
+    optimize_mode: str = "risk_aversion"
+    risk_aversion: float = Field(5.0, gt=0)
+    target_tracking_error: float = Field(0.10, gt=0, le=2.0)
+    bounds: dict[str, list[float]] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_mode(self) -> "OptimizeRequest":
+        if self.optimize_mode not in ("risk_aversion", "target_te"):
+            raise ValueError("optimize_mode must be risk_aversion or target_te")
         return self
 
 
@@ -173,34 +194,88 @@ def get_capabilities() -> dict:
         return {"connected": False, "error": safe_error_message(exc, "probe_capabilities")}
 
 
+def _run_response(result) -> AccountingBacktestResponse:
+    return _serialize_result(result)
+
+
 @router.post("/backtest/run", response_model=AccountingBacktestResponse)
 def run_accounting_backtest_route(request: AccountingBacktestRequest) -> AccountingBacktestResponse:
-    data = AccountingBacktestRequestData(
+    settings = load_settings()
+    data = AccountingBacktestRequestData.from_settings(
+        settings,
         code=request.code,
         symbols=request.symbols,
         universe_index=request.universe_index,
         start=request.start,
         end=request.end,
-        base_currency=request.base_currency.upper(),
-        initial_capital=request.initial_capital,
         lookback_days=request.lookback_days,
         rebalance_frequency=request.rebalance_frequency,
-        execution=request.execution.to_dataclass(),
-        cash_parking_spread=request.cash_parking_spread,
-        margin_spread=request.margin_spread,
-        fx_spread_bps=request.fx_spread_bps,
-        allow_margin=request.allow_margin,
-        mer_annual=request.mer_annual,
-        default_policy_rate=request.default_policy_rate,
-        policy_rate_symbols=dict(request.policy_rate_symbols),
-        fx_symbols=dict(request.fx_symbols),
-        max_workers=request.max_workers,
     )
     try:
         result = run_accounting_backtest(data)
     except Exception as exc:  # noqa: BLE001 - surface errors cleanly, same as /backtest/run
         return AccountingBacktestResponse(
             ok=False, error=safe_error_message(exc, "accounting_backtest")
+        )
+    return _serialize_result(result)
+
+
+def _to_sleeves(sleeves: list[SleeveInput]) -> list[SleeveRequestData]:
+    return [
+        SleeveRequestData(
+            name=s.name, code=s.code, symbols=s.symbols,
+            universe_index=s.universe_index, weight=s.weight,
+        )
+        for s in sleeves
+    ]
+
+
+@router.post("/portfolio/run", response_model=AccountingBacktestResponse)
+def run_portfolio_backtest_route(request: PortfolioRunRequest) -> AccountingBacktestResponse:
+    settings = load_settings()
+    data = MultiSleeveRequestData.from_settings(
+        settings,
+        sleeves=_to_sleeves(request.sleeves),
+        start=request.start,
+        end=request.end,
+        lookback_days=request.lookback_days,
+        rebalance_frequency=request.rebalance_frequency,
+        optimize_mode="blend",
+    )
+    try:
+        result = run_accounting_portfolio(data)
+    except Exception as exc:  # noqa: BLE001
+        return AccountingBacktestResponse(
+            ok=False, error=safe_error_message(exc, "accounting_portfolio")
+        )
+    return _serialize_result(result)
+
+
+@router.post("/optimize", response_model=AccountingBacktestResponse)
+def run_optimize_route(request: OptimizeRequest) -> AccountingBacktestResponse:
+    settings = load_settings()
+    bounds = {
+        name: (float(pair[0]), float(pair[1]))
+        for name, pair in request.bounds.items()
+        if len(pair) == 2
+    }
+    data = MultiSleeveRequestData.from_settings(
+        settings,
+        sleeves=_to_sleeves(request.sleeves),
+        start=request.start,
+        end=request.end,
+        lookback_days=request.lookback_days,
+        rebalance_frequency=request.rebalance_frequency,
+        optimize_mode=request.optimize_mode,
+        risk_aversion=request.risk_aversion,
+        target_tracking_error=request.target_tracking_error,
+        bounds=bounds,
+    )
+    try:
+        result = run_accounting_optimize(data)
+    except Exception as exc:  # noqa: BLE001
+        return AccountingBacktestResponse(
+            ok=False, error=safe_error_message(exc, "accounting_optimize")
         )
     return _serialize_result(result)
 

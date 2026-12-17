@@ -1,19 +1,30 @@
 from fastapi.testclient import TestClient
 
 
-def test_list_universes_includes_known_suggestions(client: TestClient):
+def test_list_universes_uses_live_indices(client: TestClient, monkeypatch):
+    import app.api.universes as universes_mod
+
+    class FakeService:
+        def list_indices(self):
+            return ["S&P TSX 60", "S&P TSX Composite"]
+
+    monkeypatch.setattr(universes_mod, "get_research_service", lambda: FakeService())
     resp = client.get("/api/universes")
     assert resp.status_code == 200
-    body = resp.json()
-    names = {u["index"] for u in body["universes"]}
-    # KNOWN_UNIVERSES are always suggested, cached or not, so a fresh/empty cache still shows
-    # a non-empty dropdown.
-    assert "S&P 500" in names
-    assert "Dow Jones Industrial Average" in names
+    names = {u["index"] for u in resp.json()["universes"]}
+    assert names == {"S&P TSX 60", "S&P TSX Composite"}
+    for option in resp.json()["universes"]:
+        assert isinstance(option["available"], bool)
 
 
-def test_list_universes_marks_cache_status(client: TestClient):
+def test_list_universes_falls_back_to_known_when_ndu_offline(client: TestClient, monkeypatch):
+    import app.api.universes as universes_mod
+
+    def boom():
+        raise RuntimeError("NDU offline")
+
+    monkeypatch.setattr(universes_mod, "get_research_service", boom)
     resp = client.get("/api/universes")
-    body = resp.json()
-    for option in body["universes"]:
-        assert isinstance(option["cached"], bool)
+    assert resp.status_code == 200
+    names = {u["index"] for u in resp.json()["universes"]}
+    assert "S&P TSX 60" in names

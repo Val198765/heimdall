@@ -21,7 +21,33 @@ _lock = threading.Lock()
 
 class EngineSettings(BaseModel):
     rebalance_frequency: str = "daily"  # daily | weekly | monthly
+    base_currency: str = "CAD"
+    min_cash_pct: float = 0.0
     max_gross_leverage: float = 1.0
+
+    # Accounting engine defaults (the single place UI pages read these from; individual pages
+    # no longer expose cost/cash/leverage knobs).
+    max_participation_rate: float = 0.03
+    adv_window: int = 30
+    auction_spread_bps: float = 2.0
+    impact_bps: float = 5.0
+    commission_per_share: float = 0.005
+    min_commission: float = 1.0
+    futures_commission_per_contract: float = 2.5
+    min_price: float = 1.0
+    min_adv_dollars: float = 1_000_000.0
+    carry_residual: bool = True
+    max_residual_calendar_days: int = 5
+    cash_parking_spread: float = 0.0
+    fx_spread_bps: float = 5.0
+    allow_margin: bool = True
+    auto_repay_margin: bool = True
+    default_policy_rate: float = 0.0
+    policy_rate_symbols: dict[str, str] = {}
+    fx_symbols: dict[str, str] = {}
+    delisting_grace_sessions: int = 5
+    delisting_haircut_bps: float = 1000.0
+    norgate_max_workers: int = 8
     # Flat fallback annual rate used both for Sharpe/Sortino (risk-free rate) and as the
     # financing base rate (SOFR/T-bill proxy) -- the same synced historical short-rate series
     # (`app/core/risk_free_rates.py`, once `scripts/sync_risk_free_rates.py` has run) replaces
@@ -104,4 +130,43 @@ def default_tax_model(settings: EngineSettings) -> TaxModel:
         dividend_rate=settings.tax_dividend_rate,
         wash_sale_enabled=settings.tax_wash_sale_enabled,
         additional_rate=settings.tax_additional_rate,
+    )
+
+
+def default_execution_config(settings: EngineSettings):
+    from app.accounting.execution import ExecutionConfig
+
+    return ExecutionConfig(
+        max_participation_rate=settings.max_participation_rate,
+        adv_window=settings.adv_window,
+        auction_spread_bps=settings.auction_spread_bps,
+        slippage_bps=settings.slippage_bps,
+        impact_bps=settings.impact_bps,
+        commission_per_share=settings.commission_per_share,
+        min_commission=settings.min_commission,
+        commission_bps=settings.commission_bps,
+        futures_commission_per_contract=settings.futures_commission_per_contract,
+        min_price=settings.min_price,
+        min_adv_dollars=settings.min_adv_dollars,
+        carry_residual=settings.carry_residual,
+        max_residual_calendar_days=settings.max_residual_calendar_days,
+    )
+
+
+def default_simulation_config(settings: EngineSettings):
+    from app.accounting.simulator import SimulationConfig
+
+    return SimulationConfig(
+        base_currency=settings.base_currency,
+        initial_capital=settings.aum,
+        execution=default_execution_config(settings),
+        cash_parking_spread=settings.cash_parking_spread,
+        margin_spread=settings.financing_spread,
+        fx_spread_bps=settings.fx_spread_bps,
+        allow_margin=settings.allow_margin,
+        mer_annual=settings.mer_annual,
+        auto_repay_margin=settings.auto_repay_margin,
+        default_policy_rate=settings.default_policy_rate,
+        delisting_grace_sessions=settings.delisting_grace_sessions,
+        delisting_haircut_bps=settings.delisting_haircut_bps,
     )

@@ -5,102 +5,107 @@ import { apiGet, apiPost, apiPut } from "@/lib/api";
 
 type EngineSettings = {
   rebalance_frequency: string;
+  base_currency: string;
+  min_cash_pct: number;
   max_gross_leverage: number;
-  risk_free_rate: number;
   aum: number;
-  commission_bps: number;
+  risk_free_rate: number;
   slippage_bps: number;
+  commission_bps: number;
   mer_annual: number;
   financing_spread: number;
-  collateral_haircut: number;
-  short_borrow_bps: number;
-  margin_mode: "institutional" | "reg_t";
-  reg_t_initial_margin_long: number;
-  reg_t_initial_margin_short: number;
-  reg_t_maintenance_margin_long: number;
-  reg_t_maintenance_margin_short: number;
-  allow_revolver: boolean;
-  tax_enabled: boolean;
-  tax_short_term_rate: number;
-  tax_long_term_rate: number;
-  tax_dividend_rate: number;
-  tax_wash_sale_enabled: boolean;
-  tax_additional_rate: number;
-  agent_api_key: string;
-  agent_base_url: string;
-  agent_model: string;
+  max_participation_rate: number;
+  adv_window: number;
+  auction_spread_bps: number;
+  impact_bps: number;
+  commission_per_share: number;
+  min_commission: number;
+  futures_commission_per_contract: number;
+  min_price: number;
+  min_adv_dollars: number;
+  carry_residual: boolean;
+  max_residual_calendar_days: number;
+  cash_parking_spread: number;
+  fx_spread_bps: number;
+  allow_margin: boolean;
+  auto_repay_margin: boolean;
+  default_policy_rate: number;
+  policy_rate_symbols: Record<string, string>;
+  fx_symbols: Record<string, string>;
+  delisting_grace_sessions: number;
+  delisting_haircut_bps: number;
+  [key: string]: unknown;
 };
 
-type DataCoverage = {
-  prices: { symbol_count: number; earliest_first_date: string | null; latest_last_date: string | null; symbols_with_errors: string[] };
-  membership: { index: string; symbol_count: number; first_date: string | null; last_date: string | null; synced_at: string | null }[];
-  classifications: { synced: boolean; symbol_count: number; synced_at: string | null };
+type NduStatus = {
+  ndu_connected: boolean;
+  launch_mode: string;
+  auto_start_enabled: boolean;
+  supervisor_configured: boolean;
 };
 
-type RiskFreeRateStatus = {
-  synced: boolean;
-  start_date: string | null;
-  end_date: string | null;
-  latest_rate_pct: number | null;
-};
+function parseSymbolMap(text: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const part of text.split(/[,\n]/)) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const idx = trimmed.indexOf(":");
+    if (idx <= 0) continue;
+    out[trimmed.slice(0, idx).trim().toUpperCase()] = trimmed.slice(idx + 1).trim();
+  }
+  return out;
+}
 
-type AutoSyncStatus = {
-  last_checked_at: string | null;
-  last_sync_started_at: string | null;
-  last_sync_finished_at: string | null;
-  last_sync_ok: boolean | null;
-  last_attempt_date: string | null;
-  last_error: string | null;
-  latest_cached_trading_day: string | null;
-  is_running: boolean;
-  sync_progress: {
-    status?: string;
-    phase?: string;
-    done?: number | null;
-    total?: number | null;
-    current?: string | null;
-    updated_at?: string | null;
-  } | null;
-};
+function formatSymbolMap(map: Record<string, string>): string {
+  return Object.entries(map)
+    .map(([k, v]) => `${k}:${v}`)
+    .join(", ");
+}
+
+function Field({
+  label,
+  hint,
+  children,
+}: {
+  label: string;
+  hint?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <label className="block">
+      <span className="panel-label mb-1 block">{label}</span>
+      {children}
+      {hint && (
+        <span className="mt-1 block text-[10.5px]" style={{ color: "var(--text-muted)" }}>
+          {hint}
+        </span>
+      )}
+    </label>
+  );
+}
 
 export default function SettingsPage() {
   const [settings, setSettings] = useState<EngineSettings | null>(null);
   const [status, setStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
-  const [coverage, setCoverage] = useState<DataCoverage | null>(null);
-  const [rfStatus, setRfStatus] = useState<RiskFreeRateStatus | null>(null);
-  const [autoSync, setAutoSync] = useState<AutoSyncStatus | null>(null);
-  const [syncTrigger, setSyncTrigger] = useState<"idle" | "starting" | "error">("idle");
+  const [ndu, setNdu] = useState<NduStatus | null>(null);
+  const [nduStarting, setNduStarting] = useState(false);
+  const [policyRateText, setPolicyRateText] = useState("");
+  const [fxSymbolsText, setFxSymbolsText] = useState("");
 
-  useEffect(() => {
-    apiGet<EngineSettings>("/settings").then(setSettings).catch(() => setStatus("error"));
-    apiGet<DataCoverage>("/data-coverage").then(setCoverage).catch(() => {});
-    apiGet<RiskFreeRateStatus>("/settings/risk-free-rate-status").then(setRfStatus).catch(() => {});
-  }, []);
-
-  // Poll the auto-sync status -- fast (5s) while a sync is running so the progress bar moves,
-  // slow (30s) otherwise. Re-creates the interval only when the running flag flips.
-  useEffect(() => {
-    const loadAutoSync = () =>
-      apiGet<AutoSyncStatus>("/data-status/auto-sync").then(setAutoSync).catch(() => {});
-    loadAutoSync();
-    const ms = autoSync?.is_running ? 5_000 : 30_000;
-    const t = setInterval(loadAutoSync, ms);
-    return () => clearInterval(t);
-  }, [autoSync?.is_running]);
-
-  const triggerSync = async () => {
-    setSyncTrigger("starting");
-    try {
-      await apiPost<{ ok: boolean }>("/data-status/auto-sync/trigger", {});
-      setSyncTrigger("idle");
-    } catch {
-      // 409 = already running (or a network error) -- re-read so the UI matches reality.
-      setSyncTrigger("error");
-    }
-    apiGet<AutoSyncStatus>("/data-status/auto-sync").then(setAutoSync).catch(() => {});
+  const refreshNdu = () => {
+    apiGet<NduStatus>("/data-status/ndu").then(setNdu).catch(() => setNdu(null));
   };
 
-  const syncBusy = autoSync?.is_running || syncTrigger === "starting";
+  useEffect(() => {
+    apiGet<EngineSettings>("/settings")
+      .then((s) => {
+        setSettings(s);
+        setPolicyRateText(formatSymbolMap(s.policy_rate_symbols ?? {}));
+        setFxSymbolsText(formatSymbolMap(s.fx_symbols ?? {}));
+      })
+      .catch(() => setStatus("error"));
+    apiGet<NduStatus>("/data-status/ndu").then(setNdu).catch(() => setNdu(null));
+  }, []);
 
   if (!settings) {
     return <p style={{ color: "var(--text-muted)" }}>Loading settings…</p>;
@@ -108,40 +113,108 @@ export default function SettingsPage() {
 
   const update = <K extends keyof EngineSettings>(key: K, value: EngineSettings[K]) => {
     setSettings({ ...settings, [key]: value });
+    setStatus("idle");
   };
-
-  // Reg T margin percentages are meaningful only within a sane range -- guards against a typo
-  // (e.g. "10" instead of "50") silently saving as a materially wrong regulatory floor.
-  const clampPct = (raw: string): number => {
-    const pct = parseFloat(raw);
-    if (Number.isNaN(pct)) return 0;
-    return Math.min(Math.max(pct, 0), 200) / 100;
-  };
+  const num = (key: keyof EngineSettings, value: string) =>
+    update(key, (Number.isFinite(Number(value)) ? Number(value) : 0) as never);
 
   const save = async () => {
     setStatus("saving");
     try {
-      await apiPut<EngineSettings>("/settings", settings);
+      const payload: EngineSettings = {
+        ...settings,
+        policy_rate_symbols: parseSymbolMap(policyRateText),
+        fx_symbols: parseSymbolMap(fxSymbolsText),
+      };
+      const saved = await apiPut<EngineSettings>("/settings", payload);
+      setSettings(saved);
       setStatus("saved");
     } catch {
       setStatus("error");
     }
   };
 
+  const startNdu = async () => {
+    setNduStarting(true);
+    try {
+      await apiPost("/data-status/ndu/start", {});
+      refreshNdu();
+    } finally {
+      setNduStarting(false);
+    }
+  };
+
   return (
-    <div>
-      <h1 className="text-sm font-semibold tracking-tight">Engine Settings</h1>
-      <p className="mt-1 text-[12px]" style={{ color: "var(--text-muted)" }}>
-        Requirements every backtest and live run reads from — rebalance timing, leverage
-        limits, and the cost/financing model. Universe and benchmark are chosen per run
-        (Strategy Console / Portfolio Builder / Risk &amp; Optimization), not here. Any of this
-        can be overridden per run without changing these defaults.
-      </p>
+    <div className="flex flex-col gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-sm font-semibold tracking-tight">Settings</h1>
+          <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+            One place for all engine defaults. Backtests always use whole shares, dividends and
+            splits; individual pages only ask for strategy code, universe and dates.
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+            {status === "saved" ? "Saved" : status === "error" ? "Save failed" : ""}
+          </span>
+          <button className="btn-primary" onClick={() => void save()} disabled={status === "saving"}>
+            {status === "saving" ? "Saving…" : "Save settings"}
+          </button>
+        </div>
+      </div>
 
-      <div className="mt-4 grid gap-4 lg:grid-cols-2">
-        <div className="panel grid gap-5 p-5">
-          <div className="panel-label">Rebalance</div>
+      {/* Norgate / data */}
+      <section className="panel p-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="panel-label">Data Source — Norgate Data Updater (live, no local market-data store)</div>
+            <div className="mt-1 flex items-center gap-2 text-[12px]">
+              <span
+                className="h-2 w-2 rounded-full"
+                style={{ background: ndu?.ndu_connected ? "var(--status-good)" : "var(--status-critical)" }}
+              />
+              {ndu?.ndu_connected ? "Connected to NDU" : "NDU not reachable"}
+              {ndu && (
+                <span style={{ color: "var(--text-muted)" }}>
+                  · launch mode: {ndu.launch_mode}
+                  {ndu.supervisor_configured ? " (host supervisor configured)" : ""}
+                </span>
+              )}
+            </div>
+          </div>
+          <div className="flex gap-2">
+            <button className="rounded px-2 py-1 text-[11px]" style={{ background: "var(--panel-raised)" }} onClick={refreshNdu}>
+              Refresh
+            </button>
+            {ndu && !ndu.ndu_connected && (
+              <button className="btn-primary" onClick={() => void startNdu()} disabled={nduStarting}>
+                {nduStarting ? "Starting NDU…" : "Start NDU"}
+              </button>
+            )}
+          </div>
+        </div>
+        <p className="mt-2 text-[10.5px]" style={{ color: "var(--text-muted)" }}>
+          Market data is requested from Norgate per run into memory and discarded. Only strategy
+          code, settings, notebooks and our own accounting ledger are stored locally.
+        </p>
+      </section>
 
+      {/* Portfolio defaults */}
+      <section className="panel p-3">
+        <div className="panel-label mb-2">Portfolio Defaults</div>
+        <div className="grid grid-cols-2 gap-3 md:grid-cols-3 lg:grid-cols-5">
+          <Field label="Base currency" hint="3-letter code (e.g. CAD, USD)">
+            <input
+              className="input"
+              maxLength={3}
+              value={settings.base_currency}
+              onChange={(e) => update("base_currency", e.target.value.toUpperCase())}
+            />
+          </Field>
+          <Field label="Initial capital (AUM)">
+            <input className="input" type="number" value={settings.aum} onChange={(e) => num("aum", e.target.value)} />
+          </Field>
           <Field label="Rebalance frequency">
             <select
               className="input"
@@ -153,552 +226,165 @@ export default function SettingsPage() {
               <option value="monthly">Monthly</option>
             </select>
           </Field>
-          <p className="-mt-3 text-[11px]" style={{ color: "var(--text-muted)" }}>
-            Default cadence for live rebalancing and any run that doesn&apos;t declare its own
-            <code className="tabular"> REBALANCE_FREQUENCY</code> in strategy code. Execution is
-            always next close / MOC auction (signal N → execute N+1).
-          </p>
-        </div>
-
-        <div className="panel grid gap-5 p-5">
-          <div className="panel-label">Cost &amp; Financing Model</div>
-
-          <Field label="AUM ($)">
+          <Field label="Min cash on hand (%)">
             <input
-              type="number"
-              step="100000"
               className="input"
-              value={settings.aum}
-              onChange={(e) => update("aum", parseFloat(e.target.value) || 0)}
+              type="number"
+              step="0.5"
+              value={settings.min_cash_pct * 100}
+              onChange={(e) => num("min_cash_pct", String(Number(e.target.value) / 100))}
             />
           </Field>
-
-          <div className="grid grid-cols-2 gap-3">
-            <Field label="Commission (bps of turnover)">
-              <input
-                type="number"
-                step="0.5"
-                className="input"
-                value={settings.commission_bps}
-                onChange={(e) => update("commission_bps", parseFloat(e.target.value) || 0)}
-              />
-            </Field>
-            <Field label="Slippage (bps of turnover)">
-              <input
-                type="number"
-                step="0.5"
-                className="input"
-                value={settings.slippage_bps}
-                onChange={(e) => update("slippage_bps", parseFloat(e.target.value) || 0)}
-              />
-            </Field>
-          </div>
-
-          <Field label="MER — management fee (annual %)">
+          <Field label="Max gross leverage (x)">
             <input
+              className="input"
               type="number"
               step="0.1"
-              className="input"
-              value={settings.mer_annual * 100}
-              onChange={(e) => update("mer_annual", (parseFloat(e.target.value) || 0) / 100)}
-            />
-          </Field>
-
-          <div className="grid grid-cols-2 gap-3">
-            <Field label="Risk-free / financing base rate (annual %)">
-              <input
-                type="number"
-                step="0.1"
-                className="input"
-                value={settings.risk_free_rate * 100}
-                onChange={(e) => update("risk_free_rate", (parseFloat(e.target.value) || 0) / 100)}
-              />
-            </Field>
-            <Field label="Financing spread (%)">
-              <input
-                type="number"
-                step="0.1"
-                className="input"
-                value={settings.financing_spread * 100}
-                onChange={(e) => update("financing_spread", (parseFloat(e.target.value) || 0) / 100)}
-              />
-            </Field>
-          </div>
-          <p className="-mt-3 text-[11px]" style={{ color: "var(--text-muted)" }}>
-            One fallback rate for both Sharpe/Sortino and financing cost — used flat only until
-            the historical daily series is synced, below.
-          </p>
-          <RiskFreeRateStatusNote rfStatus={rfStatus} />
-
-          <Field label="Margin mode">
-            <select
-              className="input"
-              value={settings.margin_mode}
-              onChange={(e) => update("margin_mode", e.target.value as "institutional" | "reg_t")}
-            >
-              <option value="institutional">Institutional (stock-loan/repo collateral)</option>
-              <option value="reg_t">Reg T / FINRA Rule 4210</option>
-            </select>
-          </Field>
-
-          {settings.margin_mode === "institutional" && (
-            <Field label="Collateral haircut (% — 102% is standard securities-lending/repo margin)">
-              <input
-                type="number"
-                step="0.5"
-                className="input"
-                value={settings.collateral_haircut * 100}
-                onChange={(e) => update("collateral_haircut", (parseFloat(e.target.value) || 0) / 100)}
-              />
-            </Field>
-          )}
-
-          {settings.margin_mode === "reg_t" && (
-            <>
-              <div className="grid grid-cols-2 gap-3">
-                <Field label="Initial margin — long (%)">
-                  <input
-                    type="number"
-                    step="1"
-                    className="input"
-                    value={settings.reg_t_initial_margin_long * 100}
-                    onChange={(e) => update("reg_t_initial_margin_long", clampPct(e.target.value))}
-                  />
-                </Field>
-                <Field label="Initial margin — short (%)">
-                  <input
-                    type="number"
-                    step="1"
-                    className="input"
-                    value={settings.reg_t_initial_margin_short * 100}
-                    onChange={(e) => update("reg_t_initial_margin_short", clampPct(e.target.value))}
-                  />
-                </Field>
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <Field label="Maintenance margin — long (%)">
-                  <input
-                    type="number"
-                    step="1"
-                    className="input"
-                    value={settings.reg_t_maintenance_margin_long * 100}
-                    onChange={(e) => update("reg_t_maintenance_margin_long", clampPct(e.target.value))}
-                  />
-                </Field>
-                <Field label="Maintenance margin — short (%)">
-                  <input
-                    type="number"
-                    step="1"
-                    className="input"
-                    value={settings.reg_t_maintenance_margin_short * 100}
-                    onChange={(e) => update("reg_t_maintenance_margin_short", clampPct(e.target.value))}
-                  />
-                </Field>
-              </div>
-              <p className="-mt-3 text-[11px]" style={{ color: "var(--text-muted)" }}>
-                Defaults are the actual Reg T / FINRA 4210 regulatory floors (values are clamped
-                to a 0–200% sanity range). This prices financing using these static percentages
-                and, day by day, checks the FINRA 4210 maintenance requirement against actual
-                ledger equity — see <code className="tabular">app/engine/margin_ledger.py</code>.
-                Not real portfolio margining (TIMS/scenario-based).
-              </p>
-
-              <Field label="Allow revolver (external credit line for extra leverage)">
-                <div className="flex items-center gap-2 text-sm">
-                  <input
-                    id="allow-revolver-toggle"
-                    type="checkbox"
-                    checked={settings.allow_revolver}
-                    onChange={(e) => update("allow_revolver", e.target.checked)}
-                  />
-                  <label htmlFor="allow-revolver-toggle">
-                    {settings.allow_revolver ? "Enabled" : "Disabled (default)"}
-                  </label>
-                </div>
-              </Field>
-              <p className="-mt-3 text-[11px]" style={{ color: "var(--text-muted)" }}>
-                Off by default: a FINRA 4210 maintenance breach with no revolver triggers a real
-                forced-liquidation event in the backtest, scaling exposure back down to the
-                compliant level. Turning this on lets the fund draw a persistent revolver balance
-                instead (interest accrues daily; paid down automatically as free cash allows) —
-                this is a fund-level override: turning it off here disables the revolver for
-                every sleeve regardless of each sleeve&apos;s own setting in Portfolio Builder.
-              </p>
-            </>
-          )}
-
-          <Field label="Short borrow fee (bps/yr — stock-loan fee on short exposure)">
-            <input
-              type="number"
-              step="1"
-              className="input"
-              value={settings.short_borrow_bps}
-              onChange={(e) => update("short_borrow_bps", parseFloat(e.target.value) || 0)}
-            />
-          </Field>
-          <p className="-mt-3 text-[11px]" style={{ color: "var(--text-muted)" }}>
-            Short collateral is funded first from this fund&apos;s own unencumbered long
-            exposure (ratio-adjusted per the selected margin mode), then the revolver for any
-            shortfall — see <code className="tabular">app/analytics/costs.py</code>.
-          </p>
-
-          <Field label="Max gross leverage">
-            <input
-              type="number"
-              step="0.1"
-              className="input"
               value={settings.max_gross_leverage}
-              onChange={(e) => update("max_gross_leverage", parseFloat(e.target.value) || 0)}
+              onChange={(e) => num("max_gross_leverage", e.target.value)}
             />
           </Field>
         </div>
-      </div>
+      </section>
 
-      <div className="panel mt-4 grid gap-5 p-5">
-        <div className="panel-label">Tax Modeling</div>
-        <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-          US federal tax-lot estimation (FIFO cost basis, short/long-term rates, wash-sale
-          disallowance) — only takes effect on a run with <code className="tabular">whole_shares</code>{" "}
-          enabled (the &quot;Whole shares&quot; toggle in Strategy Console / Portfolio Builder /
-          Risk &amp; Optimization); a continuous-weight run has no real share lots to track. This
-          default applies whenever a run doesn&apos;t specify its own tax settings — see{" "}
-          <code className="tabular">app/analytics/taxes.py</code>.
-        </p>
-
-        <Field label="Enable tax modeling by default">
-          <div className="flex items-center gap-2 text-sm">
+      {/* Execution */}
+      <section className="panel p-3">
+        <div className="panel-label mb-2">End-of-Day Auction Execution &amp; Filters</div>
+        <div className="grid grid-cols-2 gap-3 md:grid-cols-3 lg:grid-cols-5">
+          <Field label="Max % of ADV per day" hint="Participation cap; excess carries as residual">
             <input
-              id="tax-enabled-toggle"
-              type="checkbox"
-              checked={settings.tax_enabled}
-              onChange={(e) => update("tax_enabled", e.target.checked)}
+              className="input"
+              type="number"
+              step="0.5"
+              value={settings.max_participation_rate * 100}
+              onChange={(e) => num("max_participation_rate", String(Number(e.target.value) / 100))}
             />
-            <label htmlFor="tax-enabled-toggle">
-              {settings.tax_enabled ? "Enabled" : "Disabled (default)"}
-            </label>
-          </div>
-        </Field>
-
-        {settings.tax_enabled && (
-          <>
-            <div className="grid grid-cols-2 gap-3">
-              <Field label="Short-term capital gains rate (%)">
-                <input
-                  type="number"
-                  step="1"
-                  className="input"
-                  value={settings.tax_short_term_rate * 100}
-                  onChange={(e) => update("tax_short_term_rate", (parseFloat(e.target.value) || 0) / 100)}
-                />
-              </Field>
-              <Field label="Long-term capital gains rate (%)">
-                <input
-                  type="number"
-                  step="1"
-                  className="input"
-                  value={settings.tax_long_term_rate * 100}
-                  onChange={(e) => update("tax_long_term_rate", (parseFloat(e.target.value) || 0) / 100)}
-                />
-              </Field>
-            </div>
-            <div className="grid grid-cols-2 gap-3">
-              <Field label="Dividend income rate (%)">
-                <input
-                  type="number"
-                  step="1"
-                  className="input"
-                  value={settings.tax_dividend_rate * 100}
-                  onChange={(e) => update("tax_dividend_rate", (parseFloat(e.target.value) || 0) / 100)}
-                />
-              </Field>
-              <Field label="Additional rate — state/local/NIIT (%)">
-                <input
-                  type="number"
-                  step="1"
-                  className="input"
-                  value={settings.tax_additional_rate * 100}
-                  onChange={(e) => update("tax_additional_rate", (parseFloat(e.target.value) || 0) / 100)}
-                />
-              </Field>
-            </div>
-            <Field label="Wash-sale disallowance (26 U.S.C. §1091)">
-              <div className="flex items-center gap-2 text-sm">
-                <input
-                  id="wash-sale-toggle"
-                  type="checkbox"
-                  checked={settings.tax_wash_sale_enabled}
-                  onChange={(e) => update("tax_wash_sale_enabled", e.target.checked)}
-                />
-                <label htmlFor="wash-sale-toggle">
-                  {settings.tax_wash_sale_enabled ? "Enabled (default)" : "Disabled"}
-                </label>
-              </div>
-            </Field>
-          </>
-        )}
-      </div>
-
-      <div className="panel mt-4 grid gap-5 p-5">
-        <div className="panel-label">Assistant (in-app agent)</div>
-        <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-          Drives the /assistant chat loop (docs/AUDIT_PLAN.md §6.4). Any OpenAI-compatible
-          chat-completions endpoint works — OpenAI, or a local server like
-          <code className="tabular"> http://localhost:11434/v1</code> (ollama). The API key is
-          stored in the local gitignored settings file. Empty fields fall back to the
-          HEIMDALL_AGENT_* environment defaults.
-        </p>
-        <Field label="API key">
-          <input
-            type="password"
-            className="input"
-            placeholder="sk-…"
-            value={settings.agent_api_key}
-            onChange={(e) => update("agent_api_key", e.target.value)}
-          />
-        </Field>
-        <Field label="Provider base URL">
-          <input
-            className="input"
-            placeholder="https://api.openai.com/v1"
-            value={settings.agent_base_url}
-            onChange={(e) => update("agent_base_url", e.target.value)}
-          />
-        </Field>
-        <Field label="Model">
-          <input
-            className="input"
-            placeholder="gpt-4o-mini"
-            value={settings.agent_model}
-            onChange={(e) => update("agent_model", e.target.value)}
-          />
-        </Field>
-      </div>
-
-      <div className="mt-4 flex items-center gap-3">
-        <button onClick={save} className="btn-primary">
-          Save settings
-        </button>
-        {status === "saving" && <span className="text-[12px]" style={{ color: "var(--text-muted)" }}>Saving…</span>}
-        {status === "saved" && <span className="text-[12px]" style={{ color: "var(--status-good)" }}>Saved</span>}
-        {status === "error" && <span className="text-[12px]" style={{ color: "var(--status-critical)" }}>Failed to save</span>}
-      </div>
-
-      <div className="panel mt-4 p-5">
-        <div className="mb-3 flex items-center justify-between gap-3">
-          <span className="panel-label">Data Cache Coverage</span>
-          <button
-            onClick={triggerSync}
-            disabled={syncBusy}
-            className="rounded border px-2.5 py-1 text-[11px] transition-colors"
-            style={{
-              borderColor: "var(--border)",
-              color: syncBusy ? "var(--text-muted)" : "var(--series-1)",
-              cursor: syncBusy ? "default" : "pointer",
-            }}
-          >
-            {syncBusy ? "Syncing…" : "Sync now"}
-          </button>
+          </Field>
+          <Field label="ADV window (trading days)">
+            <input className="input" type="number" value={settings.adv_window} onChange={(e) => num("adv_window", e.target.value)} />
+          </Field>
+          <Field label="Auction spread (bps)">
+            <input className="input" type="number" step="0.5" value={settings.auction_spread_bps} onChange={(e) => num("auction_spread_bps", e.target.value)} />
+          </Field>
+          <Field label="Slippage (bps)">
+            <input className="input" type="number" step="0.5" value={settings.slippage_bps} onChange={(e) => num("slippage_bps", e.target.value)} />
+          </Field>
+          <Field label="Impact at full cap (bps)">
+            <input className="input" type="number" step="0.5" value={settings.impact_bps} onChange={(e) => num("impact_bps", e.target.value)} />
+          </Field>
+          <Field label="Commission per share">
+            <input className="input" type="number" step="0.001" value={settings.commission_per_share} onChange={(e) => num("commission_per_share", e.target.value)} />
+          </Field>
+          <Field label="Min commission (per order)">
+            <input className="input" type="number" step="0.5" value={settings.min_commission} onChange={(e) => num("min_commission", e.target.value)} />
+          </Field>
+          <Field label="Futures commission / contract">
+            <input className="input" type="number" step="0.1" value={settings.futures_commission_per_contract} onChange={(e) => num("futures_commission_per_contract", e.target.value)} />
+          </Field>
+          <Field label="Min stock price" hint="Filters penny/nanocap names">
+            <input className="input" type="number" step="0.5" value={settings.min_price} onChange={(e) => num("min_price", e.target.value)} />
+          </Field>
+          <Field label="Min ADV ($)" hint="Filters untradeable / nanocap names">
+            <input className="input" type="number" step="100000" value={settings.min_adv_dollars} onChange={(e) => num("min_adv_dollars", e.target.value)} />
+          </Field>
+          <Field label="Residual order expiry (calendar days)">
+            <input className="input" type="number" value={settings.max_residual_calendar_days} onChange={(e) => num("max_residual_calendar_days", e.target.value)} />
+          </Field>
+          <label className="flex items-end gap-2 pb-1 text-[12px]">
+            <input
+              type="checkbox"
+              checked={settings.carry_residual}
+              onChange={(e) => update("carry_residual", e.target.checked)}
+            />
+            Carry unfilled orders forward
+          </label>
         </div>
-        <AutoSyncNote autoSync={autoSync} triggerError={syncTrigger === "error"} />
-        {!coverage && <p className="text-[12px]" style={{ color: "var(--text-muted)" }}>Loading…</p>}
-        {coverage && (
-          <div className="grid gap-4">
-            <div className="grid grid-cols-3 gap-4 sm:grid-cols-4">
-              <CoverageTile label="Symbols cached" value={coverage.prices.symbol_count.toLocaleString()} />
-              <CoverageTile label="Earliest bar" value={coverage.prices.earliest_first_date ?? "—"} />
-              <CoverageTile label="Latest bar" value={coverage.prices.latest_last_date ?? "—"} />
-              <CoverageTile
-                label="Symbols with errors"
-                value={String(coverage.prices.symbols_with_errors.length)}
-                tone={coverage.prices.symbols_with_errors.length > 0 ? "bad" : "neutral"}
-              />
-            </div>
+      </section>
 
-            <div>
-              <CoverageTile
-                label="GICS classifications synced"
-                value={
-                  coverage.classifications.synced
-                    ? `${coverage.classifications.symbol_count.toLocaleString()} symbols`
-                    : "Not synced"
-                }
-                tone={coverage.classifications.synced ? "good" : "neutral"}
-              />
-              {!coverage.classifications.synced && (
-                <p className="mt-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
-                  Sector attribution (Strategy Console) needs this — run{" "}
-                  <code className="tabular">scripts/sync_norgate_cache.py --sync-classifications</code>.
-                </p>
-              )}
-            </div>
+      {/* Cash, FX, financing */}
+      <section className="panel p-3">
+        <div className="panel-label mb-2">Cash Management, FX &amp; Financing</div>
+        <div className="grid grid-cols-2 gap-3 md:grid-cols-3 lg:grid-cols-5">
+          <Field label="Cash parking spread (%)" hint="Earned rate = policy rate − spread">
+            <input
+              className="input"
+              type="number"
+              step="0.05"
+              value={settings.cash_parking_spread * 100}
+              onChange={(e) => num("cash_parking_spread", String(Number(e.target.value) / 100))}
+            />
+          </Field>
+          <Field label="Margin spread (%)" hint="Charged rate = policy rate + spread">
+            <input
+              className="input"
+              type="number"
+              step="0.05"
+              value={settings.financing_spread * 100}
+              onChange={(e) => num("financing_spread", String(Number(e.target.value) / 100))}
+            />
+          </Field>
+          <Field label="FX conversion spread (bps)">
+            <input className="input" type="number" step="1" value={settings.fx_spread_bps} onChange={(e) => num("fx_spread_bps", e.target.value)} />
+          </Field>
+          <Field label="Flat policy rate fallback (ann. %)">
+            <input
+              className="input"
+              type="number"
+              step="0.05"
+              value={settings.default_policy_rate * 100}
+              onChange={(e) => num("default_policy_rate", String(Number(e.target.value) / 100))}
+            />
+          </Field>
+          <Field label="MER (ann. %)">
+            <input
+              className="input"
+              type="number"
+              step="0.05"
+              value={settings.mer_annual * 100}
+              onChange={(e) => num("mer_annual", String(Number(e.target.value) / 100))}
+            />
+          </Field>
+          <label className="flex items-end gap-2 pb-1 text-[12px]">
+            <input type="checkbox" checked={settings.allow_margin} onChange={(e) => update("allow_margin", e.target.checked)} />
+            Allow margin borrowing
+          </label>
+          <label className="flex items-end gap-2 pb-1 text-[12px]">
+            <input type="checkbox" checked={settings.auto_repay_margin} onChange={(e) => update("auto_repay_margin", e.target.checked)} />
+            Auto-repay margin from base cash
+          </label>
+          <label className="col-span-2 block">
+            <span className="panel-label mb-1 block">Policy rate symbols (currency:NORGATE_SYMBOL)</span>
+            <input
+              className="input"
+              placeholder="CAD:%CACRT, USD:%FFYE"
+              value={policyRateText}
+              onChange={(e) => setPolicyRateText(e.target.value)}
+            />
+          </label>
+          <label className="col-span-2 block">
+            <span className="panel-label mb-1 block">FX pair overrides (currency:SYMBOL)</span>
+            <input
+              className="input"
+              placeholder="CAD:CADUSD, USD:USDCAD"
+              value={fxSymbolsText}
+              onChange={(e) => setFxSymbolsText(e.target.value)}
+            />
+          </label>
+        </div>
+      </section>
 
-            {coverage.membership.length > 0 && (
-              <div className="max-h-64 overflow-auto text-[12px]">
-                <table className="w-full text-left">
-                  <thead>
-                    <tr className="panel-label">
-                      <th className="pb-1.5 pr-4">Index</th>
-                      <th className="pb-1.5 pr-4">Constituents (historical)</th>
-                      <th className="pb-1.5 pr-4">Coverage</th>
-                      <th className="pb-1.5">Last synced</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {coverage.membership.map((m) => (
-                      <tr key={m.index} className="border-t" style={{ borderColor: "var(--gridline)" }}>
-                        <td className="py-1 pr-4" style={{ color: "var(--text-primary)" }}>{m.index}</td>
-                        <td className="tabular py-1 pr-4" style={{ color: "var(--text-secondary)" }}>{m.symbol_count}</td>
-                        <td className="tabular py-1 pr-4" style={{ color: "var(--text-secondary)" }}>
-                          {m.first_date} → {m.last_date}
-                        </td>
-                        <td className="tabular py-1" style={{ color: "var(--text-muted)" }}>
-                          {m.synced_at ? new Date(m.synced_at).toLocaleString() : "—"}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-            <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-              Refreshed by <code className="tabular">scripts/sync_norgate_cache.py</code>, which is incremental
-              by default — only pulls what&apos;s missing or stale, never deletes cached history Norgate no
-              longer serves.
-            </p>
-          </div>
-        )}
-      </div>
+      {/* Delisting */}
+      <section className="panel p-3">
+        <div className="panel-label mb-2">Delisting Handling</div>
+        <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+          <Field label="Grace sessions" hint="Consecutive missing sessions before liquidation">
+            <input className="input" type="number" value={settings.delisting_grace_sessions} onChange={(e) => num("delisting_grace_sessions", e.target.value)} />
+          </Field>
+          <Field label="Liquidation haircut (bps)">
+            <input className="input" type="number" value={settings.delisting_haircut_bps} onChange={(e) => num("delisting_haircut_bps", e.target.value)} />
+          </Field>
+        </div>
+      </section>
     </div>
-  );
-}
-
-function CoverageTile({ label, value, tone = "neutral" }: { label: string; value: string; tone?: "good" | "bad" | "neutral" }) {
-  const color =
-    tone === "good" ? "var(--status-good)" : tone === "bad" ? "var(--status-critical)" : "var(--text-primary)";
-  return (
-    <div>
-      <div className="panel-label mb-1">{label}</div>
-      <div className="tabular text-[15px] font-semibold" style={{ color }}>{value}</div>
-    </div>
-  );
-}
-
-const SYNC_PHASE_LABELS: Record<string, string> = {
-  prices: "Prices",
-  membership: "Index membership",
-  classifications: "GICS classifications",
-};
-
-function AutoSyncNote({ autoSync, triggerError }: { autoSync: AutoSyncStatus | null; triggerError?: boolean }) {
-  if (!autoSync) return null;
-
-  const fmt = (iso: string | null) => (iso ? new Date(iso).toLocaleString() : "—");
-
-  // Weekday-only, at most once/day -- see app/core/auto_sync.py. `last_attempt_date` being
-  // today's date is what tells us "already handled today," independent of whether that attempt
-  // found anything new to pull.
-  const todayIso = new Date().toISOString().slice(0, 10);
-  const attemptedToday = autoSync.last_attempt_date === todayIso;
-
-  // Live progress bar while a sync is executing (is_running from the backend, driven by the
-  // in-memory start/finish timestamps -- never by a stale progress file).
-  if (autoSync.is_running) {
-    const p = autoSync.sync_progress;
-    const total = p?.total ?? 0;
-    const done = p?.done ?? 0;
-    const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : null;
-    const phase = p?.phase ? (SYNC_PHASE_LABELS[p.phase] ?? p.phase) : null;
-    return (
-      <div className="mb-3" style={{ color: "var(--text-secondary)" }}>
-        <p className="text-[11px]">
-          Sync running since {fmt(autoSync.last_sync_started_at)}
-          {phase ? <> — {phase}</> : null}
-          {p?.current ? <> · {p.current}</> : null}
-        </p>
-        {pct !== null && (
-          <div className="mt-1.5 flex items-center gap-2">
-            <div
-              className="h-1.5 flex-1 overflow-hidden rounded-full"
-              style={{ background: "var(--panel-raised)" }}
-            >
-              <div
-                className="h-full rounded-full transition-all"
-                style={{ width: `${pct}%`, background: "var(--series-1)" }}
-              />
-            </div>
-            <span className="tabular shrink-0 text-[11px]" style={{ color: "var(--text-muted)" }}>
-              {pct}% · {done.toLocaleString()} / {total.toLocaleString()}
-            </span>
-          </div>
-        )}
-        <p className="mt-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
-          Progress refreshes every few seconds. The first catch-up run is the slow one
-          (incremental ~16k symbols through NDU); later daily runs are fast.
-        </p>
-      </div>
-    );
-  }
-
-  let line: React.ReactNode;
-  if (attemptedToday && autoSync.last_sync_ok === false) {
-    line = (
-      <>
-        Auto-sync ran today but failed — check the backend log.{" "}
-        {autoSync.last_error && <code className="tabular">{autoSync.last_error.slice(0, 200)}</code>}
-      </>
-    );
-  } else if (attemptedToday) {
-    line = <>Auto-sync ran today ({fmt(autoSync.last_sync_finished_at)}) — cache is current through {autoSync.latest_cached_trading_day ?? "—"}.</>;
-  } else {
-    line = (
-      <>
-        Auto-sync checks every minute (weekdays only, at most one sync/day) — cache is current
-        through {autoSync.latest_cached_trading_day ?? "—"}, last checked {fmt(autoSync.last_checked_at)}.
-      </>
-    );
-  }
-
-  const tone =
-    attemptedToday && autoSync.last_sync_ok === false
-      ? "var(--status-critical)"
-      : triggerError
-        ? "var(--status-critical)"
-        : "var(--text-muted)";
-  return (
-    <p className="mb-3 text-[11px]" style={{ color: tone }}>
-      {line}
-      {triggerError && !(attemptedToday && autoSync.last_sync_ok === false) && (
-        <> A sync was already running, so no new one was started.</>
-      )}
-    </p>
-  );
-}
-
-function RiskFreeRateStatusNote({ rfStatus }: { rfStatus: RiskFreeRateStatus | null }) {
-  if (!rfStatus) return null;
-  if (rfStatus.synced) {
-    return (
-      <p className="-mt-3 text-[11px]" style={{ color: "var(--status-good)" }}>
-        Historical Norgate %3MTCM series active ({rfStatus.start_date} → {rfStatus.end_date},
-        latest {rfStatus.latest_rate_pct}%) — used in place of the flat rate above for
-        Sharpe/Sortino and financing costs.
-      </p>
-    );
-  }
-  return (
-    <p className="-mt-3 text-[11px]" style={{ color: "var(--text-muted)" }}>
-      Not synced — the flat rate above is used everywhere. Run{" "}
-      <code className="tabular">scripts/sync_risk_free_rates.py</code> to pull the historical
-      Norgate %3MTCM series instead.
-    </p>
-  );
-}
-
-function Field({ label, children }: { label: string; children: React.ReactNode }) {
-  return (
-    <label className="block">
-      <span className="panel-label mb-1.5 block">{label}</span>
-      {children}
-    </label>
   );
 }

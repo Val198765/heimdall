@@ -16,15 +16,15 @@ Strategy Console, Portfolio Builder, Risk & Optimization, Live Trading) are wire
 verified against real Norgate data. Live Trading connects to Interactive Brokers paper
 accounts only — see [Roadmap](#roadmap) for what's still open.
 
-**New: ledger-backed accounting engine** (`backend/app/accounting/`, API under `/api/accounting`).
-It posts every trade, dividend, split, FX conversion, margin borrow, interest accrual, cash
-parking, futures variation-margin settlement and mark-to-market to a multi-currency
-double-entry ledger, with end-of-day auction fills (spread/slippage/impact), point-in-time
-index and liquidity filters, ADV participation caps with residual carry, Canadian/multi-currency
-support, and futures margin. Market data is fetched per run in memory from the host NDU —
-**no persistent market-data cache** is written by this path; the legacy Parquet cache/auto-sync
-is deprecated and off by default. See [docs/ACCOUNTING.md](docs/ACCOUNTING.md) for design,
-Norgate API findings and current limitations.
+**Ledger-backed accounting engine** (`backend/app/accounting/`) powers the Strategy Console,
+Portfolio Builder and Risk & Optimization pages. Every run always uses whole shares /
+integer futures contracts, real dividends and splits, end-of-day auction fills
+(spread/slippage/impact), point-in-time index/liquidity filters, ADV participation caps,
+multi-currency cash, FX and futures margin, posted to a double-entry ledger. All knobs
+(execution, cash floor, leverage, policy rates, delisting handling, etc.) live on the single
+**Settings** page. Market data is fetched per run in memory from the host NDU — there is **no
+local market-data database/cache**; only our own strategy code, settings, notebooks and
+accounting ledger are stored locally. See [docs/ACCOUNTING.md](docs/ACCOUNTING.md).
 
 ## Quickstart
 
@@ -63,9 +63,9 @@ lives in a **native Docker volume**, not a host bind mount — every read/write 
 Linux VM instead of crossing the Windows↔container filesystem bridge, which measured 300-800x
 slower per file access than native (see [docs/ENGINE_ISSUES.md](docs/ENGINE_ISSUES.md) §12).
 Market data is fetched per run in memory from the host NDU over HTTP via
-`HEIMDALL_NORGATE_API_URL` (parallel requests, nothing written to disk). The legacy Parquet
-cache sync is deprecated and disabled by default (`HEIMDALL_AUTO_SYNC_ENABLED=false`); old
-cache files, if present, are only read by the legacy research engine. The MCP server runs inside the container too —
+`HEIMDALL_NORGATE_API_URL` (parallel requests, nothing written to disk). There is no market-data
+cache or auto-sync; only application state (strategies, settings, notebooks, ledger) is in the
+Docker volume. The MCP server runs inside the container too —
 see [docs/MCP.md](docs/MCP.md#docker) for how a local agent registers it. The IB Gateway now runs
 **inside** the stack (paper mode) — see [Live trading in Docker](#live-trading-in-docker) below
 for how login/2FA works.
@@ -109,11 +109,11 @@ Details, port map, and caveats (trusted IPs, read-only 2FA) are in
 |---|---|---|
 | Overview | `/` | Dashboard: AUM/exposure/revolver header stats, gross-vs-net-vs-benchmark chart, cost waterfall, NAV/financing chart, net-of-cost analytics, saved strategies |
 | Research Lab | `/research` | Norgate symbol/index search, manual data explorer (price chart, stats, recent bars, dividends/splits), point-in-time index inclusions with additions/removals, and a Jupyter-style Python notebook (`pd`/`np`, live `data.bars()`/`data.index_members()`/`plot()`, saved notebooks) |
-| Strategy Console | `/strategies` | Write an `on_rebalance` strategy in Python — against a fixed symbol list or a dynamic index universe — run it against real Norgate data, and save it to the strategy library. See [docs/WRITING_STRATEGIES.md](docs/WRITING_STRATEGIES.md) for the full guide: the contract, what's in scope, performance dos/don'ts, and worked examples |
-| Portfolio Builder | `/portfolio` | Mix multiple strategy sleeves (pick saved strategies or write ad-hoc code) with an allocation dial each, see the blended portfolio net of costs vs. benchmark |
-| Risk & Optimization | `/risk` | Bounds-constrained mean-variance/risk-budgeted/Treynor-Black optimizer across sleeves, with risk-profile presets, an efficient frontier chart, stress testing, and net-of-cost performance |
+| Strategy Console | `/strategies` | Minimal code + universe + dates; runs the ledger-backed whole-share backtest (accounting engine) and saves strategies to the library. Execution/cash/leverage settings come from Settings. See [docs/WRITING_STRATEGIES.md](docs/WRITING_STRATEGIES.md) |
+| Portfolio Builder | `/portfolio` | Mix saved strategy sleeves with allocation dials; blends signals and runs one ledger-backed whole-share portfolio simulation |
+| Risk & Optimization | `/risk` | Optimize sleeve allocations from ledger-backed sleeve returns (risk aversion or target tracking error), then re-simulate the blend |
 | Live Trading | `/live` | Connect to an IBKR paper account, see current holdings vs. target weights, and place holdings-aware rebalancing orders through the same strategy/portfolio code path used in backtests |
-| Settings | `/settings` | Universe, benchmark, rebalance timing, leverage cap, mode, and the cost/financing model defaults (AUM, commission, slippage, MER, financing rate/spread, collateral haircut) |
+| Settings | `/settings` | The single place for all defaults: base currency/AUM/rebalance, cash floor & leverage, execution/filters, cash/FX/financing, delisting handling, NDU status/start |
 | Accounting / Ledger | `/api/accounting` | Ledger-backed backtest (`POST /accounting/backtest/run`), Norgate capability probe (`GET /accounting/capabilities`), persisted books/trial balance. See [docs/ACCOUNTING.md](docs/ACCOUNTING.md) |
 | MCP (agent API) | `python -m app.mcp` | Model Context Protocol server for local AI assistants: list strategies/portfolios, check data coverage, backtest strategies or saved portfolios, optimize, pull tear sheets — read-only by default (stdio); write tools (save/update/delete strategies, update settings) opt-in behind `HEIMDALL_MCP_ENABLE_WRITE_TOOLS` with an append-only audit log. See [docs/MCP.md](docs/MCP.md) |
 
@@ -190,7 +190,7 @@ backend/
     api/        # FastAPI routes — one module per resource, schemas.py for shared response shapes
     core/       # Settings persistence, strategy/portfolio library persistence, blotter store,
                 #   app config
-  scripts/      # Norgate smoke tests + the cache sync ETL job
+  scripts/      # Norgate smoke tests / capability probe (no cache sync in active use)
   tests/        # pytest suite (synthetic data, no live Norgate connection required)
 frontend/
   src/app/
@@ -216,10 +216,10 @@ market-data database is created.
   CAPITAL-adjusted prices drive strategy signals; split factors are inferred from their ratio;
   dividends come from the entitlement-date `Dividend` column; point-in-time membership is an
   in-memory `date -> set[symbol]` map.
-- **Legacy research engine (deprecated cache):** `backend/scripts/sync_norgate_cache.py` writes
-  EOD bars/membership to Parquet under `backend/data/cache/` for the old vectorised engine.
-  Auto-sync is off by default and the accounting path never reads or writes that cache — do not
-  build new features on it.
+- **No local market-data store:** the old Parquet/DuckDB cache, manifest and auto-sync loop are
+  no longer used by the application. Even the legacy DataFeed routes now use
+  `app/data/norgate_live_feed.py` (live NDU fetches with bounded in-process memory only). Only
+  our own application data (saved strategies/portfolios/settings/notebooks/ledger) is persisted.
 - **Probe entitlement:** `backend/scripts/probe_norgate_capabilities.py` prints which Norgate
   databases/watchlists/futures sessions the current subscription/trial exposes.
 - **Auto-start NDU:** if NDU is down, Heimdall launches it on startup (native Windows/WSL:

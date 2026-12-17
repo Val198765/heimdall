@@ -191,3 +191,127 @@ def test_accounting_routes_registered_in_app(monkeypatch):
     books = client.get("/api/accounting/books")
     assert books.status_code == 200
     assert isinstance(books.json(), list)
+
+
+def test_from_settings_uses_single_settings_panel_defaults(monkeypatch):
+    from app.accounting.service import AccountingBacktestRequestData
+    from app.core.settings_store import EngineSettings
+
+    s = EngineSettings(
+        base_currency="CAD", aum=250_000, rebalance_frequency="monthly",
+        max_gross_leverage=1.5, min_cash_pct=0.1, max_participation_rate=0.05,
+        auction_spread_bps=7, slippage_bps=11, impact_bps=13, allow_margin=False,
+    )
+    req = AccountingBacktestRequestData.from_settings(
+        s, code="def on_rebalance(s): return {}", start=date(2025, 1, 2), end=date(2025, 2, 1),
+        symbols=["AAA"],
+    )
+    assert req.base_currency == "CAD"
+    assert req.initial_capital == 250_000
+    assert req.rebalance_frequency == "monthly"
+    assert req.max_gross_leverage == 1.5
+    assert req.min_cash_pct == 0.1
+    assert req.execution.max_participation_rate == 0.05
+    assert req.execution.auction_spread_bps == 7
+    assert req.execution.slippage_bps == 11
+    assert req.execution.impact_bps == 13
+    assert req.allow_margin is False
+
+
+def test_portfolio_and_optimize_services_use_ledger_engine():
+    from app.accounting.service import (
+        MultiSleeveRequestData,
+        SleeveRequestData,
+        run_accounting_optimize,
+        run_accounting_portfolio,
+    )
+
+    days = list(pd.bdate_range("2025-01-02", periods=12))
+
+    class Source(FakeSource):
+        def index_roster(self, index_name):
+            return ["AAA", "BBB"]
+
+        def load_bars_bulk(self, symbols, start, end):
+            return {
+                s: _frame(days, [10.0 + 0.1 * i + (2.0 if s == "BBB" else 0.0) for i in range(len(days))])
+                for s in symbols
+            }
+
+    code_a = 'def on_rebalance(snapshot):\n    return {"AAA": 1.0}\n'
+    code_b = 'def on_rebalance(snapshot):\n    return {"BBB": 1.0}\n'
+    base_kwargs = dict(
+        start=days[0].date(), end=days[-1].date(), base_currency="USD", initial_capital=100_000,
+        execution=ExecutionConfig(
+            auction_spread_bps=0, slippage_bps=0, impact_bps=0,
+            commission_per_share=0.0, min_commission=0.0, min_adv_dollars=0,
+        ),
+    )
+    sleeves = [
+        SleeveRequestData(name="A", code=code_a, symbols=["AAA"], weight=0.6),
+        SleeveRequestData(name="B", code=code_b, symbols=["BBB"], weight=0.4),
+    ]
+    req = MultiSleeveRequestData(sleeves=sleeves, **base_kwargs)
+    res = run_accounting_portfolio(req, source=Source(days))
+    assert res.final_trial_balance["balanced"] is True
+    meta = res.diagnostics["portfolio"]
+    assert [s["name"] for s in meta["sleeves"]] == ["A", "B"]
+    assert meta["sleeves"][0]["weight"] == 0.6
+    assert len(res.fills) > 0
+
+    opt_req = MultiSleeveRequestData(
+        sleeves=[
+            SleeveRequestData(name="A", code=code_a, symbols=["AAA"], weight=1.0),
+            SleeveRequestData(name="B", code=code_b, symbols=["BBB"], weight=1.0),
+        ],
+        optimize_mode="risk_aversion", risk_aversion=2.0, max_gross_leverage=1.0,
+        **base_kwargs,
+    )
+    opt_res = run_accounting_optimize(opt_req, source=Source(days))
+    assert opt_res.final_trial_balance["balanced"] is True
+    opt_meta = opt_res.diagnostics["optimization"]
+    assert opt_meta["optimize_mode"] == "risk_aversion"
+    assert set(opt_meta["solved_sleeve_weights"]) == {"A", "B"}
+    assert sum(s["weight"] for s in opt_meta["sleeves"]) >= 0
+
+
+def test_accounting_portfolio_and_optimize_routes_use_settings(client, monkeypatch):
+    from app.api import accounting as acc_api
+    from app.accounting.simulator import SimulationResult
+    import pandas as pd
+    from app.accounting.ledger import Ledger
+
+    def fake_result():
+        nav = pd.Series([100.0, 110.0], index=pd.to_datetime(["2025-01-02", "2025-01-03"]))
+        return SimulationResult(
+            nav=nav, returns=nav.pct_change().fillna(0), ledger=Ledger("CAD"), fills=[],
+            rejected=[], residual_orders=[], exposure=pd.DataFrame(), cash_by_currency=pd.DataFrame(),
+            cost_totals={}, final_trial_balance={"base_currency": "CAD", "rows": [], "total_debit": 0, "total_credit": 0, "balanced": True},
+            diagnostics={}, events=[],
+        )
+
+    captured = {}
+
+    def fake_portfolio(req):
+        captured["portfolio_sleeves"] = [(s.name, s.weight) for s in req.sleeves]
+        captured["base"] = req.base_currency
+        return fake_result()
+
+    monkeypatch.setattr(acc_api, "run_accounting_portfolio", fake_portfolio)
+    resp = client.post("/api/accounting/portfolio/run", json={
+        "sleeves": [{"name": "A", "code": "x", "symbols": ["AAA"], "weight": 0.7}],
+        "start": "2025-01-02", "end": "2025-01-10",
+    })
+    assert resp.status_code == 200
+    assert resp.json()["ok"] is True
+    assert captured["portfolio_sleeves"] == [("A", 0.7)]
+    assert captured["base"] == "CAD"
+
+    monkeypatch.setattr(acc_api, "run_accounting_optimize", lambda req: fake_result())
+    resp = client.post("/api/accounting/optimize", json={
+        "sleeves": [{"name": "A", "code": "x", "symbols": ["AAA"], "weight": 1.0}],
+        "start": "2025-01-02", "end": "2025-01-10", "optimize_mode": "target_te",
+        "target_tracking_error": 0.05,
+    })
+    assert resp.status_code == 200
+    assert resp.json()["ok"] is True

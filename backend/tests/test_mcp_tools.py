@@ -104,15 +104,12 @@ def test_list_portfolios_and_get_portfolio(mcp: FastMCP, tmp_path, monkeypatch):
     assert "error" in missing
 
 
-def test_search_symbols_prefix_filter(mcp: FastMCP, monkeypatch, tmp_path):
-    # FakeFeed doesn't drive the symbols endpoint (it reads the cache manifest) -- patch the
-    # manifest file the handler reads so this stays hermetic.
-    manifest = tmp_path / "manifest.json"
-    manifest.write_text(json.dumps({"prices": {
-        "AAPL": {"last_date": "2026-08-01"}, "MSFT": {"last_date": "2026-08-01"},
-        "AMD": {"last_date": "2026-08-01"},
-    }}))
-    monkeypatch.setattr(tools_read.symbols_api, "MANIFEST_PATH", manifest)
+def test_search_symbols_prefix_filter(mcp: FastMCP, monkeypatch):
+    class FakeResearch:
+        def search(self, query, limit=20):
+            return {"securities": [{"symbol": "AAPL"}, {"symbol": "AMD"}], "indices": []}
+
+    monkeypatch.setattr(tools_read.symbols_api, "get_research_service", lambda: FakeResearch())
     result = _call(mcp, "search_symbols", {"q": "A", "limit": 10})
     assert result["symbols"] == ["AAPL", "AMD"]
 

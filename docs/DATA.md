@@ -1,9 +1,8 @@
-> **Update (accounting engine / no cache):** The ledger-backed engine in
-> `app/accounting/` does **not** use the Parquet cache described below. It fetches per-run
-> data in memory through `app/data/norgate_live_source.py` (parallel NDU HTTP requests, raw +
-> CAPITAL-adjusted series, inferred split factors, point-in-time membership map) and writes
-> nothing to disk. The cache/sync pipeline below is retained only for the legacy vectorised
-> research engine and is deprecated; auto-sync is off by default. See
+> **Update (no local market-data database):** The application no longer uses the Parquet/DuckDB
+> cache, manifest or auto-sync loop described in this historical document. The ledger engine
+> (`app/accounting/`) and the legacy DataFeed routes (`app/data/norgate_live_feed.py`) fetch
+> everything per run in memory from the NDU HTTP API and write no vendor data to disk. Only our
+> own state (strategies, settings, notebooks, ledger) is persisted. See
 > [ACCOUNTING.md](ACCOUNTING.md) for Norgate API details.
 
 # Data: what's where

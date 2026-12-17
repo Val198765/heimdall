@@ -384,3 +384,13 @@ accounting model, Norgate live-fetch behaviour and limitations.
 - `POST /api/research/notebooks/{id}/kernel/reset` — clear a notebook session's variables.
 - `GET/POST /api/research/notebooks`, `GET/DELETE /api/research/notebooks/{id}` — saved notebooks
   in `backend/data/notebooks.json` (our own notes/code, not market data).
+
+## Simplified accounting endpoints (single Settings defaults)
+
+Execution, cash, leverage, currency and delisting defaults now come from `GET/PUT /api/settings`
+(`EngineSettings`). Pages send only code/universe/dates.
+
+- `POST /api/accounting/backtest/run` — `{code, symbols|universe_index, start, end, lookback_days?, rebalance_frequency?}` -> ledger-backed whole-share backtest result.
+- `POST /api/accounting/portfolio/run` — `{sleeves:[{name,code,symbols|universe_index,weight}], start, end}` -> blend sleeve target weights and run one ledger simulation.
+- `POST /api/accounting/optimize` — same as portfolio plus `optimize_mode` (`risk_aversion` or `target_te`), `risk_aversion`, `target_tracking_error`, optional per-sleeve `bounds`; sleeve returns come from the ledger engine, then the optimized blend is re-simulated.
+- Local market-data cache/sync endpoints (`/data-status/auto-sync*`) are removed; `/data-coverage` is a static empty compatibility shape.

@@ -3,7 +3,6 @@ from datetime import date
 import pandas as pd
 import pytest
 
-import app.api.schemas as schemas_mod
 from app.api.schemas import compute_sector_attribution
 
 
@@ -43,19 +42,21 @@ def test_compute_sector_attribution_is_empty_without_universe_index():
     assert result == {}
 
 
-def test_compute_sector_attribution_is_empty_without_a_synced_sector_map(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(schemas_mod, "read_sector_map", lambda: {})
+def test_compute_sector_attribution_is_empty_without_sector_map(monkeypatch: pytest.MonkeyPatch):
     feed, dates = _feed()
+    monkeypatch.setattr(feed, "get_sector_map", lambda symbols: {}, raising=False)
     weights_history = pd.DataFrame({"AAPL": [1.0] * 4}, index=dates)
     result = compute_sector_attribution(feed, "TEST_INDEX", weights_history, date(2024, 1, 1), date(2024, 1, 10))
     assert result == {}
 
 
 def test_compute_sector_attribution_returns_per_sector_effects(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(
-        schemas_mod, "read_sector_map", lambda: {"AAPL": "Technology", "XOM": "Energy"}
-    )
     feed, dates = _feed()
+    monkeypatch.setattr(
+        feed, "get_sector_map",
+        lambda symbols: {"AAPL": "Technology", "XOM": "Energy"},
+        raising=False,
+    )
     # Portfolio fully in AAPL (Technology) every day -- the equal-weight benchmark (50/50
     # AAPL/XOM) means an overweight-Technology allocation call.
     weights_history = pd.DataFrame({"AAPL": [1.0] * 4}, index=dates)

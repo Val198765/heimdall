@@ -1,0 +1,86 @@
+export type AccountingFill = {
+  date: string;
+  symbol: string;
+  side: string;
+  quantity: number;
+  close_price: number;
+  fill_price: number;
+  notional_local: number;
+  commission_local: number;
+  currency: string;
+  participation: number;
+  total_bps: number;
+  asset_class: string;
+};
+
+export type AccountingReject = {
+  date: string | null;
+  symbol: string;
+  side: string;
+  requested_quantity: number;
+  reason: string;
+  target_weight: number;
+};
+
+export type PortfolioMeta = {
+  sleeves?: { name: string; weight: number; rebalance_days: number; trading_days: number; empty_weight_days: number }[];
+  optimize_mode?: string;
+  solved_sleeve_weights?: Record<string, number>;
+  sleeve_metrics?: Record<string, { final_nav: number; total_return: number; annualized_return: number; annualized_vol: number }>;
+};
+
+export type AccountingResult = {
+  ok: boolean;
+  error: string | null;
+  nav: { date: string; nav: number }[];
+  returns: { date: string; return: number }[];
+  cost_totals: Record<string, number>;
+  summary: {
+    final_nav?: number;
+    total_return?: number;
+    fills?: number;
+    rejected?: number;
+    residuals?: number;
+  };
+  fills: AccountingFill[];
+  rejected: AccountingReject[];
+  events: Record<string, unknown>[];
+  exposure: { date: string; nav: number; cash: number; securities: number; futures_notional: number; futures_margin_deposit: number; margin_loan: number }[];
+  cash_by_currency: Record<string, string | number>[];
+  trial_balance: {
+    base_currency?: string;
+    balanced?: boolean;
+    total_debit?: number;
+    total_credit?: number;
+    rows?: { account: string; account_type: string; debit: number; credit: number }[];
+  };
+  accounting_identity: Record<string, number>;
+  diagnostics: {
+    wall_seconds?: number;
+    cpu_seconds?: number;
+    peak_rss_mb?: number | null;
+    stages?: { name: string; calls: number; seconds: number; max_seconds: number }[];
+    portfolio?: PortfolioMeta;
+    optimization?: PortfolioMeta;
+    policy_rate_symbols_used?: Record<string, string>;
+    fx_symbols_used?: Record<string, string>;
+    [key: string]: unknown;
+  };
+};
+
+export const EMPTY_ACCOUNTING_RESULT = (error: string): AccountingResult => ({
+  ok: false,
+  error,
+  nav: [],
+  returns: [],
+  cost_totals: {},
+  summary: {},
+  fills: [],
+  rejected: [],
+  events: [],
+  exposure: [],
+  cash_by_currency: [],
+  trial_balance: {},
+  accounting_identity: {},
+  diagnostics: {},
+});

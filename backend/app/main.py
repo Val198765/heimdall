@@ -1,4 +1,3 @@
-import asyncio
 import os
 import threading
 from contextlib import asynccontextmanager
@@ -23,22 +22,12 @@ from app.api.strategy_library import router as strategy_library_router
 from app.api.symbols import router as symbols_router
 from app.api.universes import router as universes_router
 from app.api.weighting_library import router as weighting_library_router
-from app.core import auto_sync
 from app.core.config import settings
 from app.data.ndu_control import auto_start_ndu_if_needed
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Keeps the Norgate/risk-free-rate cache fresh for as long as this server runs -- see
-    # app/core/auto_sync.py's module docstring. Cancelled cleanly on shutdown rather than left
-    # to be killed mid-subprocess-launch by process exit. Skipped when disabled (containers:
-    # the sync scripts are Windows/NDU-bound and not shipped in the image -- see
-    # HEIMDALL_AUTO_SYNC_ENABLED / docker-compose.yml).
-    if settings.auto_sync_enabled:
-        task = asyncio.create_task(auto_sync.run_auto_sync_loop())
-    else:
-        task = None
     # Try to bring the Norgate Data Updater up in the background if it isn't reachable. Skipped
     # under pytest so hermetic tests never launch host applications or wait on the NDU socket.
     if settings.ndu_auto_start and "PYTEST_CURRENT_TEST" not in os.environ:
@@ -46,8 +35,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
-        if task is not None:
-            task.cancel()
+        pass
 
 
 app = FastAPI(title=settings.app_name, lifespan=lifespan)

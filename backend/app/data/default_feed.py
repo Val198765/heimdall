@@ -1,9 +1,5 @@
-"""The feed every API route should use: cache-first, falling back to live Norgate."""
+"""The feed every legacy API route uses: live Norgate, in memory only (no local market-data DB)."""
 
-from __future__ import annotations
+from app.data.norgate_live_feed import default_feed
 
-from app.data.feed import CompositeFeed
-from app.data.norgate_feed import NorgateFeed
-from app.data.timeseries_db import DuckDBFeed
-
-default_feed = CompositeFeed(primary=DuckDBFeed(), fallback=NorgateFeed())
+__all__ = ["default_feed"]

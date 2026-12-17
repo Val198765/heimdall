@@ -9,17 +9,15 @@ const NAV_STATUS_REFRESH_MS = 20_000;
 const AUTO_REFRESH_STORAGE_KEY = "heimdall.autoRefreshConnections";
 
 type DataStatusResponse = { ndu_connected: boolean };
-type DataCoverageResponse = { prices: { symbol_count: number; symbols_with_errors: string[] } };
 type AccountResponse = { connected: boolean; account_id: string | null };
 
 type ConnectionState = {
   ndu: boolean | null;
-  localDb: boolean | null;
   ibkr: boolean | null;
   ibkrAccountId: string | null;
 };
 
-const EMPTY_STATE: ConnectionState = { ndu: null, localDb: null, ibkr: null, ibkrAccountId: null };
+const EMPTY_STATE: ConnectionState = { ndu: null, ibkr: null, ibkrAccountId: null };
 
 function StatusDot({ label, ok, detail }: { label: string; ok: boolean | null; detail?: string | null }) {
   const color = ok === null ? "var(--text-muted)" : ok ? "var(--status-good)" : "var(--status-critical)";
@@ -39,7 +37,6 @@ const SECTIONS = [
       { href: "/", label: "Overview" },
       { href: "/research", label: "Research Lab" },
       { href: "/strategies", label: "Strategy Console" },
-      { href: "/accounting", label: "Accounting Engine" },
       { href: "/portfolio", label: "Portfolio Builder" },
       { href: "/risk", label: "Risk & Optimization" },
     ],
@@ -69,8 +66,8 @@ export function NavShell({ children }: { children: React.ReactNode }) {
   // (`next build` prerenders /_not-found and the shell), where `window` does not exist.
   const [nduStarting, setNduStarting] = useState(false);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(() => {
-    // Default OFF: the auto-refresh polls three endpoints (/data-status, /data-coverage,
-    // /live/account) every 20s, which is chatty for the IBKR client and the cache reads --
+    // Default OFF: the auto-refresh polls /data-status and /live/account every 20s, which is
+    // chatty for the IBKR client --
     // opt in deliberately. A previously-stored explicit choice is honored.
     // Guarded for static prerendering: `window` does not exist during `next build`.
     if (typeof window === "undefined") return false;
@@ -84,17 +81,12 @@ export function NavShell({ children }: { children: React.ReactNode }) {
   }, []);
 
   const refreshConnections = useCallback(async () => {
-    const [ndu, coverage, account] = await Promise.allSettled([
+    const [ndu, account] = await Promise.allSettled([
       apiGet<DataStatusResponse>("/data-status"),
-      apiGet<DataCoverageResponse>("/data-coverage"),
       apiGet<AccountResponse>("/live/account"),
     ]);
     setConn({
       ndu: ndu.status === "fulfilled" ? ndu.value.ndu_connected : false,
-      localDb:
-        coverage.status === "fulfilled"
-          ? coverage.value.prices.symbol_count > 0 && coverage.value.prices.symbols_with_errors.length === 0
-          : false,
       ibkr: account.status === "fulfilled" ? account.value.connected : false,
       ibkrAccountId: account.status === "fulfilled" ? account.value.account_id : null,
     });
@@ -201,7 +193,6 @@ export function NavShell({ children }: { children: React.ReactNode }) {
               </button>
             )}
             <StatusDot label="IB GATEWAY" ok={conn.ibkr} detail={conn.ibkr ? conn.ibkrAccountId : null} />
-            <StatusDot label="LOCAL DB" ok={conn.localDb} />
             <button
               onClick={refreshConnections}
               className="transition-colors hover:underline"

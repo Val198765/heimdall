@@ -10,7 +10,6 @@ from app.analytics.attribution import brinson_fachler_over_time, sector_exposure
 from app.analytics.crowding import DEFAULT_FACTOR_PROXIES, factor_correlations
 from app.analytics.ex_post import compute_metrics
 from app.analytics.liquidity import DEFAULT_ADV_WINDOW_DAYS, DEFAULT_PARTICIPATION_RATE, days_to_liquidate
-from app.data.cache_feed import read_sector_map
 from app.data.feed import DataFeed, get_constituents_frame, get_eod_bars_bulk
 
 
@@ -286,7 +285,10 @@ def compute_sector_attribution(
     not supplied, so this stays usable standalone."""
     if not universe_index or weights_history.empty:
         return {}
-    sector_map = read_sector_map()
+    sector_getter = getattr(feed, "get_sector_map", None)
+    if sector_getter is None:
+        return {}
+    sector_map = sector_getter(list(weights_history.columns))
     if not sector_map:
         return {}
 
@@ -320,15 +322,17 @@ def compute_sector_attribution(
 
 def compute_sector_exposure_over_time(
     weights_history: pd.DataFrame,
+    feed: DataFeed | None = None,
 ) -> dict[str, dict[str, float]]:
     """Portfolio sector weight per rebalance day, for style-drift monitoring -- see
-    `analytics/attribution.py::sector_exposure_over_time`. Unlike `compute_sector_attribution`,
-    doesn't require `universe_index` (no benchmark basket needed, just the portfolio's own
-    weights), so this works for a fixed-symbol-list run too. Returns `{}` when no classification
-    cache has been synced, same "not synced yet" fallback convention used elsewhere."""
-    if weights_history.empty:
+    `analytics/attribution.py::sector_exposure_over_time`. Fetches GICS sectors live from
+    Norgate (in-memory only); returns `{}` when the feed cannot provide classifications."""
+    if weights_history.empty or feed is None:
         return {}
-    sector_map = read_sector_map()
+    getter = getattr(feed, "get_sector_map", None)
+    if getter is None:
+        return {}
+    sector_map = getter(list(weights_history.columns))
     if not sector_map:
         return {}
     return sector_exposure_over_time(weights_history, sector_map)

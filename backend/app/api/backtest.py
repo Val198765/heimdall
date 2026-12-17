@@ -219,7 +219,7 @@ def _run_backtest_internal(
     sector_attribution = compute_sector_attribution(
         default_feed, request.universe_index, result.weights_history, request.start, request.end, bars_by_symbol
     )
-    sector_exposure_over_time = compute_sector_exposure_over_time(result.weights_history)
+    sector_exposure_over_time = compute_sector_exposure_over_time(result.weights_history, default_feed)
     final_nav = float(result.nav.iloc[-1]) if len(result.nav) else 0.0
     liquidity = compute_liquidity(result.weights_history, final_nav, bars_by_symbol or {})
     factor_correlations = compute_factor_correlations(default_feed, result.net_returns)

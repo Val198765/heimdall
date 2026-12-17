@@ -237,8 +237,6 @@ export default function LiveTradingPage() {
 
   const [portfolios, setPortfolios] = useState<SavedPortfolio[]>([]);
   const [selectedPortfolioId, setSelectedPortfolioId] = useState("");
-  const [minCashPct, setMinCashPct] = useState("0");
-  const [maxGrossLeverage, setMaxGrossLeverage] = useState("1.0");
 
   const [preview, setPreview] = useState<RebalanceResponse | null>(null);
   const [previewing, setPreviewing] = useState(false);
@@ -353,9 +351,8 @@ export default function LiveTradingPage() {
     setSubmitResult(null);
     setConfirmText("");
     try {
-      const qs = `min_cash_pct=${encodeURIComponent(minCashPct || "0")}&max_gross_leverage=${encodeURIComponent(maxGrossLeverage || "1.0")}`;
       const res = await apiGet<RebalanceResponse>(
-        `/live/portfolios/${selectedPortfolioId}/preview?${qs}`
+        `/live/portfolios/${selectedPortfolioId}/preview`
       );
       setPreview(res);
     } catch (e) {
@@ -371,9 +368,8 @@ export default function LiveTradingPage() {
     if (!selectedPortfolioId || !canSubmit) return;
     setSubmitting(true);
     try {
-      const qs = `min_cash_pct=${encodeURIComponent(minCashPct || "0")}&max_gross_leverage=${encodeURIComponent(maxGrossLeverage || "1.0")}`;
       const res = await apiPost<RebalanceResponse>(
-        `/live/portfolios/${selectedPortfolioId}/rebalance?${qs}`,
+        `/live/portfolios/${selectedPortfolioId}/rebalance`,
         {}
       );
       setSubmitResult(res);
@@ -826,6 +822,9 @@ export default function LiveTradingPage() {
 
       <div className="panel mb-4 p-4">
         <div className="panel-label mb-2">Rebalance a Saved Portfolio</div>
+        <p className="mb-2 text-[10.5px]" style={{ color: "var(--text-muted)" }}>
+          Cash floor, leverage and execution defaults come from Settings.
+        </p>
         <div className="grid grid-cols-[1fr_140px_140px_auto] items-end gap-2">
           <label className="block">
             <span className="panel-label mb-1 block">Portfolio</span>
@@ -846,29 +845,6 @@ export default function LiveTradingPage() {
               ))}
             </select>
           </label>
-          <label className="block">
-            <span className="panel-label mb-1 block">Min Cash %</span>
-            <input
-              className="input"
-              type="number"
-              step="0.05"
-              min="0"
-              max="1"
-              value={minCashPct}
-              onChange={(e) => setMinCashPct(e.target.value)}
-            />
-          </label>
-          <label className="block">
-            <span className="panel-label mb-1 block">Max Gross Leverage</span>
-            <input
-              className="input"
-              type="number"
-              step="0.1"
-              min="0"
-              value={maxGrossLeverage}
-              onChange={(e) => setMaxGrossLeverage(e.target.value)}
-            />
-          </label>
           <button
             onClick={runPreview}
             disabled={!selectedPortfolioId || previewing}
@@ -877,12 +853,6 @@ export default function LiveTradingPage() {
             {previewing ? "Computing…" : "Preview"}
           </button>
         </div>
-        {Number(maxGrossLeverage) > 3.0 && (
-          <p className="mt-1.5 text-[11px]" style={{ color: "var(--status-critical)" }}>
-            Above 3x gross, IBKR&apos;s margin requirements will typically reject or auto-liquidate — this is not a
-            realistic setting for a paper or live account.
-          </p>
-        )}
 
         {selectedPortfolio && (
           <div className="mt-3 border-t pt-3" style={{ borderColor: "var(--border)" }}>

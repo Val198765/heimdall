@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.accounting import router as accounting_router
 from app.api.backtest import router as backtest_router
 from app.api.agent import router as agent_router
 from app.api.data_coverage import router as data_coverage_router
@@ -54,6 +55,7 @@ app.include_router(router, prefix="/api")
 app.include_router(settings_router, prefix="/api")
 app.include_router(strategies_router, prefix="/api")
 app.include_router(backtest_router, prefix="/api")
+app.include_router(accounting_router, prefix="/api")
 app.include_router(portfolio_router, prefix="/api")
 app.include_router(portfolio_library_router, prefix="/api")
 app.include_router(risk_router, prefix="/api")

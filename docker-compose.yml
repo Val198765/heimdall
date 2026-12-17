@@ -50,11 +50,9 @@ services:
       # makes NDU host access work on plain Docker Engine (Linux) too.
       - "host.docker.internal:host-gateway"
     environment:
-      # Auto-sync ON: the container refreshes the shared Parquet cache itself, once per day,
-      # against the host's NDU (HEIMDALL_NORGATE_API_URL below) -- scripts/ is shipped in the
-      # image. The cross-process sync lock (core/auto_sync.py) makes a concurrent host-side
-      # sync safe; host-side sync keeps working as an alternative.
-      HEIMDALL_AUTO_SYNC_ENABLED: "true"
+      # Market data is fetched per run in memory from Norgate's NDU HTTP API. The legacy
+      # Parquet-cache auto-sync is OFF by default (no persistent vendor-data cache).
+      HEIMDALL_AUTO_SYNC_ENABLED: "false"
       # Reach the containerized IB Gateway (paper) over the compose network: service name
       # `ibgateway`, port 4004 -- the image exposes its paper API there via socat (the
       # Gateway's own paper port is 4002, but the image forwards it as 4004; 4004 is in the

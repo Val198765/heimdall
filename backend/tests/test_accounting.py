@@ -1,0 +1,517 @@
+"""Phase 1 accounting kernel tests: ledger, execution model and ledger-backed simulator."""
+
+from __future__ import annotations
+
+from datetime import date
+from decimal import Decimal
+
+import pandas as pd
+import pytest
+
+from app.accounting.execution import (
+    ExecutionConfig,
+    OrderRequest,
+    compute_adv,
+    execute_orders,
+    plan_target_orders,
+)
+from app.accounting.instruments import AssetClass, Instrument, InstrumentMaster
+from app.accounting.ledger import (
+    CASH,
+    CAPITAL,
+    FX_LOSS,
+    JournalEntry,
+    Ledger,
+    Posting,
+    d,
+)
+from app.accounting.simulator import AccountingBacktestEngine, InsufficientCashError, SimulationConfig
+from app.accounting.store import LedgerStore
+from app.core.telemetry import ResourceMonitor
+
+
+def _days(n: int = 6) -> list[pd.Timestamp]:
+    return list(pd.bdate_range("2025-01-02", periods=n))
+
+
+def _bars(days, closes, volume=10_000_000, dividends=None, splits=None):
+    df = pd.DataFrame(
+        {
+            "open": closes,
+            "high": closes,
+            "low": closes,
+            "close": closes,
+            "volume": [volume] * len(days),
+            "dividend": dividends if dividends is not None else [0.0] * len(days),
+            "split_factor": splits if splits is not None else [1.0] * len(days),
+        },
+        index=pd.DatetimeIndex(days),
+    )
+    return df
+
+
+def _equity(symbol="AAA", currency="USD"):
+    return Instrument(symbol=symbol, asset_class=AssetClass.EQUITY, currency=currency,
+                      tick_size=Decimal("0.01"))
+
+
+# ---------------------------------------------------------------------------------------
+# Ledger
+# ---------------------------------------------------------------------------------------
+def test_ledger_rejects_unbalanced_entry():
+    with pytest.raises(ValueError, match="does not balance"):
+        JournalEntry(
+            date=date(2025, 1, 2),
+            description="bad",
+            postings=[
+                Posting.base(CASH, 100, "USD"),
+                Posting.base(CAPITAL, -90, "USD"),
+            ],
+        )
+
+
+def test_ledger_multi_currency_fx_and_reports():
+    ledger = Ledger("USD")
+    ledger.post(
+        date(2025, 1, 2),
+        "Capital",
+        [Posting.base(CASH, 1000, "USD"), Posting.base(CAPITAL, -1000, "USD")],
+    )
+    # Buy CAD 1000 at 0.75 USD/CAD: CAD cash debit base 750, USD cash credit 750.
+    ledger.post(
+        date(2025, 1, 2),
+        "FX conversion",
+        [
+            Posting.local(CASH, 1000, "CAD", "0.75"),
+            Posting.local(CASH, -750, "USD", "1"),
+        ],
+    )
+    assert ledger.local_balance(CASH, "CAD") == Decimal("1000")
+    assert ledger.local_balance(CASH, "USD") == Decimal("250")
+    tb = ledger.trial_balance()
+    assert tb["balanced"] is True
+    assert tb["total_debit"] == tb["total_credit"]
+    assert ledger.net_assets() == Decimal("1000")
+    ident = ledger.equity_and_earnings()
+    assert abs(ident["accounting_identity_error"]) <= Decimal("0.000001")
+
+    # FX conversion with a spread books the difference to FX expense.
+    ledger.post(
+        date(2025, 1, 3),
+        "FX with spread",
+        [
+            Posting.local(CASH, 100, "CAD", "0.74"),
+            Posting.local(CASH, -75, "USD", "1"),
+            Posting.local(FX_LOSS, Decimal("1.00"), "USD", "1"),
+        ],
+    )
+    assert ledger.income_statement()["expense:fx_loss"] == Decimal("1.00")
+    assert ledger.trial_balance()["balanced"] is True
+
+
+def test_ledger_store_round_trip(tmp_path):
+    store = LedgerStore(tmp_path / "book.sqlite")
+    ledger = Ledger("USD")
+    ledger.post(
+        date(2025, 1, 2), "Capital",
+        [Posting.base(CASH, 500, "USD"), Posting.base(CAPITAL, -500, "USD")],
+    )
+    ledger.post(
+        date(2025, 1, 3), "Gain",
+        [Posting.base(CASH, 10, "USD"), Posting.base("income:other", -10, "USD")],
+    )
+    store.save_ledger("book-1", ledger)
+    store.save_ledger("book-1", ledger)  # idempotent
+    assert store.entry_count("book-1") == 2
+    loaded = store.load_ledger("book-1")
+    assert loaded.base_currency == "USD"
+    assert loaded.net_assets() == Decimal("510")
+    assert loaded.trial_balance()["balanced"] is True
+    assert store.list_books()[0]["book_id"] == "book-1"
+    store.close()
+
+
+# ---------------------------------------------------------------------------------------
+# Execution model
+# ---------------------------------------------------------------------------------------
+def test_adv_is_point_in_time():
+    days = _days(4)
+    bars = _bars(days, [10, 10, 10, 100], volume=1_000_000)
+    adv_before = compute_adv(bars, days[1].date(), window=30)
+    assert adv_before.shares == Decimal("1000000")
+    assert adv_before.dollars == Decimal("10000000")
+    adv_after = compute_adv(bars, days[3].date(), window=2)
+    # last 2 rows: 10 and 100 -> mean shares 1m, mean dollars (10m + 100m)/2 = 55m
+    assert adv_after.dollars == Decimal("55000000")
+
+
+def test_execution_filters_index_membership_price_and_adv():
+    day = date(2025, 1, 6)
+    instruments = {
+        "BIG": _equity("BIG"),
+        "NONMEMBER": _equity("NONMEMBER"),
+        "PENNY": _equity("PENNY"),
+        "THIN": _equity("THIN"),
+        "EXIT": _equity("EXIT"),
+    }
+    bars = {
+        "BIG": pd.DataFrame({"close": [10.0], "volume": [1_000_000]}, index=[pd.Timestamp(day)]),
+        "NONMEMBER": pd.DataFrame({"close": [10.0], "volume": [1_000_000]}, index=[pd.Timestamp(day)]),
+        "PENNY": pd.DataFrame({"close": [0.5], "volume": [100_000_000]}, index=[pd.Timestamp(day)]),
+        "THIN": pd.DataFrame({"close": [10.0], "volume": [1000]}, index=[pd.Timestamp(day)]),
+        "EXIT": pd.DataFrame({"close": [0.5], "volume": [1000]}, index=[pd.Timestamp(day)]),
+    }
+    cfg = ExecutionConfig(
+        auction_spread_bps=5, slippage_bps=5, impact_bps=0, min_price=1.0,
+        min_adv_dollars=1_000_000, commission_per_share=0.005, min_commission=1.0,
+    )
+    orders = [
+        OrderRequest(s, "BUY", d(100), current_quantity=d(0), target_quantity=d(100))
+        for s in ("BIG", "NONMEMBER", "PENNY", "THIN")
+    ]
+    # A held non-member that has lost eligibility must still be allowed to exit.
+    orders.append(
+        OrderRequest("EXIT", "SELL", d(100), current_quantity=d(100), target_quantity=d(0))
+    )
+    outcome = execute_orders(
+        day, orders, bars, instruments, cfg, index_membership={"BIG", "PENNY", "THIN"},
+        held_symbols={"EXIT"},
+    )
+    filled = {f.symbol for f in outcome.fills}
+    rejected = {r.symbol: r.reason for r in outcome.rejected}
+    assert filled == {"BIG", "EXIT"}
+    assert rejected == {
+        "NONMEMBER": "not_index_member",
+        "PENNY": "below_min_price",
+        "THIN": "below_min_adv_dollars",
+    }
+    buy = next(f for f in outcome.fills if f.symbol == "BIG")
+    assert buy.fill_price == Decimal("10.01")  # 10 bps adverse, rounded to tick
+    assert buy.commission_local == Decimal("1.0")
+    sell = next(f for f in outcome.fills if f.symbol == "EXIT")
+    assert sell.fill_price < sell.close_price  # sells receive less than the official close
+
+
+def test_volume_cap_clips_and_carries_residual():
+    day = date(2025, 1, 6)
+    instruments = {"AAA": _equity("AAA")}
+    bars = {"AAA": pd.DataFrame({"close": [10.0], "volume": [100_000]}, index=[pd.Timestamp(day)])}
+    cfg = ExecutionConfig(
+        max_participation_rate=0.03, auction_spread_bps=0, slippage_bps=0, impact_bps=0,
+        commission_per_share=0.0, min_commission=0.0,
+    )
+    order = OrderRequest("AAA", "BUY", d(10_000), current_quantity=d(0), target_quantity=d(10_000))
+    out = execute_orders(day, [order], bars, instruments, cfg)
+    # 3% of 100,000 = 3,000 shares max on the day; 7,000 carried.
+    assert out.fills[0].quantity == Decimal("3000")
+    assert out.residual_orders[0].quantity == Decimal("7000")
+    assert out.fills[0].participation == Decimal("0.03")
+
+
+def test_plan_target_orders_whole_shares_and_rejects_short_equity():
+    instruments = InstrumentMaster({"AAA": _equity("AAA"), "SHORT": _equity("SHORT")})
+    orders, rejected = plan_target_orders(
+        {"AAA": 0.5, "SHORT": -0.2},
+        {},
+        100_000,
+        {"AAA": 33.0, "SHORT": 10.0},
+        {"USD": 1.0},
+        instruments,
+        day=date(2025, 1, 6),
+    )
+    assert orders[0].symbol == "AAA"
+    assert orders[0].quantity == Decimal("1515")  # round(50,000 / 33)
+    assert any(r.symbol == "SHORT" and r.reason == "short_equity_not_supported" for r in rejected)
+
+
+# ---------------------------------------------------------------------------------------
+# Ledger-backed simulator
+# ---------------------------------------------------------------------------------------
+def test_simulator_single_equity_buy_and_hold_accounting():
+    days = _days(4)
+    bars = {"AAA": _bars(days, [10.0, 10.0, 10.5, 10.5])}
+    cfg = SimulationConfig(
+        base_currency="USD",
+        initial_capital=100_000,
+        execution=ExecutionConfig(
+            auction_spread_bps=5, slippage_bps=5, impact_bps=0,
+            commission_per_share=0.005, min_commission=1.0,
+        ),
+        auto_repay_margin=False,
+        margin_spread=0.0,
+    )
+    engine = AccountingBacktestEngine(cfg)
+    result = engine.run(
+        weights_by_signal={days[0]: {"AAA": 1.0}},
+        trading_days=days,
+        bars_by_symbol=bars,
+        instruments={"AAA": _equity("AAA")},
+    )
+    # day0: no trade, NAV = capital. day1 executes at close 10.00 + 10bps = 10.01.
+    assert result.nav.iloc[0] == pytest.approx(100_000)
+    assert len(result.fills) == 1
+    fill = result.fills[0]
+    assert fill.quantity == Decimal("10000")
+    assert fill.fill_price == Decimal("10.01")
+    assert fill.commission_local == Decimal("50.00")
+    # Cash: 100k - (100,100 + 50) -> borrowed 150; NAV after trade at close 10 = 100k - 100 spread - 50 comm = 99,850
+    assert result.nav.iloc[1] == pytest.approx(99_850)
+    # day2 close 10.5: securities 105,000, loan 150 -> NAV 104,850.
+    assert result.nav.iloc[2] == pytest.approx(104_850)
+    assert result.nav.iloc[3] == pytest.approx(104_850)
+
+    assert result.cost_totals["commissions"] == pytest.approx(50.0)
+    assert result.cost_totals["unrealized_gain"] == pytest.approx(4900.0)
+    tb = result.final_trial_balance
+    assert tb["balanced"] is True
+    ident = result.ledger.equity_and_earnings()
+    assert abs(ident["accounting_identity_error"]) <= Decimal("0.0001")
+    assert result.exposure.iloc[-1]["margin_loan"] == pytest.approx(150.0)
+    assert result.exposure.iloc[-1]["securities"] == pytest.approx(105_000.0)
+    # Diagnostics populated by ResourceMonitor.
+    assert "stages" in result.diagnostics
+    assert result.diagnostics["wall_seconds"] >= 0
+
+
+def test_simulator_rejects_untradeable_names_records_reasons():
+    days = _days(3)
+    bars = {
+        "GOOD": _bars(days, [10.0, 10.0, 10.0]),
+        "NANO": _bars(days, [10.0, 10.0, 10.0], volume=1000),  # $10k ADV < $1m
+    }
+    cfg = SimulationConfig(
+        initial_capital=100_000,
+        execution=ExecutionConfig(min_adv_dollars=1_000_000, impact_bps=0),
+    )
+    result = AccountingBacktestEngine(cfg).run(
+        weights_by_signal={days[0]: {"GOOD": 0.5, "NANO": 0.5}},
+        trading_days=days,
+        bars_by_symbol=bars,
+        instruments={"GOOD": _equity("GOOD"), "NANO": _equity("NANO")},
+        index_membership={"GOOD"},
+    )
+    assert [f.symbol for f in result.fills] == ["GOOD"]
+    reasons = {r.symbol: r.reason for r in result.rejected}
+    assert reasons["NANO"] in ("not_index_member", "below_min_adv_dollars")
+
+
+def test_simulator_volume_cap_carries_residual_to_following_day():
+    days = _days(4)
+    # ADV = 100,000 shares -> 3% = 3,000/day cap. Target 7,500 shares needs 3 days.
+    bars = {"AAA": _bars(days, [10.0, 10.0, 10.0, 10.0], volume=100_000)}
+    cfg = SimulationConfig(
+        initial_capital=100_000,
+        auto_repay_margin=False,
+        execution=ExecutionConfig(
+            max_participation_rate=0.03, auction_spread_bps=0, slippage_bps=0, impact_bps=0,
+            commission_per_share=0.0, min_commission=0.0, min_adv_dollars=0,
+            max_residual_calendar_days=10,
+        ),
+    )
+    result = AccountingBacktestEngine(cfg).run(
+        weights_by_signal={days[0]: {"AAA": 0.75}},  # 7,500 shares
+        trading_days=days,
+        bars_by_symbol=bars,
+        instruments={"AAA": _equity("AAA")},
+    )
+    qtys = [int(f.quantity) for f in result.fills]
+    assert qtys == [3000, 3000, 1500]
+    assert all(f.participation <= Decimal("0.03") for f in result.fills)
+    assert len(result.residual_orders) == 0
+
+
+def test_simulator_multi_currency_cad_with_fx_conversion_dividend_and_revaluation():
+    days = _days(4)
+    # CAD stock; base USD. 1 CAD = 0.75 USD, then 0.74 (CAD weakens).
+    bars = {
+        "CNR": _bars(days, [100.0, 100.0, 100.0, 100.0],
+                     dividends=[0, 0, 0, 0.5])
+    }
+    fx = pd.Series([0.75, 0.75, 0.74, 0.74], index=days)
+    cfg = SimulationConfig(
+        base_currency="USD",
+        initial_capital=100_000,
+        fx_spread_bps=10,
+        auto_repay_margin=False,
+        margin_spread=0.0,
+        execution=ExecutionConfig(
+            auction_spread_bps=0, slippage_bps=0, impact_bps=0,
+            commission_per_share=0.0, min_commission=0.0, min_adv_dollars=0,
+        ),
+    )
+    result = AccountingBacktestEngine(cfg).run(
+        weights_by_signal={days[0]: {"CNR": 0.75}},  # $75k USD / 0.75 = CAD 100,000 -> 1000 sh
+        trading_days=days,
+        bars_by_symbol=bars,
+        instruments={"CNR": _equity("CNR", "CAD")},
+        fx_rates={"CAD": fx},
+    )
+    assert len(result.fills) == 1
+    fill = result.fills[0]
+    assert fill.quantity == Decimal("1000")
+    assert fill.currency == "CAD"
+    # Need CAD 100,000; USD paid = 100,000 * 0.75 * 1.001 = 75,075 -> FX loss 75 USD.
+    assert result.cost_totals["fx_pnl"] == pytest.approx(-75.0, abs=0.01)
+    # Day 3 dividend CAD 0.5 * 1000 = CAD 500 = USD 370 (received at 0.74).
+    assert result.cost_totals["dividends"] == pytest.approx(370.0, abs=0.01)
+    assert result.cash_by_currency["CAD"].iloc[-1] == pytest.approx(500.0)
+    assert result.final_trial_balance["balanced"] is True
+    assert abs(result.ledger.equity_and_earnings()["accounting_identity_error"]) <= Decimal("0.0001")
+
+
+def test_simulator_cash_parking_and_margin_interest():
+    days = _days(4)
+    bars = {"AAA": _bars(days, [10.0, 10.0, 10.0, 10.0])}
+    rates = pd.Series([0.05, 0.05, 0.05, 0.05], index=days)
+
+    # 1) Partially invested -> positive cash earns SOFR-like policy rate.
+    cfg_cash = SimulationConfig(
+        initial_capital=100_000,
+        auto_repay_margin=False,
+        execution=ExecutionConfig(
+            auction_spread_bps=0, slippage_bps=0, impact_bps=0,
+            commission_per_share=0.0, min_commission=0.0, min_adv_dollars=0,
+        ),
+    )
+    result_cash = AccountingBacktestEngine(cfg_cash).run(
+        weights_by_signal={days[0]: {"AAA": 0.5}},
+        trading_days=days,
+        bars_by_symbol=bars,
+        instruments={"AAA": _equity("AAA")},
+        policy_rates={"USD": rates},
+    )
+    assert result_cash.cost_totals["interest_income"] > 0
+    # Day 0 earns on the full 100k, then days 1-3 on ~50k cash, at 5%/360.
+    expected = 100_000 * 0.05 / 360 + 50_000 * 0.05 / 360 * 3
+    assert result_cash.cost_totals["interest_income"] == pytest.approx(expected, rel=0.02)
+
+    # 2) >100% weight forces margin borrowing -> interest expense + loan stays outstanding.
+    result_margin = AccountingBacktestEngine(cfg_cash).run(
+        weights_by_signal={days[0]: {"AAA": 1.1}},
+        trading_days=days,
+        bars_by_symbol=bars,
+        instruments={"AAA": _equity("AAA")},
+        policy_rates={"USD": rates},
+    )
+    assert result_margin.cost_totals["interest_expense"] > 0
+    assert result_margin.exposure.iloc[-1]["margin_loan"] > 10_000
+    assert result_margin.final_trial_balance["balanced"] is True
+
+
+def test_simulator_no_margin_raises_insufficient_cash():
+    days = _days(3)
+    bars = {"AAA": _bars(days, [10.0, 10.0, 10.0])}
+    cfg = SimulationConfig(
+        initial_capital=100_000,
+        allow_margin=False,
+        execution=ExecutionConfig(
+            auction_spread_bps=0, slippage_bps=0, impact_bps=0,
+            commission_per_share=0.0, min_commission=0.0, min_adv_dollars=0,
+        ),
+    )
+    with pytest.raises(InsufficientCashError):
+        AccountingBacktestEngine(cfg).run(
+            weights_by_signal={days[0]: {"AAA": 1.1}},
+            trading_days=days,
+            bars_by_symbol=bars,
+            instruments={"AAA": _equity("AAA")},
+        )
+
+
+def test_simulator_dividend_and_split_raw_price_accounting():
+    days = _days(5)
+    # Day 2: 2-for-1 split -> raw close halves from 10 to 5, split_factor=2.
+    # Day 3: dividend 0.5/share on post-split 200 shares -> 100 cash.
+    bars = {
+        "AAA": _bars(
+            days,
+            [10.0, 10.0, 5.0, 5.0, 5.0],
+            dividends=[0, 0, 0, 0.5, 0],
+            splits=[1, 1, 2, 1, 1],
+        )
+    }
+    cfg = SimulationConfig(
+        initial_capital=100_000,
+        auto_repay_margin=False,
+        execution=ExecutionConfig(
+            auction_spread_bps=0, slippage_bps=0, impact_bps=0,
+            commission_per_share=0.0, min_commission=0.0, min_adv_dollars=0,
+        ),
+    )
+    result = AccountingBacktestEngine(cfg).run(
+        weights_by_signal={days[0]: {"AAA": 1.0}},
+        trading_days=days,
+        bars_by_symbol=bars,
+        instruments={"AAA": _equity("AAA")},
+    )
+    # 10,000 shares bought at 10; split doubles to 20,000 at 5 -> NAV unchanged by split.
+    split_events = [e for e in result.events if e["event"] == "split"]
+    assert split_events and split_events[0]["factor"] == 2.0
+    assert result.nav.iloc[2] == pytest.approx(result.nav.iloc[1], abs=0.01)
+    # Dividend: 20,000 * 0.5 = 10,000 cash, NAV rises by 10,000 on day 3.
+    assert result.cost_totals["dividends"] == pytest.approx(10_000.0)
+    assert result.exposure.iloc[-1]["securities"] == pytest.approx(100_000.0)
+    assert result.exposure.iloc[-1]["cash"] == pytest.approx(10_000.0)
+    assert result.nav.iloc[-1] == pytest.approx(110_000.0)
+    assert result.final_trial_balance["balanced"] is True
+
+
+def test_simulator_futures_margin_variation_and_close():
+    days = _days(5)
+    bars = {
+        "ES": pd.DataFrame(
+            {
+                "close": [100.0, 100.0, 110.0, 110.0, 110.0],
+                "volume": [1_000_000] * 5,
+                "dividend": [0.0] * 5,
+                "split_factor": [1.0] * 5,
+            },
+            index=pd.DatetimeIndex(days),
+        )
+    }
+    fut = Instrument(
+        symbol="ES", asset_class=AssetClass.FUTURE, currency="USD",
+        point_value=Decimal("50"), tick_size=Decimal("0.25"),
+        initial_margin=Decimal("10000"), maintenance_margin=Decimal("9000"),
+    )
+    cfg = SimulationConfig(
+        initial_capital=100_000,
+        auto_repay_margin=False,
+        execution=ExecutionConfig(
+            auction_spread_bps=0, slippage_bps=0, impact_bps=0,
+            futures_commission_per_contract=2.0, min_adv_dollars=0,
+        ),
+    )
+    # Signal day0: 20% notional -> 0.2*100k / (100*50)=4 contracts; signal day2: flat -> close at day3.
+    result = AccountingBacktestEngine(cfg).run(
+        weights_by_signal={days[0]: {"ES": 0.2}, days[2]: {}},
+        trading_days=days,
+        bars_by_symbol=bars,
+        instruments={"ES": fut},
+    )
+    # Opened 4 contracts on day1, closed on day3 (signal day2 executes day3).
+    assert [f.side for f in result.fills] == ["BUY", "SELL"]
+    assert result.fills[0].quantity == Decimal("4")
+    # Day2 price 100->110: variation = 4*50*10 = 2,000 to cash.
+    assert result.cost_totals["futures_mtm"] == pytest.approx(2000.0 - 0.0)
+    # Commissions: 4*2 + 4*2 = 16.
+    assert result.cost_totals["commissions"] == pytest.approx(16.0)
+    # Margin deposit posted then released fully on close.
+    assert result.exposure.iloc[1]["futures_margin_deposit"] == pytest.approx(40_000.0)
+    assert result.exposure.iloc[-1]["futures_margin_deposit"] == pytest.approx(0.0)
+    assert result.nav.iloc[-1] == pytest.approx(100_000 + 2000 - 16, abs=0.01)
+    assert result.final_trial_balance["balanced"] is True
+    assert abs(result.ledger.equity_and_earnings()["accounting_identity_error"]) <= Decimal("0.0001")
+
+
+def test_telemetry_monitor_snapshot():
+    m = ResourceMonitor("unit")
+    with m.stage("a"):
+        pass
+    with m.stage("a"):
+        pass
+    snap = m.snapshot()
+    assert snap["name"] == "unit"
+    assert snap["stages"][0]["name"] == "a"
+    assert snap["stages"][0]["calls"] == 2
+    assert snap["wall_seconds"] >= 0

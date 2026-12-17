@@ -16,6 +16,16 @@ Strategy Console, Portfolio Builder, Risk & Optimization, Live Trading) are wire
 verified against real Norgate data. Live Trading connects to Interactive Brokers paper
 accounts only — see [Roadmap](#roadmap) for what's still open.
 
+**New: ledger-backed accounting engine** (`backend/app/accounting/`, API under `/api/accounting`).
+It posts every trade, dividend, split, FX conversion, margin borrow, interest accrual, cash
+parking, futures variation-margin settlement and mark-to-market to a multi-currency
+double-entry ledger, with end-of-day auction fills (spread/slippage/impact), point-in-time
+index and liquidity filters, ADV participation caps with residual carry, Canadian/multi-currency
+support, and futures margin. Market data is fetched per run in memory from the host NDU —
+**no persistent market-data cache** is written by this path; the legacy Parquet cache/auto-sync
+is deprecated and off by default. See [docs/ACCOUNTING.md](docs/ACCOUNTING.md) for design,
+Norgate API findings and current limitations.
+
 ## Quickstart
 
 Prerequisites: Python 3.12+, Node 22+, and the [Norgate Data Updater](https://norgatedata.com/)
@@ -48,16 +58,14 @@ cp .env.example .env        # optional: IBKR credentials for the containerized G
 docker compose up --build   # backend on :8000, UI on :3000, Gateway console on :6080
 ```
 
-`/app/data` (settings, saved strategies/portfolios, the Norgate Parquet cache, the blotter)
+`/app/data` (settings, saved strategies/portfolios, the accounting SQLite ledger, the blotter)
 lives in a **native Docker volume**, not a host bind mount — every read/write stays inside the
 Linux VM instead of crossing the Windows↔container filesystem bridge, which measured 300-800x
 slower per file access than native (see [docs/ENGINE_ISSUES.md](docs/ENGINE_ISSUES.md) §12).
-Norgate sync runs via the container's own daily auto-sync (talks to NDU over HTTP — see below);
-a host-side `scripts/sync_norgate_cache.py` run is no longer a supported path for the Docker
-setup specifically (run it inside the container instead:
-`docker compose exec backend python scripts/sync_norgate_cache.py ...`), though running the
-whole backend natively (not in Docker, per the Quickstart above) still works exactly as before —
-there's no bridge to worry about outside Docker. The MCP server runs inside the container too —
+Market data is fetched per run in memory from the host NDU over HTTP via
+`HEIMDALL_NORGATE_API_URL` (parallel requests, nothing written to disk). The legacy Parquet
+cache sync is deprecated and disabled by default (`HEIMDALL_AUTO_SYNC_ENABLED=false`); old
+cache files, if present, are only read by the legacy research engine. The MCP server runs inside the container too —
 see [docs/MCP.md](docs/MCP.md#docker) for how a local agent registers it. The IB Gateway now runs
 **inside** the stack (paper mode) — see [Live trading in Docker](#live-trading-in-docker) below
 for how login/2FA works.
@@ -105,6 +113,7 @@ Details, port map, and caveats (trusted IPs, read-only 2FA) are in
 | Risk & Optimization | `/risk` | Bounds-constrained mean-variance/risk-budgeted/Treynor-Black optimizer across sleeves, with risk-profile presets, an efficient frontier chart, stress testing, and net-of-cost performance |
 | Live Trading | `/live` | Connect to an IBKR paper account, see current holdings vs. target weights, and place holdings-aware rebalancing orders through the same strategy/portfolio code path used in backtests |
 | Settings | `/settings` | Universe, benchmark, rebalance timing, leverage cap, mode, and the cost/financing model defaults (AUM, commission, slippage, MER, financing rate/spread, collateral haircut) |
+| Accounting / Ledger | `/api/accounting` | Ledger-backed backtest (`POST /accounting/backtest/run`), Norgate capability probe (`GET /accounting/capabilities`), persisted books/trial balance. See [docs/ACCOUNTING.md](docs/ACCOUNTING.md) |
 | MCP (agent API) | `python -m app.mcp` | Model Context Protocol server for local AI assistants: list strategies/portfolios, check data coverage, backtest strategies or saved portfolios, optimize, pull tear sheets — read-only by default (stdio); write tools (save/update/delete strategies, update settings) opt-in behind `HEIMDALL_MCP_ENABLE_WRITE_TOOLS` with an append-only audit log. See [docs/MCP.md](docs/MCP.md) |
 
 ## Cost & financing model
@@ -164,8 +173,9 @@ analytics on as an afterthought. Heimdall is built around a few constraints inst
 ```
 backend/
   app/
-    data/       # DataFeed protocol + adapters: NorgateFeed (live), DuckDBFeed (Parquet cache),
-                #   CompositeFeed (cache-first w/ live fallback)
+    accounting/ # Multi-currency double-entry ledger, SQLite store, execution model (auction
+                #   fills, filters, ADV caps), futures/FX/cash-parking simulator, live run service
+    data/       # NorgateLiveSource (in-memory per-run fetch, no cache); legacy DataFeed adapters
     engine/     # Strategy protocol, BacktestEngine (N -> N+1 timing + cost/NAV walk),
                 #   strategy code runner, sleeves.py (multi-sleeve blending)
     analytics/  # ex_post.py (realized metrics), ex_ante.py (Ledoit-Wolf shrinkage covariance +
@@ -195,29 +205,27 @@ docs/
 
 ## Data & the Norgate cache
 
-The `norgatedata` Python library talks to the Norgate Data Updater over local IPC — that
-updater only runs on Windows, and repeated IPC calls are too slow for a backtest loop.
-Heimdall splits acquisition from consumption.
+The `norgatedata` Python library talks to the Norgate Data Updater (NDU), a Windows-only app
+that holds Norgate's proprietary database and exposes a localhost HTTP API. The platform runs
+its Linux Docker containers and reaches the host NDU via `host.docker.internal:38889`; no own
+market-data database is created.
+
+- **Accounting engine (current, no cache):** `backend/app/data/norgate_live_source.py` fetches
+  per-run data in parallel into memory and discards it. Raw/unadjusted prices drive accounting;
+  CAPITAL-adjusted prices drive strategy signals; split factors are inferred from their ratio;
+  dividends come from the entitlement-date `Dividend` column; point-in-time membership is an
+  in-memory `date -> set[symbol]` map.
+- **Legacy research engine (deprecated cache):** `backend/scripts/sync_norgate_cache.py` writes
+  EOD bars/membership to Parquet under `backend/data/cache/` for the old vectorised engine.
+  Auto-sync is off by default and the accounting path never reads or writes that cache — do not
+  build new features on it.
+- **Probe entitlement:** `backend/scripts/probe_norgate_capabilities.py` prints which Norgate
+  databases/watchlists/futures sessions the current subscription/trial exposes.
 
 Windows: `scripts/setup/download_norgate_data_updater.ps1` downloads the Data Updater installer
 and launches it (skips the download if it's already installed, checked via the Windows registry;
-pass `-Force` to reinstall anyway). Installing needs no login — a paid, active Norgate Data
-subscription is only needed afterward, to actually sync real data through it.
-
-- **Acquisition (Windows-only):** `backend/scripts/sync_norgate_cache.py` pulls EOD bars and
-  index membership via `norgatedata` and writes them to Parquet under `backend/data/cache/`.
-  Run it once per close — matches the EOD-only rebalance timing anyway.
-- **Consumption (portable):** `DuckDBFeed` reads that Parquet cache as one bulk multi-symbol SQL
-  scan; `CompositeFeed` (what every API route actually uses, see `data/default_feed.py`) tries
-  the cache first and falls back to live Norgate on a miss. This is what lets the engine/backend
-  run on Linux — only the sync step needs Windows.
-
-```bash
-cd backend
-.venv/Scripts/python scripts/sync_norgate_cache.py --symbols SPY AAPL MSFT \
-  --watchlist "Dow Jones Industrial Average Current & Past" \
-  --index "Dow Jones Industrial Average"
-```
+pass `-Force` to reinstall anyway). Installing needs no login — an active Norgate Data
+subscription is only needed afterward, to actually pull real data through it.
 
 ## Testing
 

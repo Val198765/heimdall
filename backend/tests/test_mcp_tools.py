@@ -463,7 +463,7 @@ def test_cancel_all_orders_is_remove_only_and_audited(
 
     lines = (tmp_path / "mcp_audit.jsonl").read_text().strip().splitlines()
     assert any(
-        json.loads(l)["tool"] == "cancel_all_orders" for l in lines
+        json.loads(line)["tool"] == "cancel_all_orders" for line in lines
     ), "the only broker-touching tool must be audited"
 
 

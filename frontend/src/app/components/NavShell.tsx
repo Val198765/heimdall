@@ -38,6 +38,7 @@ const SECTIONS = [
     items: [
       { href: "/", label: "Overview" },
       { href: "/strategies", label: "Strategy Console" },
+      { href: "/accounting", label: "Accounting Engine" },
       { href: "/portfolio", label: "Portfolio Builder" },
       { href: "/risk", label: "Risk & Optimization" },
     ],

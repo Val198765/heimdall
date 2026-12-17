@@ -122,3 +122,22 @@ def test_concurrent_jobs_are_capped_by_the_execution_semaphore(monkeypatch):
     elapsed = time.perf_counter() - start
     assert elapsed >= 0.1  # serialized, not all five run at once
 
+
+
+def test_job_records_resource_diagnostics():
+    from app.core.jobs import create_job, get_job, run_in_background
+    import time
+
+    job = create_job()
+    run_in_background(job, lambda progress: 42)
+    for _ in range(100):
+        current = get_job(job.id)
+        if current and current.status != "running":
+            break
+        time.sleep(0.01)
+    current = get_job(job.id)
+    assert current is not None and current.status == "done"
+    assert current.result == 42
+    assert current.diagnostics is not None
+    assert "wall_seconds" in current.diagnostics
+    assert "stages" in current.diagnostics

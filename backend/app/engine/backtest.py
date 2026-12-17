@@ -142,9 +142,12 @@ def _rebalance_signal_days(signal_days: list[pd.Timestamp], frequency: str) -> s
     if frequency == "daily" or not signal_days:
         return set(signal_days)
     if frequency == "weekly":
-        period = lambda d: (d.isocalendar()[0], d.isocalendar()[1])
+        def period(d: pd.Timestamp) -> tuple[int, int]:
+            iso = d.isocalendar()
+            return (iso[0], iso[1])
     elif frequency == "monthly":
-        period = lambda d: (d.year, d.month)
+        def period(d: pd.Timestamp) -> tuple[int, int]:
+            return (d.year, d.month)
     else:
         raise ValueError(f"Unknown rebalance_frequency: {frequency!r}")
 

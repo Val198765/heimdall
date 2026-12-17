@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.core.safe_errors import sanitize_error_message
+from app.core.telemetry import ResourceMonitor
 
 _JOB_TTL_SECONDS = 30 * 60
 _JOB_MAX_RUNTIME_SECONDS = 15 * 60
@@ -56,6 +57,8 @@ class Job:
     # before writing its final state, so a client can never observe "error" then "done" for
     # the same job (see `get_job`'s timeout branch).
     timed_out: bool = False
+    # Runtime resource telemetry for this job (wall/CPU/peak RSS + slowest stages).
+    diagnostics: dict[str, Any] | None = None
 
 
 _jobs: dict[str, Job] = {}
@@ -109,16 +112,21 @@ def run_in_background(job: Job, fn: Callable[[Callable[[int, int], None]], Any])
         # itself is cheap to park, so an overload of submissions just queues in order instead
         # of running everything at once and thrashing the GIL.
         with _execution_slots:
+            monitor = ResourceMonitor("job")
             try:
                 result = fn(progress_cb)
             except Exception as exc:  # noqa: BLE001 - surfaced to the polling client, not raised here
+                snap = monitor.snapshot()
                 with _lock:
+                    job.diagnostics = snap
                     if job.timed_out:
                         return  # timeout verdict already recorded -- don't overwrite it
                     job.error = sanitize_error_message(str(exc))
                     job.status = "error"
                 return
+            snap = monitor.snapshot()
             with _lock:
+                job.diagnostics = snap
                 if job.timed_out:
                     return  # job was marked timed-out while the work was finishing -- keep that verdict
                 job.result = result

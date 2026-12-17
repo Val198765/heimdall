@@ -1,3 +1,11 @@
+> **Update (accounting engine / no cache):** The ledger-backed engine in
+> `app/accounting/` does **not** use the Parquet cache described below. It fetches per-run
+> data in memory through `app/data/norgate_live_source.py` (parallel NDU HTTP requests, raw +
+> CAPITAL-adjusted series, inferred split factors, point-in-time membership map) and writes
+> nothing to disk. The cache/sync pipeline below is retained only for the legacy vectorised
+> research engine and is deprecated; auto-sync is off by default. See
+> [ACCOUNTING.md](ACCOUNTING.md) for Norgate API details.
+
 # Data: what's where
 
 This describes the Norgate source data and the local cache built from it — what each

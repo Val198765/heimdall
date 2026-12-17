@@ -1,0 +1,168 @@
+# Accounting Engine & Norgate Data Access
+
+This document covers the ledger-backed accounting engine (`backend/app/accounting/`) and how it
+uses Norgate Data. It is the authoritative realistic backtest path; the legacy vectorised
+engine in `app/engine/` remains as a fast research mode and is explicitly approximate.
+
+## Language / performance stance
+
+- **Python 3.12 + NumPy/Pandas** stays the implementation language: strategy code is Python,
+  the existing stack/tests are Python, and vectorised array operations cover the data-heavy
+  paths. The accounting core uses `decimal.Decimal` for money/journal arithmetic (exact
+  balances, no float drift); performance-critical market/analytics paths stay NumPy/Pandas.
+- If profiling shows a hot loop that genuinely needs it, move that loop to a compiled helper
+  (Cython/Rust extension) rather than rewriting the platform. No such need has been measured
+  yet.
+- `app/core/telemetry.py` (`ResourceMonitor`) records wall time, CPU time, CPU utilisation,
+  peak RSS and per-stage timings. Every accounting backtest returns a `diagnostics` block
+  with the slowest stages first; background jobs in `app/core/jobs.py` attach the same snapshot
+  to `Job.diagnostics`. Use these before optimising anything.
+
+## Norgate Data — what the installed API actually provides
+
+Verified against the locally installed `norgatedata` package (v1.0.77) and Norgate's data
+content documentation. NDU is a Windows-only desktop app holding the proprietary database and
+exposing a local HTTP API on `localhost:38889/api/v1/`.
+
+- **Acquisition/consumption**: every call is an HTTP request to NDU; there is no SDK bulk
+  endpoint. "Bulk" means issuing concurrent per-symbol requests into memory via a bounded
+  thread pool (`NorgateLiveSource.load_bars_bulk`, default 8 workers). The NDU is a localhost
+  service, so concurrency is cheap; the result is discarded at the end of the run.
+- **No persistent market-data cache**: the new path (`app/data/norgate_live_source.py`) never
+  writes prices/membership/metadata to disk. The legacy Parquet cache and auto-sync are for
+  the old research engine only and are disabled by default (`HEIMDALL_AUTO_SYNC_ENABLED=false`).
+- **Raw vs adjusted prices**: `price_timeseries` accepts `StockPriceAdjustmentType.NONE`
+  (raw/unadjusted), `CAPITAL` (splits/capital reconstructions only), `CAPITALSPECIAL`, and
+  `TOTALRETURN`. Raw columns include Open/High/Low/Close/Volume/Turnover, plus `Unadjusted
+  Close`, `Dividend`, and (futures) `Open Interest` / `Delivery Month` for continuous series.
+- **Corporate actions**: Norgate does **not** publish explicit split ratios; it exposes a
+  binary `capital_event_timeseries` indicator plus adjusted prices. We fetch raw and CAPITAL
+  series together and infer the per-date share-count split factor from `CAPITAL_close /
+  raw_close` (the ratio jumps on the ex-date row). Ordinary + special cash dividends are in the
+  raw series' `Dividend` column, dated on the day before the ex-date (the entitlement date).
+- **Point-in-time index membership**: `watchlist_symbols("<Index> Current & Past")` gives the
+  full historical roster; `index_constituent_timeseries(symbol, "<Index>")` gives each symbol's
+  day-by-day membership flag. Loaded into an in-memory `date -> set[symbol]` map per run.
+- **Security metadata**: `base_type`, `currency`, `exchange_name`, `security_name`, `domicile`,
+  GICS classifications via `classification*`.
+- **Futures metadata**: `margin(symbol)` (initial margin per contract), `point_value(symbol)`,
+  `tick_size(symbol)`, `first_notice_date(symbol)`, `futures_market_symbol`,
+  `futures_market_session_symbol`, `futures_market_symbols`,
+  `futures_market_session_symbols`, `futures_market_session_contracts`. Continuous contracts
+  are separate symbols from individual contracts; continuous series are for signals, actual
+  contracts for accounting.
+- **Forex**: primary crosses are named like `USDCAD`, `EURUSD`, etc.; Norgate also provides
+  the inverse ("flip") cross for each primary rate. `NorgateLiveSource` expects FX series in
+  base-currency-per-1-local-unit convention (e.g. base USD + CAD stock => `CADUSD`), with
+  overrides via `fx_symbols` in the API request because entitlement depends on subscription.
+- **Economic / rate series**: quoted in percent (e.g. `%3MTCM` 3-Month Treasury Constant
+  Maturity; US/CA short rates and policy rates). `policy_rate_symbols` in the accounting
+  backtest request maps a currency to a Norgate series (e.g. `{"USD": "%3MTCM"}`); the series
+  is converted from percent to decimal. SOFR-specific series depend on the Norgate
+  entitlement; if unavailable, pass a flat `default_policy_rate` or a mapped economic symbol.
+- **Databases**: `databases()` lists what the current subscription/trial includes (e.g. US
+  Equities, US Equities Delisted, CA Stock Market, CA Delisted, Futures, Forex, Economic).
+  Run `backend/scripts/probe_norgate_capabilities.py` with NDU running to see the current
+  entitlement and sample symbols.
+- **History depth** is whatever the local Norgate licence provides; the adapter does not cap
+  history itself.
+
+## Ledger (`app/accounting/ledger.py`, `store.py`)
+
+- **Debit-positive double-entry journal**. Every posting has `(account, amount, currency,
+  base_amount, fx_rate)`; an entry must balance in the base currency (`sum(base_amount) == 0`).
+  Cross-currency conversions debit one currency, credit another and post the spread/P&L to
+  `income:fx_gain` / `expense:fx_loss`.
+- **Chart of accounts**: namespaced `asset:`, `liability:`, `equity:`, `income:`, `expense:`.
+  Canonical accounts include per-currency `asset:cash` (currency tracked on each posting),
+  `asset:securities:<SYMBOL>` (base-currency carrying value), `asset:margin_deposit`,
+  `asset:fx_valuation`, `asset:margin_deposit_valuation`, `liability:margin_loan`,
+  `equity:capital`, dividend/interest/commission/realized/unrealized/FX/futures-MTM/MER
+  accounts.
+- **Reports**: running local balances per `(account, currency)`, base balances, trial balance
+  (debits == credits), net assets (`assets + signed liabilities`), and an accounting identity
+  check (`net_assets == contributed capital + retained earnings`).
+- **Persistence** (`LedgerStore`): SQLite WAL database (`backend/data/accounting.sqlite`),
+  stores only the platform's own journal entries/postings (never vendor market data). Decimal
+  values are stored as fixed-precision text. This is the transactional book of record, not a
+  market-data database.
+
+## Execution model (`execution.py`)
+
+- **No lookahead**: the strategy signal on day N executes at day N+1's close auction proxy;
+  ADV uses only bars with date <= execution day.
+- **Order planning**: target weights -> whole shares for equities, signed integer contracts for
+  futures using Norgate point value/price. Negative equity weights are explicitly rejected
+  (`short_equity_not_supported`, to be added in a later increment) rather than silently
+  approximated.
+- **Filters**: point-in-time index membership, minimum price, minimum trailing ADV dollars
+  apply to opening/increasing orders. Exits/reductions remain allowed for any tradable name
+  (so a name that loses eligibility is not trapped), still subject to the volume cap. Every
+  rejection is recorded with a reason (`not_index_member`, `below_min_price`,
+  `below_min_adv_dollars`, `no_volume`, `no_bar_on_date`, ...).
+- **Liquidity cap**: max participation (default 3%) of trailing ADV shares/contracts per day.
+  Excess clips into a residual order carried forward (expiry configurable) or is dropped if
+  carry is disabled; a fresh rebalance signal supersedes residuals because the new target
+  order is computed from actual positions.
+- **Auction price**: official close adjusted adversely by `auction_spread_bps +
+  slippage_bps + impact_bps * (participation / max_participation_rate)`, rounded to the
+  instrument's tick in the adverse direction (buys round up, sells round down).
+- **Commissions**: equities `max(min_commission, per_share*qty + bps*notional)`, futures
+  `futures_commission_per_contract * contracts` (+ optional bps).
+
+## Simulation engine (`simulator.py`)
+
+Day loop over trading days, every cash/position fact posted to the ledger:
+
+1. Apply split factors at the start of the ex-date (share quantity scales; carrying value
+   unchanged).
+2. On an execution day, mark existing positions/FX to today's close, estimate NAV (including
+   unsettled futures variation), plan orders from the prior signal's target weights, execute,
+   apply fills, then replace the residual queue.
+3. On non-execution days, attempt any unfilled residual orders at today's close.
+4. Apply cash dividends on the entitlement date to positions held at that day's close.
+5. Futures: settle daily variation margin to cash (`prev_qty * point_value * (settle -
+   prev_settle) + sum(trade_qty * point_value * (settle - trade_price))`), then adjust initial
+   margin deposits (`contracts * margin`).
+6. Accrue cash-parking interest on positive local cash (`policy_rate - cash_parking_spread`),
+   capitalise margin-loan interest (`policy_rate + margin_spread`), optionally auto-repay
+   margin from positive base cash, and optionally charge MER.
+7. Revalue equity securities and monetary balances: equities to `qty * local_close * fx`
+   (unrealised gain/loss); foreign cash and margin deposits through FX valuation accounts
+   with the offset to FX gain/loss.
+
+Cash funding: shortfalls in a local currency are automatically converted from base cash with
+`fx_spread_bps`; if base cash is also insufficient the engine borrows in base currency (margin
+loan) when `allow_margin=True`, otherwise it raises `InsufficientCashError`. Selling proceeds
+stay in local currency (FX exposure), cash can be swept manually by later trades.
+
+## API
+
+- `GET /api/accounting/capabilities` — probe Norgate databases/watchlists/futures sessions.
+- `POST /api/accounting/backtest/run` — run strategy code (`on_rebalance`) through the
+  in-memory Norgate live source and the ledger simulator. Request accepts fixed `symbols` or
+  `universe_index`, dates, base currency/capital, execution/filter/cap parameters, FX symbol
+  overrides and policy-rate symbol mapping. Response returns NAV/returns series, fills,
+  rejections with reasons, events, exposure, cash by currency, trial balance, accounting
+  identity and diagnostics.
+- `GET /api/accounting/books`, `GET /api/accounting/books/{book_id}/trial-balance` — inspect
+  persisted ledger books.
+
+## IBKR status (paper-only for now)
+
+`app/live/ibkr_client.py` currently hardcodes US `Stock(symbol, "SMART", "USD")` contracts and
+MOC orders on paper ports; `ib_async` is installed. Extending it for TSX/Canadian names,
+futures contracts, multi-currency cash and broker reconciliation is the next phase; live
+ports remain guarded and out of scope until explicitly enabled.
+
+## Known limitations / next increments
+
+- Short equity accounting and short-sale collateral (futures long/short already works).
+- Corporate actions beyond splits/dividends (mergers, spin-offs, symbol changes, delisting
+  cash-outs/returns) and explicit capital-event handling.
+- Broker-style margin (Reg T/CIRO) integrated into the ledger; current margin is auto-borrow
+  in base currency with interest, not a maintenance-margin call/liquidation engine.
+- FX attribution split between price and currency components for securities (currently total
+  revaluation goes to unrealised gain; cash FX translation is separate).
+- Listing/expiry enforcement for futures rolls (target specific contract symbols now).
+- Sandboxed strategy worker + frontend integration for the accounting endpoint.

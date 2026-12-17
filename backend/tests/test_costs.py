@@ -74,7 +74,6 @@ def test_financing_uses_historical_rate_series_when_synced(tmp_path, monkeypatch
     # Two flat-rate regimes spliced together: 0% for the first half, 10% for the second --
     # financing charged on identical leverage/draw should differ day-to-day accordingly,
     # rather than using one flat `financing_base_rate` for the whole backtest.
-    dates = pd.date_range("2024-01-01", periods=10, freq="B")
     rate_path = tmp_path / "risk_free_rate_daily.parquet"
     pd.DataFrame(
         {"rate_pct": [0.0] * 5 + [10.0] * 5},

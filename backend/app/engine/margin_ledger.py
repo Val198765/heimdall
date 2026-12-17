@@ -112,11 +112,13 @@ def _max_compliant_scalar(
     long_excess/short_shortfall clipping breakpoints in `_financing_frac`."""
 
     def compliant(s: float) -> bool:
-        l, sh = long_exp * s, short_exp * s
-        if not _maintenance_ok(l, sh, maint_long, maint_short):
+        long_scaled, short_scaled = long_exp * s, short_exp * s
+        if not _maintenance_ok(long_scaled, short_scaled, maint_long, maint_short):
             return False
-        financing_frac, short_required, _ = _financing_frac(l, sh, collateral_ratio, long_draw_multiplier)
-        return _free_cash_frac(l, short_required, financing_frac) >= min_cash_pct - 1e-9
+        financing_frac, short_required, _ = _financing_frac(
+            long_scaled, short_scaled, collateral_ratio, long_draw_multiplier
+        )
+        return _free_cash_frac(long_scaled, short_required, financing_frac) >= min_cash_pct - 1e-9
 
     if compliant(1.0):
         return 1.0

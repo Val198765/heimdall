@@ -1,0 +1,15 @@
+# Normalize all text files to LF in the repository; Windows checkouts may use CRLF in the
+# working tree only if core.autocrlf=true, without polluting diffs.
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ico binary
+*.pdf binary
+*.parquet binary
+*.xlsx binary
+*.docx binary
+*.zip binary
+*.woff binary
+*.woff2 binary

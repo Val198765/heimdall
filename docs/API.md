@@ -332,3 +332,28 @@ strategy code, a symbol with no data in range, an empty sleeve list, etc. — ra
 HTTP error status, so the frontend can render the message inline without special-casing HTTP
 status codes. (Malformed request bodies — e.g. both `symbols` and `universe_index` set, or
 neither — still return a standard FastAPI 422.)
+
+## Accounting engine (new)
+
+Ledger-backed realistic backtests and book reports. See [ACCOUNTING.md](ACCOUNTING.md) for the
+accounting model, Norgate live-fetch behaviour and limitations.
+
+- `GET /api/accounting/capabilities` — probe the local Norgate Data Updater for databases,
+  watchlists and futures markets/sessions available to the current subscription/trial.
+- `POST /api/accounting/backtest/run` — run strategy code (`on_rebalance`) over live,
+  in-memory Norgate data through the multi-currency double-entry ledger simulator.
+  Request fields: `code`, exactly one of `symbols`/`universe_index`, `start`, `end`,
+  `base_currency`, `initial_capital`, `lookback_days`, `rebalance_frequency`,
+  `execution` (`max_participation_rate`, `adv_window`, `auction_spread_bps`, `slippage_bps`,
+  `impact_bps`, `commission_per_share`, `min_commission`, `commission_bps`,
+  `futures_commission_per_contract`, `min_price`, `min_adv_dollars`, `carry_residual`,
+  `max_residual_calendar_days`), `cash_parking_spread`, `margin_spread`, `fx_spread_bps`,
+  `allow_margin`, `mer_annual`, `default_policy_rate`, `policy_rate_symbols` (currency ->
+  Norgate rate symbol, quoted in percent), `fx_symbols` (currency -> Norgate FX symbol in
+  base-per-local convention), `max_workers`. Response: `nav`, `returns`, `fills`, `rejected`
+  (with reasons like `not_index_member`, `below_min_price`, `below_min_adv_dollars`), `events`,
+  `exposure`, `cash_by_currency`, `trial_balance`, `accounting_identity`, `cost_totals`,
+  `summary`, `diagnostics` (wall/CPU/peak RSS + slowest stages).
+- `GET /api/accounting/books` — list persisted ledger books (`backend/data/accounting.sqlite`).
+- `GET /api/accounting/books/{book_id}/trial-balance` — trial balance and accounting identity
+  for a persisted book.

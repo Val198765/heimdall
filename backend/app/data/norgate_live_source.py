@@ -1,0 +1,395 @@
+"""Norgate live per-run data source -- in-memory only, no persistent market-data cache.
+
+The platform's own transactional ledger is fine to store, but Norgate market data must not be
+persisted outside the current process: this module fetches only what a run/request needs,
+in parallel, into Python objects that are dropped when the run finishes.
+
+Raw (unadjusted) prices are used for accounting/execution so share counts, cost basis and
+splits are real.  Splits are inferred from the ratio of Norgate's CAPITAL-adjusted close to
+the raw close (Norgate exposes a binary capital-event indicator, not explicit split ratios);
+ordinary/special dividends come from the raw series' Dividend column, dated on the day before
+the ex-date (the entitlement date, per Norgate's documentation).
+
+Everything here is lazy-imported and tolerates NDU being offline at import time; tests mock
+the `norgatedata` functions.
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import date, datetime
+from typing import Any, Iterable, Mapping
+
+import pandas as pd
+
+from app.accounting.instruments import Instrument
+from app.core.config import settings
+from app.data.norgate_feed import _apply_norgate_api_url_override, _translate_hard_exit
+
+_COLUMN_MAP = {
+    "Open": "open",
+    "High": "high",
+    "Low": "low",
+    "Close": "close",
+    "Volume": "volume",
+    "Turnover": "turnover",
+    "Unadjusted Close": "unadjusted_close",
+    "Dividend": "dividend",
+    "Open Interest": "open_interest",
+    "Delivery Month": "delivery_month",
+}
+
+
+def _norm_date(value: Any) -> str:
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    return pd.Timestamp(value).date().isoformat()
+
+
+def _normalise_frame(df: pd.DataFrame | None, *, is_futures: bool = False) -> pd.DataFrame:
+    if df is None or len(df) == 0:
+        return pd.DataFrame()
+    out = df.copy()
+    out = out.rename(columns=_COLUMN_MAP)
+    # Column names Norgate returns are title case; be defensive about lowercase input too.
+    out.columns = [str(c).strip() for c in out.columns]
+    if "Date" in out.columns:
+        out["date"] = pd.to_datetime(out["Date"]).dt.normalize()
+        out = out.set_index("date")
+    elif not isinstance(out.index, pd.DatetimeIndex):
+        out.index = pd.to_datetime(out.index).normalize()
+    else:
+        out.index = out.index.normalize()
+    out.index.name = "date"
+    drop = [c for c in ("Date",) if c in out.columns]
+    if drop:
+        out = out.drop(columns=drop)
+    for col in ("open", "high", "low", "close", "volume", "turnover", "dividend",
+                "open_interest"):
+        if col in out.columns:
+            out[col] = pd.to_numeric(out[col], errors="coerce")
+    if "volume" in out.columns:
+        out["volume"] = out["volume"].fillna(0.0)
+    if "dividend" in out.columns:
+        out["dividend"] = out["dividend"].fillna(0.0)
+    elif not is_futures:
+        out["dividend"] = 0.0
+    return out.sort_index()
+
+
+def infer_split_factors(raw_close: pd.Series, adjusted_close: pd.Series) -> pd.Series:
+    """Per-date share-count split factor from raw vs CAPITAL-adjusted close.
+
+    A 2-for-1 split shows adjusted_close/raw_close moving from 0.5 to 1.0 on the split date,
+    so scale_t / scale_{t-1} = 2.0 -- the factor by which share count must be multiplied.
+    Tiny numerical noise is treated as no event.
+    """
+    if raw_close is None or adjusted_close is None or raw_close.empty or adjusted_close.empty:
+        return pd.Series(dtype=float)
+    raw, adj = raw_close.align(adjusted_close, join="inner")
+    raw = raw.replace(0, pd.NA).astype(float)
+    adj = adj.astype(float)
+    scale = (adj / raw).ffill().fillna(1.0)
+    ratio = (scale / scale.shift(1)).fillna(1.0)
+    return ratio.where((ratio - 1.0).abs() > 0.01, 1.0)
+
+
+class NorgateLiveSource:
+    """Parallel, in-memory-only Norgate reader."""
+
+    def __init__(self, max_workers: int = 8, api_url: str | None = None):
+        self.max_workers = max(1, int(max_workers))
+        if api_url is not None:
+            settings.norgate_api_url = api_url
+        _apply_norgate_api_url_override()
+
+    # -- low-level helpers -----------------------------------------------------------------
+    @staticmethod
+    def _log(log: list[dict[str, Any]] | None, level: str, message: str) -> None:
+        if log is not None:
+            log.append({"level": level, "message": message})
+
+    def is_connected(self) -> bool:
+        try:
+            import norgatedata
+
+            return bool(norgatedata.status())
+        except Exception:
+            return False
+
+    def probe_capabilities(self) -> dict[str, Any]:
+        """Enumerate what the current Norgate subscription/trial exposes (no data persisted)."""
+        out: dict[str, Any] = {"connected": False, "databases": [], "watchlists": [],
+                               "futures_market_sessions": [], "errors": []}
+        if not self.is_connected():
+            out["errors"].append("NDU not reachable")
+            return out
+        out["connected"] = True
+        import norgatedata
+
+        def attempt(name: str, fn) -> None:
+            try:
+                out[name] = fn()
+            except Exception as exc:  # capability probe must never crash the app
+                out[name] = []
+                out["errors"].append(f"{name}: {type(exc).__name__}: {exc}")
+
+        attempt("databases", norgatedata.databases)
+        attempt("watchlists", norgatedata.watchlists)
+        attempt("futures_market_symbols", norgatedata.futures_market_symbols)
+        attempt("futures_market_session_symbols", norgatedata.futures_market_session_symbols)
+        return out
+
+    def database_symbols(self, database_name: str) -> list[str]:
+        import norgatedata
+
+        with _translate_hard_exit(f"listing database {database_name}"):
+            return list(norgatedata.database_symbols(database_name) or [])
+
+    def watchlist_symbols(self, watchlist_name: str) -> list[str]:
+        import norgatedata
+
+        with _translate_hard_exit(f"listing watchlist {watchlist_name}"):
+            return list(norgatedata.watchlist_symbols(watchlist_name) or [])
+
+    def index_roster(self, index_name: str) -> list[str]:
+        """Every symbol that was ever a constituent (point-in-time membership still required)."""
+        return self.watchlist_symbols(f"{index_name} Current & Past")
+
+    # -- bars ------------------------------------------------------------------------------
+    def fetch_bars(self, symbol: str, start: date, end: date) -> pd.DataFrame:
+        """Raw OHLCV + dividends + inferred split factor for one symbol, in memory."""
+        import norgatedata
+
+        kwargs = dict(
+            start_date=_norm_date(start),
+            end_date=_norm_date(end),
+            timeseriesformat="pandas-dataframe",
+        )
+        try:
+            with _translate_hard_exit(f"fetching raw prices for {symbol}"):
+                raw = norgatedata.price_timeseries(
+                    symbol,
+                    stock_price_adjustment_setting=norgatedata.StockPriceAdjustmentType.NONE,
+                    **kwargs,
+                )
+        except Exception as exc:
+            if type(exc).__name__ == "NorgateUnavailableError":
+                raise
+            # Delisted/unknown symbols can legitimately have no data; return empty rather than
+            # aborting an entire universe load.
+            return pd.DataFrame()
+        bars = _normalise_frame(raw)
+        if bars.empty:
+            return bars
+        # CAPITAL-adjusted series is only needed for split inference / signal prices; some
+        # asset classes (FX, some futures) may not support it, so treat failure as absent.
+        cap_norm = pd.DataFrame()
+        try:
+            with _translate_hard_exit(f"fetching adjusted prices for {symbol}"):
+                cap = norgatedata.price_timeseries(
+                    symbol,
+                    stock_price_adjustment_setting=norgatedata.StockPriceAdjustmentType.CAPITAL,
+                    **kwargs,
+                )
+            cap_norm = _normalise_frame(cap)
+        except Exception:
+            cap_norm = pd.DataFrame()
+        if not cap_norm.empty and "close" in cap_norm.columns and "close" in bars.columns:
+            bars["split_factor"] = infer_split_factors(bars["close"], cap_norm["close"]).reindex(
+                bars.index
+            ).fillna(1.0)
+            # Keep CAPITAL-adjusted OHLC as separate columns for strategy signals while the
+            # raw columns stay authoritative for accounting/execution.
+            for col in ("open", "high", "low", "close"):
+                if col in cap_norm.columns:
+                    bars[f"adj_{col}"] = cap_norm[col].reindex(bars.index)
+        else:
+            bars["split_factor"] = 1.0
+        if "dividend" not in bars.columns and "dividend" in cap_norm.columns:
+            bars["dividend"] = cap_norm["dividend"].reindex(bars.index).fillna(0.0)
+        if "dividend" in bars.columns:
+            bars["dividend"] = bars["dividend"].fillna(0.0)
+        else:
+            bars["dividend"] = 0.0
+        return bars
+
+    def load_bars_bulk(
+        self,
+        symbols: Iterable[str],
+        start: date,
+        end: date,
+        log: list[dict[str, Any]] | None = None,
+    ) -> dict[str, pd.DataFrame]:
+        """Fetch many symbols concurrently into an in-memory dict.  Nothing is written to disk."""
+        symbols = list(dict.fromkeys(symbols))
+        results: dict[str, pd.DataFrame] = {}
+        errors: list[tuple[str, str]] = []
+
+        def one(sym: str) -> tuple[str, pd.DataFrame]:
+            return sym, self.fetch_bars(sym, start, end)
+
+        if self.max_workers == 1 or len(symbols) <= 1:
+            for sym in symbols:
+                try:
+                    s, df = one(sym)
+                    results[s] = df
+                except Exception as exc:
+                    errors.append((sym, f"{type(exc).__name__}: {exc}"))
+        else:
+            with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
+                futures = {pool.submit(one, sym): sym for sym in symbols}
+                for fut in as_completed(futures):
+                    sym = futures[fut]
+                    try:
+                        s, df = fut.result()
+                        results[s] = df
+                    except Exception as exc:
+                        errors.append((sym, f"{type(exc).__name__}: {exc}"))
+        for sym, err in errors:
+            self._log(log, "warning", f"bars fetch failed for {sym}: {err}")
+        self._log(log, "info", f"loaded {len(results)} symbol series in memory")
+        return results
+
+    # -- metadata --------------------------------------------------------------------------
+    def fetch_instrument(self, symbol: str) -> Instrument:
+        """Read Norgate's security/futures metadata and map it to an Instrument."""
+        import norgatedata
+
+        def safe(fn, default=None):
+            try:
+                return fn(symbol)
+            except Exception:
+                return default
+
+        with _translate_hard_exit(f"fetching metadata for {symbol}"):
+            base_type = safe(norgatedata.base_type, "") or ""
+        is_future = "future" in str(base_type).lower()
+        currency = safe(norgatedata.currency)
+        if currency is None and is_future:
+            currency = safe(norgatedata.currency) or "USD"
+        meta: dict[str, Any] = {
+            "asset_class": "future" if is_future else "equity",
+            "currency": currency or "USD",
+            "exchange": safe(norgatedata.exchange_name, "") or "",
+            "name": safe(norgatedata.security_name, "") or "",
+            "domicile": safe(norgatedata.domicile, "") or "",
+        }
+        if is_future:
+            meta.update(
+                point_value=safe(norgatedata.point_value, 1) or 1,
+                tick_size=safe(norgatedata.tick_size, 0.01) or 0.01,
+                initial_margin=safe(norgatedata.margin, 0) or 0,
+                maintenance_margin=safe(norgatedata.margin, 0) or 0,
+                futures_market=safe(norgatedata.futures_market_symbol, "") or "",
+                futures_session=safe(norgatedata.futures_market_session_symbol, "") or "",
+                last_trade_date=safe(norgatedata.first_notice_date),
+            )
+        return Instrument.from_norgate(symbol, meta)
+
+    def load_instruments_bulk(
+        self, symbols: Iterable[str], log: list[dict[str, Any]] | None = None
+    ) -> dict[str, Instrument]:
+        symbols = list(dict.fromkeys(symbols))
+        out: dict[str, Instrument] = {}
+        with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
+            futures = {pool.submit(self.fetch_instrument, s): s for s in symbols}
+            for fut in as_completed(futures):
+                sym = futures[fut]
+                try:
+                    out[sym] = fut.result()
+                except Exception as exc:
+                    self._log(log, "warning", f"metadata fetch failed for {sym}: {exc}")
+        return out
+
+    # -- point-in-time index membership ----------------------------------------------------
+    def load_index_membership(
+        self,
+        index_name: str,
+        symbols: Iterable[str],
+        start: date,
+        end: date,
+        log: list[dict[str, Any]] | None = None,
+    ) -> dict[date, set[str]]:
+        """In-memory date -> member-set map for an index over [start, end].
+
+        Uses the `Current & Past` roster and each symbol's day-by-day constituent flag; no
+        membership frame is written to disk.
+        """
+        import norgatedata
+
+        roster = self.index_roster(index_name)
+        wanted = [s for s in dict.fromkeys(symbols) if s in set(roster)]
+        frames: list[pd.DataFrame] = []
+
+        def one(sym: str) -> pd.DataFrame | None:
+            with _translate_hard_exit(f"fetching {index_name} membership for {sym}"):
+                m = norgatedata.index_constituent_timeseries(
+                    sym,
+                    index_name,
+                    start_date=_norm_date(start),
+                    end_date=_norm_date(end),
+                    timeseriesformat="pandas-dataframe",
+                )
+            if m is None or len(m) == 0:
+                return None
+            m = m.copy()
+            m.index = pd.to_datetime(m.index).normalize()
+            col = "Index Constituent" if "Index Constituent" in m.columns else m.columns[0]
+            return (pd.to_numeric(m[col], errors="coerce").fillna(0) == 1).rename(sym)
+
+        if wanted:
+            with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
+                futures = {pool.submit(one, s): s for s in wanted}
+                for fut in as_completed(futures):
+                    sym = futures[fut]
+                    try:
+                        frame = fut.result()
+                        if frame is not None:
+                            frames.append(frame.to_frame())
+                    except Exception as exc:
+                        self._log(log, "warning", f"membership fetch failed for {sym}: {exc}")
+        if not frames:
+            return {}
+        matrix = pd.concat(frames, axis=1).fillna(False).astype(bool)
+        out: dict[date, set[str]] = {}
+        for ts, row in matrix.iterrows():
+            out[ts.date()] = {sym for sym, flag in row.items() if bool(flag)}
+        return out
+
+    def load_fx_series(
+        self, currency_pair_symbols: Mapping[str, str], start: date, end: date
+    ) -> dict[str, pd.Series]:
+        """Load per-run FX series by Norgate symbol (e.g. {"USDCAD": "@USDCAD"}).
+
+        `currency_pair_symbols` maps a currency code -> Norgate FX symbol.  Values returned are
+        the raw close series indexed by date; callers decide quoting convention.
+        """
+        out: dict[str, pd.Series] = {}
+        for ccy, sym in currency_pair_symbols.items():
+            df = self.fetch_bars(sym, start, end)
+            if not df.empty and "close" in df.columns:
+                out[ccy] = df["close"].astype(float)
+        return out
+
+
+def strategy_signal_bars(bars: pd.DataFrame) -> pd.DataFrame:
+    """Return a copy whose OHLC are CAPITAL-adjusted (for signal code), leaving raw prices
+    untouched in the source frame used for execution/accounting."""
+    if bars is None or bars.empty:
+        return pd.DataFrame() if bars is None else bars
+    out = bars.copy()
+    for col in ("open", "high", "low", "close"):
+        adj = f"adj_{col}"
+        if adj in out.columns:
+            out[col] = out[adj]
+    if "split_factor" in out.columns:
+        out["split_ratio"] = out["split_factor"]
+    return out
+
+
+def norgate_rate_series_to_decimal(series: pd.Series) -> pd.Series:
+    """Norgate economic/rate series are quoted in percent (e.g. 4.25 = 4.25%/yr)."""
+    return pd.to_numeric(series, errors="coerce").astype(float) / 100.0

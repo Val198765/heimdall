@@ -198,10 +198,18 @@ normal ledger path, and records a `delisting_liquidation` event/fill.
 
 ## IBKR status (paper-only for now)
 
-`app/live/ibkr_client.py` currently hardcodes US `Stock(symbol, "SMART", "USD")` contracts and
-MOC orders on paper ports; `ib_async` is installed. Extending it for TSX/Canadian names,
-futures contracts, multi-currency cash and broker reconciliation is the next phase; live
-ports remain guarded and out of scope until explicitly enabled.
+`app/live/ibkr_client.py` now maps contracts through `app/live/contracts.py`:
+- Canadian `.ca` equities -> SMART `Stock` in CAD with TSX primary exchange (share-class dots
+  converted to IBKR spaces, e.g. `CCL.B.ca` -> `CCL B`).
+- US/plain tickers -> SMART `Stock` in USD (existing behaviour).
+- Dated futures (`ES-2026H`) -> IBKR `Future` using Norgate exchange/currency/point-value
+  metadata and YYYYMM expiry; continuous futures (`&ES`) are rejected for order routing.
+- FX pairs (`CADUSD`/`USDCAD`) -> IDEALPRO `Forex`.
+- Qualification now raises cleanly if IBKR returns an unresolved contract (conId 0).
+- `AccountSnapshot` exposes `base_currency` and per-currency `cash_by_currency` from IBKR
+  account summary rows instead of filtering everything to USD; `/api/live/account` surfaces both.
+
+Orders remain MOC, paper ports only; broker-vs-ledger reconciliation is still next.
 
 ## Known limitations / next increments
 

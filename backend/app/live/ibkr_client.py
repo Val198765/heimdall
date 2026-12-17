@@ -11,11 +11,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from ib_async import IB, Order, Stock, Trade
+from ib_async import IB, Contract, Order, Trade
 from ib_async.objects import UNSET_DOUBLE
 
 from app.core.config import settings
 from app.live import client_id_pool
+from app.live.contracts import contract_from_norgate
 
 # Ports IBKR reserves for paper accounts (IB Gateway and TWS respectively), plus the
 # containerized Gateway's socat-forwarded paper socket (4004 -- ghcr.io/gnzsnz/ib-gateway
@@ -81,6 +82,10 @@ class AccountSnapshot:
     # Flex Query / Activity Statement feature, not available here). Best-effort, not a financing
     # cost model -- free from this same accountSummary() call, no extra broker round trip.
     accrued_cash: float = 0.0
+    # Multi-currency cash breakdown (e.g. CAD + USD in a Canadian IBKR account) and the
+    # account's base currency used for NetLiquidation/TotalCashValue summary tags.
+    base_currency: str = "USD"
+    cash_by_currency: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -94,6 +99,34 @@ class OrderStatusSnapshot:
     remaining: float
     status: str
     avg_fill_price: float
+
+
+def summarize_account_rows(rows: list) -> tuple[str, dict[str, float], dict[str, float]]:
+    """Extract (base_currency, base_currency_summary_values, cash_by_currency) from IBKR
+    `accountSummary()` rows.  IBKR reports per-currency cash balances alongside the base
+    currency's NetLiquidation/BuyingPower/margin tags; the old code filtered everything to
+    USD only, dropping CAD cash/positions value context in multi-currency accounts."""
+    base_currency = next(
+        (str(av.currency) for av in rows if getattr(av, "tag", None) == "NetLiquidation"
+         and getattr(av, "currency", "")),
+        "USD",
+    )
+    values: dict[str, float] = {}
+    cash_by_currency: dict[str, float] = {}
+    for av in rows:
+        tag = getattr(av, "tag", None)
+        ccy = getattr(av, "currency", "") or ""
+        try:
+            value = float(av.value)
+        except (TypeError, ValueError):
+            continue
+        if tag in ("TotalCashValue", "CashBalance") and ccy:
+            # TotalCashValue is the balance incl. accruals; prefer it over CashBalance.
+            if ccy not in cash_by_currency or tag == "TotalCashValue":
+                cash_by_currency[ccy] = value
+        if ccy in ("", base_currency):
+            values[tag] = value
+    return base_currency, values, cash_by_currency
 
 
 class IBKRClient:
@@ -140,7 +173,7 @@ class IBKRClient:
                 client_id_pool.release(self.client_id)
 
     def get_account_snapshot(self) -> AccountSnapshot:
-        values = {av.tag: av.value for av in self.ib.accountSummary() if av.currency in ("", "USD")}
+        base_currency, values, cash_by_currency = summarize_account_rows(self.ib.accountSummary())
         positions = {
             pos.contract.symbol: pos.position
             for pos in self.ib.positions()
@@ -190,6 +223,8 @@ class IBKRClient:
             unrealized_pnl=unrealized_pnl,
             realized_pnl=realized_pnl,
             accrued_cash=float(values.get("AccruedCash", 0.0)),
+            base_currency=base_currency,
+            cash_by_currency=cash_by_currency,
         )
 
     def get_position_daily_pnl(self, account_id: str, con_ids: list[int]) -> dict[int, float]:
@@ -228,15 +263,27 @@ class IBKRClient:
             for t in self.ib.openTrades()
         ]
 
-    def qualify(self, symbol: str) -> Stock:
-        # IBKR's contract API uses a space, not a dot, for a share-class ticker (Berkshire's
-        # "BRK.B" everywhere else in this codebase/Norgate must be requested as "BRK B") --
-        # confirmed the hard way: a dotted symbol qualifies to an empty/unresolved contract
-        # that then crashes deep inside ib_async's order-placement internals rather than
-        # raising a clean "not found" error.
-        contract = Stock(symbol.replace(".", " "), "SMART", "USD")
-        [qualified] = self.ib.qualifyContracts(contract)
-        return qualified
+    def _load_norgate_instrument(self, symbol: str):
+        # Lazy import so tests / non-futures paths never need Norgate metadata.
+        from app.data.norgate_live_source import NorgateLiveSource
+
+        return NorgateLiveSource(max_workers=1).fetch_instrument(symbol)
+
+    def qualify(self, symbol: str) -> Contract:
+        """Resolve a Norgate symbol to a qualified IBKR contract across asset classes.
+
+        Canadian `.ca` equities, dated futures (`ES-2026H`) and FX pairs map via
+        `app.live.contracts.contract_from_norgate`; plain tickers remain US SMART stocks.
+        Raises ValueError if IBKR cannot qualify the contract (conId == 0 / empty result)
+        instead of returning an unresolved contract that crashes later during order placement.
+        """
+        contract = contract_from_norgate(
+            symbol, instrument_loader=self._load_norgate_instrument
+        )
+        qualified_list = self.ib.qualifyContracts(contract)
+        if not qualified_list or qualified_list[0] is None or not getattr(qualified_list[0], "conId", 0):
+            raise ValueError(f"IBKR could not qualify contract for Norgate symbol {symbol!r}")
+        return qualified_list[0]
 
     def place_moc_order(self, symbol: str, action: str, quantity: float) -> Trade:
         """`action` is "BUY" or "SELL"; `quantity` is a positive share count. Submits a

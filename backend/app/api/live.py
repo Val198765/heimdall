@@ -69,6 +69,8 @@ class AccountResponse(BaseModel):
     # Best-effort, combined interest+dividend accrual -- see AccountSnapshot.accrued_cash's
     # docstring for why this isn't a clean "financing cost" figure.
     accrued_cash: float = 0.0
+    base_currency: str = "USD"
+    cash_by_currency: dict[str, float] = {}
     positions: list[PositionOut] = []
     error: str | None = None
 
@@ -164,6 +166,8 @@ def get_account() -> AccountResponse:
         unrealized_pnl=account.unrealized_pnl,
         realized_pnl=account.realized_pnl,
         accrued_cash=account.accrued_cash,
+        base_currency=account.base_currency,
+        cash_by_currency=account.cash_by_currency,
         positions=[
             PositionOut(
                 symbol=p.symbol,

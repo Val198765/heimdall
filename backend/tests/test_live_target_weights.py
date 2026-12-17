@@ -26,21 +26,54 @@ def test_compute_live_target_weights_blends_by_sleeve_capital_weight(fake_feed: 
     assert abs(sum(weights.values()) - 1.0) < 1e-9
 
 
-def test_compute_live_target_weights_never_allows_sleeve_parallelism(fake_feed: FakeFeed, monkeypatch):
-    """Regression test: `compute_sleeve_returns`'s multi-sleeve auto-parallelization forks a
-    worker process, which is unsafe alongside the live ib_async.IB() connection this function
-    runs next to in the real app (confirmed: caused a real SystemExit from
-    `/api/live/portfolios/{id}/preview` in production before this was fixed). Must always pass
-    `allow_parallel=False`, regardless of sleeve count."""
-    captured = {}
-    real_compute = target_weights_mod.compute_sleeve_returns
+def test_compute_live_target_weights_preserves_shorts_and_single_sleeve_overrides(fake_feed: FakeFeed):
+    from datetime import date
 
-    def spy(*args, **kwargs):
-        captured.update(kwargs)
-        return real_compute(*args, **kwargs)
+    code = """
+STRATEGY_SETTINGS = {
+    "max_gross_leverage": 1.5,
+    "min_cash_pct": 0.1,
+    "rebalance_frequency": "monthly",
+}
+WARMUP_DAYS = 30
 
-    monkeypatch.setattr(target_weights_mod, "compute_sleeve_returns", spy)
+def on_rebalance(snapshot):
+    return {"AAA": 0.5, "BBB": -0.25}
+"""
+    portfolio = SavedPortfolio(
+        name="Short Book",
+        benchmark_symbol="SPY",
+        sleeves=[
+            SavedPortfolioSleeve(
+                name="ls", code=code, symbols=["AAA", "BBB"], weight=1.0,
+            ),
+        ],
+    )
+    target = target_weights_mod.compute_live_target_portfolio(
+        portfolio, fake_feed, as_of=date(2024, 3, 1)
+    )
+    assert target.target_weights["AAA"] == 0.5
+    assert target.target_weights["BBB"] == -0.25
+    assert target.max_gross_leverage == 1.5
+    assert target.min_cash_pct == 0.1
+    assert target.rebalance_frequency == "monthly"
+    assert target.diagnostics["engine"] == "accounting"
+    assert target.diagnostics["sleeves"][0]["warmup_days"] == 30
+    assert target.prices["AAA"] > 0 and target.prices["BBB"] == 100.0
 
+
+def test_compute_live_target_weights_uses_accounting_signal_path_not_legacy_engine(
+    fake_feed: FakeFeed, monkeypatch
+):
+    """Live targets must share the unified accounting-engine signal path (same data,
+    point-in-time membership, overrides) -- not the legacy vectorised engine/sleeve path."""
+    import app.engine.sleeves as legacy_sleeves
+    from datetime import date
+
+    def _fail(*args, **kwargs):
+        raise AssertionError("legacy compute_sleeve_returns must not be used for live targets")
+
+    monkeypatch.setattr(legacy_sleeves, "compute_sleeve_returns", _fail)
     portfolio = SavedPortfolio(
         name="Test Blend",
         benchmark_symbol="SPY",
@@ -49,9 +82,25 @@ def test_compute_live_target_weights_never_allows_sleeve_parallelism(fake_feed: 
             SavedPortfolioSleeve(name="b", code=EQUAL_WEIGHT_CODE, symbols=["AAA", "BBB"], weight=0.5),
         ],
     )
-    compute_live_target_weights(portfolio, fake_feed, as_of=__import__("datetime").date(2024, 3, 1))
+    weights = compute_live_target_weights(portfolio, fake_feed, as_of=date(2024, 3, 1))
+    assert weights["AAA"] == weights["BBB"] > 0
 
-    assert captured.get("allow_parallel") is False
+
+def test_compute_live_target_weights_supports_index_universe(fake_feed: FakeFeed):
+    from datetime import date
+
+    portfolio = SavedPortfolio(
+        name="Index Blend",
+        benchmark_symbol="SPY",
+        sleeves=[
+            SavedPortfolioSleeve(
+                name="eq", code=EQUAL_WEIGHT_CODE, universe_index="TEST_INDEX", weight=1.0,
+            ),
+        ],
+    )
+    weights = compute_live_target_weights(portfolio, fake_feed, as_of=date(2024, 3, 1))
+    assert set(weights) == {"AAA", "BBB"}
+    assert abs(weights["AAA"] - 0.5) < 1e-9 and abs(weights["BBB"] - 0.5) < 1e-9
 
 
 def test_latest_close_prices_returns_most_recent_close(fake_feed: FakeFeed):

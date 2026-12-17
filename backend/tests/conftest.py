@@ -102,20 +102,30 @@ class FakeIBKRExecutionAdapter:
         type(self).cancel_all_called = True
         type(self).open_orders = []
 
-    def preview(self, target_weights, prices, min_cash_pct=0.0, max_gross_leverage=1.0):
+    def preview(
+        self, target_weights, prices, min_cash_pct=0.0, max_gross_leverage=1.0,
+        contract_multipliers=None, asset_classes=None,
+    ):
         account = self.get_account()
         trades = generate_trade_list(
             target_weights, account.positions, prices, account.net_liquidation,
             min_cash_pct, max_gross_leverage,
+            contract_multipliers=contract_multipliers, asset_classes=asset_classes,
         )
         stats = compute_rebalance_stats(
             trades, target_weights, account.positions, prices, account.net_liquidation,
-            min_cash_pct, max_gross_leverage,
+            min_cash_pct, max_gross_leverage, contract_multipliers=contract_multipliers,
         )
         return account, trades, stats
 
-    def submit_target_weights(self, target_weights, prices, min_cash_pct=0.0, max_gross_leverage=1.0):
-        _account, trades, _stats = self.preview(target_weights, prices, min_cash_pct, max_gross_leverage)
+    def submit_target_weights(
+        self, target_weights, prices, min_cash_pct=0.0, max_gross_leverage=1.0,
+        contract_multipliers=None, asset_classes=None,
+    ):
+        _account, trades, _stats = self.preview(
+            target_weights, prices, min_cash_pct, max_gross_leverage,
+            contract_multipliers, asset_classes,
+        )
         type(self).submitted = trades
         # Match the real adapter's new return shape: (trades, per-order confirmations).
         confirmations = [

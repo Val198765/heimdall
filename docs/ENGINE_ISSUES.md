@@ -237,8 +237,9 @@ inherits a half-copied, unusable copy of it). Fixed by adding `allow_parallel` t
 backtest/portfolio/risk research flows, which don't hold a live connection) and having
 `app/live/target_weights.py::compute_live_target_weights` -- the only caller that runs inside
 the same process as the IBKR connection -- pass `allow_parallel=False` explicitly. See
-`tests/test_sleeves.py::test_allow_parallel_false_skips_the_process_pool_path...` and
-`tests/test_live_target_weights.py::test_compute_live_target_weights_never_allows_sleeve_parallelism`.
+`tests/test_sleeves.py::test_allow_parallel_false_skips_the_process_pool_path...`.
+(Historical note: live target weights later moved onto the unified accounting signal path,
+which has no sleeve process-pool path at all.)
 
 Fixing that surfaced a second, independent, pre-existing bug it had been masking:
 `app/data/norgate_feed.py`'s calls into the third-party `norgatedata` package can hit

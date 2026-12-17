@@ -67,11 +67,13 @@ A strategy is a function: `on_rebalance(snapshot: MarketSnapshot) -> dict[str, f
 [`engine/strategy.py`](../backend/app/engine/strategy.py). `BacktestEngine` and the live
 execution loop both call the *same* function — only the adapter underneath differs:
 
-- Backtest: `BacktestEngine.run` feeds it historical snapshots and simulates fills.
-- Live (see [`live/execution.py`](../backend/app/live/execution.py)): `IBKRExecutionAdapter`
-  feeds it the latest snapshot and hands the resulting weights to
-  `ExecutionAdapter.submit_target_weights`, which reconciles the real (paper-trading) account
-  against them via IB Gateway.
+- Backtest: the ledger-backed `AccountingBacktestEngine` runs it over per-run in-memory
+  Norgate history and posts fills/positions to the double-entry ledger.
+- Live (see [`live/target_weights.py`](../backend/app/live/target_weights.py) and
+  [`live/execution.py`](../backend/app/live/execution.py)): the same accounting signal path
+  (live in-memory data, point-in-time membership, Settings/per-strategy overrides, short
+  weights, continuous-futures alias resolution) produces the latest target weights and prices;
+  `IBKRExecutionAdapter` reconciles the real paper account against them via IB Gateway.
 
 If you ever find yourself writing strategy logic that only works in one of the two contexts,
 that's a sign it's leaking out of the `on_rebalance` boundary — push it into the adapter

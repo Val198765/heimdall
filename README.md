@@ -87,7 +87,7 @@ optimization. Two pieces are optional and only matter if you need them:
   have one-time backfill from Norgate (`%3MTCM`); everything falls back to a flat Settings value
   without it.
 
-### Live trading in Docker (login & 2FA)
+### Live trading in Docker (paper login)
 
 `docker compose up` starts an `ibgateway` service: IB Gateway (paper) inside a container via
 [IBC](https://github.com/IbcAlpha/IBC) (the standard automation layer). **You don't log into
@@ -96,10 +96,12 @@ the container interactively** — the pieces are:
 1. **Credentials** — put `IBKR_USERNAME` / `IBKR_PASSWORD` (your IBKR paper-account login) in
    the project-root `.env` (copy `.env.example`). IBC submits them automatically at container
    start, so the Gateway logs itself in.
-2. **The 2FA prompt** — open **http://localhost:6080** (the `novnc` browser console; password
-   = `IBKR_VNC_PASSWORD` from `.env`) and you'll see the Gateway's desktop. When IBKR pushes
-   the two-factor prompt, click Accept there. That's the whole login flow: `.env` creds +
-   one click in the browser console.
+2. **Paper login** — typical IBKR paper accounts log in automatically with no 2FA prompt; the
+   backend is connected once `/api/live/account` reports `connected: true`. If IBKR does show
+   a 2FA/confirmation dialog, open **http://localhost:6080/** (the `novnc` browser console;
+   password = `IBKR_VNC_PASSWORD` from `.env`) and accept it there. If the Gateway shows
+   "version no longer supported", pull a current image (`docker compose pull ibgateway`) and
+   recreate the service.
 3. **Key store / settings persist** in `data/ibgateway` (mounted, gitignored). If your account
    uses IBKR's Secure Login System, download the `.jks` from IBKR Client Portal → Settings →
    Secure Login System and drop it into that folder before first start.
@@ -120,7 +122,7 @@ Details, port map, and caveats (trusted IPs, read-only 2FA) are in
 | Strategy Console | `/strategies` | Minimal code + universe + dates; runs the ledger-backed whole-share backtest (accounting engine), saves strategies to the library, and can reload past runs. Result tabs show daily holdings, events, full debit/credit ledger and trades, with CSV-zip / Excel / PDF fact-sheet exports. Execution/cash/leverage/short/roll settings come from Settings. See [docs/WRITING_STRATEGIES.md](docs/WRITING_STRATEGIES.md) |
 | Portfolio Builder | `/portfolio` | Mix saved strategy sleeves with allocation dials; blends signals and runs one ledger-backed whole-share portfolio simulation |
 | Risk & Optimization | `/risk` | Optimize sleeve allocations from ledger-backed sleeve returns (risk aversion or target tracking error), then re-simulate the blend |
-| Live Trading | `/live` | Connect to an IBKR paper account, see current holdings vs. target weights, and place holdings-aware rebalancing orders through the same strategy/portfolio code path used in backtests |
+| Live Trading | `/live` | Connect to an IBKR paper account, see current holdings vs. target weights, and preview/submit holdings-aware rebalancing orders. Target weights come from the same unified accounting signal path as backtests (Settings/per-strategy overrides, point-in-time membership, short weights, continuous-futures resolution with roll offset), with Norgate/IBKR symbol normalization (`.ca`, share classes, dated futures) and futures contract multipliers; equities use MOC, futures/FX use MKT |
 | Settings | `/settings` | The single place for all defaults: base currency/AUM/rebalance, cash floor & leverage, execution/filters, cash/FX/financing, shorting (collateral ratio, borrow bps), cash-parking sweep, futures roll offset/days, delisting handling, NDU status/start |
 | Accounting / Ledger | `/api/accounting` | Ledger-backed backtest (`POST /accounting/backtest/run`), Norgate capability probe (`GET /accounting/capabilities`), persisted books/trial balance. See [docs/ACCOUNTING.md](docs/ACCOUNTING.md) |
 | MCP (agent API) | `python -m app.mcp` | Model Context Protocol server for local AI assistants: list strategies/portfolios, check data coverage, backtest strategies or saved portfolios, optimize, pull tear sheets — read-only by default (stdio); write tools (save/update/delete strategies, update settings) opt-in behind `HEIMDALL_MCP_ENABLE_WRITE_TOOLS` with an append-only audit log. See [docs/MCP.md](docs/MCP.md) |
@@ -257,9 +259,9 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) for the full history of what's shipped an
 [docs/ENGINE_ISSUES.md](docs/ENGINE_ISSUES.md) / [docs/FUTURE_IDEAS.md](docs/FUTURE_IDEAS.md) for
 open work. The MCP server ships with read/write/live-gating phases and the legacy audit/performance work
 is documented in [docs/ROADMAP.md](docs/ROADMAP.md). Current priorities are a hard-sandboxed
-strategy execution worker, IBKR broker-vs-ledger reconciliation, and further accounting
-realism (short equity collateral/margin, fuller corporate actions). Local market data caching
-has been removed from the application.
+strategy execution worker, broker-vs-ledger trade reconciliation, and further accounting
+realism (fuller corporate actions). Local market data caching has been removed from the
+application.
 
 - **Full process isolation for strategy code** — the execution-timeout work above bounds *slow*
   code (a wall-clock deadline between rebalance days, plus a background-job runtime limit), but

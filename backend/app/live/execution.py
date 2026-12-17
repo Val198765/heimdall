@@ -107,6 +107,8 @@ class IBKRExecutionAdapter:
         prices: dict[str, float],
         min_cash_pct: float = 0.0,
         max_gross_leverage: float = 1.0,
+        contract_multipliers: dict[str, float] | None = None,
+        asset_classes: dict[str, str] | None = None,
     ) -> tuple[AccountSnapshot, list[TradeInstruction], RebalanceStats]:
         """Computes the trade list and portfolio-level before/after exposure without placing
         any orders. Each trade's commission is upgraded from the local formula estimate to
@@ -117,12 +119,13 @@ class IBKRExecutionAdapter:
             trades = generate_trade_list(
                 target_weights, account.positions, prices, account.net_liquidation,
                 min_cash_pct, max_gross_leverage,
+                contract_multipliers=contract_multipliers, asset_classes=asset_classes,
             )
             trades = [self._enrich_commission(client, t) for t in trades]
 
         stats = compute_rebalance_stats(
             trades, target_weights, account.positions, prices, account.net_liquidation,
-            min_cash_pct, max_gross_leverage,
+            min_cash_pct, max_gross_leverage, contract_multipliers=contract_multipliers,
         )
         return account, trades, stats
 
@@ -132,7 +135,10 @@ class IBKRExecutionAdapter:
         available, keeping the 3bps slippage buffer untouched -- that's a separate allowance for
         the MOC fill landing worse than the closing price actually used to size the trade, not
         something IBKR's commission API has any opinion on."""
-        commission = client.whatif_commission(trade.symbol, trade.side, trade.quantity)
+        try:
+            commission = client.whatif_commission(trade.symbol, trade.side, trade.quantity)
+        except Exception:  # noqa: BLE001 - fall back to formula if what-if fails
+            return trade
         if commission is None:
             return trade
         return trade.model_copy(
@@ -149,6 +155,8 @@ class IBKRExecutionAdapter:
         prices: dict[str, float],
         min_cash_pct: float = 0.0,
         max_gross_leverage: float = 1.0,
+        contract_multipliers: dict[str, float] | None = None,
+        asset_classes: dict[str, str] | None = None,
     ) -> tuple[list[TradeInstruction], list[dict]]:
         """Places one MOC order per nonzero delta between current IBKR holdings and
         `target_weights`. Refuses outright unless connecting to a known paper-trading port."""
@@ -162,6 +170,7 @@ class IBKRExecutionAdapter:
             trades = generate_trade_list(
                 target_weights, account.positions, prices, account.net_liquidation,
                 min_cash_pct, max_gross_leverage,
+                contract_multipliers=contract_multipliers, asset_classes=asset_classes,
             )
 
             # Pre-trade margin gate: project post-trade ExcessLiquidity from IBKR's own what-if

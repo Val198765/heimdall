@@ -52,6 +52,8 @@ class BlotterTrade(BaseModel):
     estimated_slippage: float = 0.0
     estimated_cost: float = 0.0
     commission_source: str = ""
+    asset_class: str = "equity"
+    multiplier: float = 1.0
 
 
 class BlotterEntry(BaseModel):

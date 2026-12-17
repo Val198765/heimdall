@@ -11,6 +11,7 @@ from __future__ import annotations
 import csv
 import io
 import uuid
+from dataclasses import dataclass
 from datetime import date
 
 from fastapi import APIRouter, Query, Response
@@ -30,7 +31,8 @@ from app.live.ex_post_performance import ExPostPerformanceResult, compute_ex_pos
 from app.live.execution import IBKRExecutionAdapter, PaperGuardError
 from app.live.pnl_drivers import PnlDriver, PnlDriversResult, compute_yesterday_drivers
 from app.live.rebalance import RebalanceStats, TradeInstruction
-from app.live.target_weights import compute_live_target_weights, latest_close_prices
+from app.live.contracts import parse_futures_symbol
+from app.live.target_weights import compute_live_target_portfolio, latest_close_prices
 
 router = APIRouter(prefix="/live", tags=["live"])
 
@@ -108,6 +110,7 @@ class RebalanceResponse(BaseModel):
     rebalance_frequency: str = ""
     min_cash_pct: float = 0.0
     max_gross_leverage: float = 1.0
+    signal_date: str = ""
     error: str | None = None
 
 
@@ -254,12 +257,24 @@ def get_open_orders() -> OrdersResponse:
     )
 
 
+@dataclass
+class _PreparedRebalance:
+    target_weights: dict[str, float]
+    prices: dict[str, float]
+    min_cash_pct: float
+    max_gross_leverage: float
+    rebalance_frequency: str
+    contract_multipliers: dict[str, float]
+    asset_classes: dict[str, str]
+    signal_date: str = ""
+
+
 def _prepare_rebalance(
-    portfolio_id: str, min_cash_pct: float, max_gross_leverage: float | None
-) -> tuple[dict[str, float], dict[str, float], float, str] | RebalanceResponse:
-    """Shared setup for preview/rebalance: resolve the portfolio, compute target weights, price
-    every touched symbol. Returns `(target_weights, prices, max_gross_leverage, rebalance_
-    frequency)` on success, or a populated error `RebalanceResponse` to return directly."""
+    portfolio_id: str, min_cash_pct: float | None, max_gross_leverage: float | None
+) -> _PreparedRebalance | RebalanceResponse:
+    """Shared setup for preview/rebalance: resolve the portfolio, compute target weights via
+    the unified ledger/accounting signal path, price every touched symbol and resolve futures
+    contract multipliers. Returns `_PreparedRebalance` on success or an error response."""
     portfolio = next((p for p in list_portfolios() if p.id == portfolio_id), None)
     if portfolio is None:
         return RebalanceResponse(ok=False, error=f"No saved portfolio with id {portfolio_id!r}.")
@@ -268,8 +283,8 @@ def _prepare_rebalance(
     as_of = date.today()
 
     try:
-        target_weights = compute_live_target_weights(
-            portfolio, default_feed, as_of, rebalance_frequency=settings.rebalance_frequency,
+        target = compute_live_target_portfolio(
+            portfolio, default_feed, as_of=as_of, settings=settings,
         )
     except StrategyRunError as exc:
         return RebalanceResponse(ok=False, error=safe_error_message(exc, "live"))
@@ -281,17 +296,51 @@ def _prepare_rebalance(
     except Exception as exc:  # noqa: BLE001 - surface connection/broker errors to the caller
         return RebalanceResponse(ok=False, error=safe_error_message(exc, "live"))
 
-    touched = set(target_weights) | set(account.positions)
-    prices = latest_close_prices(default_feed, touched, as_of)
+    touched = set(target.target_weights) | set(account.positions)
+    prices = dict(target.prices)
     missing = touched - set(prices)
     if missing:
+        prices.update(latest_close_prices(default_feed, missing, as_of))
+    # If the data vendor doesn't cover a currently-held name (e.g. trial entitlement only has
+    # Canadian equities while the paper account holds US stocks), fall back to IBKR's own
+    # position mark for sizing the liquidation/rebalance delta instead of failing the preview.
+    for detail in account.position_details:
+        if detail.symbol in touched - set(prices) and detail.market_price > 0:
+            prices[detail.symbol] = float(detail.market_price)
+    still_missing = touched - set(prices)
+    if still_missing:
         return RebalanceResponse(
-            ok=False, error=f"No recent price data for: {', '.join(sorted(missing))}."
+            ok=False, error=f"No recent price data for: {', '.join(sorted(still_missing))}."
         )
 
-    return (
-        target_weights, prices, max_gross_leverage or settings.max_gross_leverage,
-        settings.rebalance_frequency,
+    multipliers = dict(target.contract_multipliers)
+    asset_classes = {
+        symbol: inst.asset_class.value
+        for symbol, inst in target.instruments.items()
+    }
+    for symbol in touched:
+        if symbol in asset_classes:
+            continue
+        if parse_futures_symbol(symbol) is not None:
+            asset_classes[symbol] = "future"
+            multipliers.setdefault(symbol, 1.0)
+        else:
+            asset_classes[symbol] = "equity"
+            multipliers.setdefault(symbol, 1.0)
+
+    return _PreparedRebalance(
+        target_weights=target.target_weights,
+        prices=prices,
+        min_cash_pct=(
+            target.min_cash_pct if min_cash_pct is None else float(min_cash_pct)
+        ),
+        max_gross_leverage=(
+            target.max_gross_leverage if max_gross_leverage is None else float(max_gross_leverage)
+        ),
+        rebalance_frequency=target.rebalance_frequency,
+        contract_multipliers=multipliers,
+        asset_classes=asset_classes,
+        signal_date=target.signal_date,
     )
 
 
@@ -316,9 +365,10 @@ def get_ex_ante_risk(portfolio_id: str) -> RiskResponse:
     as_of = date.today()
 
     try:
-        target_weights = compute_live_target_weights(
-            portfolio, default_feed, as_of, rebalance_frequency=settings.rebalance_frequency,
+        target = compute_live_target_portfolio(
+            portfolio, default_feed, as_of=as_of, settings=settings,
         )
+        target_weights = target.target_weights
     except StrategyRunError as exc:
         return RiskResponse(ok=False, error=safe_error_message(exc, "live"))
     except Exception as exc:  # noqa: BLE001 - surface engine/data errors to the caller
@@ -360,25 +410,26 @@ def preview_rebalance(
     min_cash_pct: float | None = Query(None, ge=0.0, lt=1.0),
     max_gross_leverage: float | None = Query(None, gt=0.0, le=20.0),
 ) -> RebalanceResponse:
-    if min_cash_pct is None:
-        min_cash_pct = load_settings().min_cash_pct
     prepared = _prepare_rebalance(portfolio_id, min_cash_pct, max_gross_leverage)
     if isinstance(prepared, RebalanceResponse):
         return prepared
-    target_weights, prices, gross_leverage, rebalance_frequency = prepared
 
     try:
         account, trades, stats = IBKRExecutionAdapter().preview(
-            target_weights, prices, min_cash_pct, gross_leverage
+            prepared.target_weights, prepared.prices, prepared.min_cash_pct,
+            prepared.max_gross_leverage, prepared.contract_multipliers,
+            prepared.asset_classes,
         )
     except Exception as exc:  # noqa: BLE001 - surface connection/broker errors to the caller
         return RebalanceResponse(ok=False, error=safe_error_message(exc, "live"))
 
     return _with_cost_estimate(
         dict(
-            ok=True, submitted=False, target_weights=target_weights, trades=trades,
-            rebalance_frequency=rebalance_frequency, min_cash_pct=min_cash_pct,
-            max_gross_leverage=gross_leverage,
+            ok=True, submitted=False, target_weights=prepared.target_weights, trades=trades,
+            rebalance_frequency=prepared.rebalance_frequency,
+            min_cash_pct=prepared.min_cash_pct,
+            max_gross_leverage=prepared.max_gross_leverage,
+            signal_date=prepared.signal_date,
         ),
         account.net_liquidation,
         stats,
@@ -394,6 +445,9 @@ def _execute_submission(
     gross_leverage: float,
     rebalance_frequency: str,
     idempotency_key: str | None = None,
+    contract_multipliers: dict[str, float] | None = None,
+    asset_classes: dict[str, str] | None = None,
+    signal_date: str = "",
 ) -> RebalanceResponse:
     """The actual broker-facing submit step, shared by the REST `/rebalance` endpoint and the
     two-step agent path (`POST /api/agent/confirm`). Computed fresh right before submission
@@ -403,10 +457,12 @@ def _execute_submission(
     adapter = IBKRExecutionAdapter()
     try:
         account, _preview_trades, stats = adapter.preview(
-            target_weights, prices, min_cash_pct, gross_leverage
+            target_weights, prices, min_cash_pct, gross_leverage,
+            contract_multipliers, asset_classes,
         )
         trades, order_confirmations = adapter.submit_target_weights(
-            target_weights, prices, min_cash_pct, gross_leverage
+            target_weights, prices, min_cash_pct, gross_leverage,
+            contract_multipliers, asset_classes,
         )
     except PaperGuardError as exc:
         return RebalanceResponse(ok=False, error=safe_error_message(exc, "live"))
@@ -438,6 +494,8 @@ def _execute_submission(
                     estimated_slippage=t.estimated_slippage,
                     estimated_cost=t.estimated_cost,
                     commission_source=t.commission_source,
+                    asset_class=t.asset_class,
+                    multiplier=t.multiplier,
                 )
                 for t, conf in zip(trades, order_confirmations)
             ],
@@ -451,7 +509,7 @@ def _execute_submission(
         dict(
             ok=True, submitted=True, target_weights=target_weights, trades=trades,
             rebalance_frequency=rebalance_frequency, min_cash_pct=min_cash_pct,
-            max_gross_leverage=gross_leverage,
+            max_gross_leverage=gross_leverage, signal_date=signal_date,
         ),
         account.net_liquidation,
         stats,
@@ -469,16 +527,17 @@ def submit_rebalance(
     """Submits a rebalance. `idempotency_key` (optional): send the same value when retrying the
     same submission so the blotter records it only once (a retried HTTP request must not
     double-log).  Cash floor / leverage come from the global Settings unless explicitly passed."""
-    if min_cash_pct is None:
-        min_cash_pct = load_settings().min_cash_pct
     prepared = _prepare_rebalance(portfolio_id, min_cash_pct, max_gross_leverage)
     if isinstance(prepared, RebalanceResponse):
         return prepared
-    target_weights, prices, gross_leverage, rebalance_frequency = prepared
 
     return _execute_submission(
-        portfolio_id, target_weights, prices, min_cash_pct, gross_leverage,
-        rebalance_frequency, idempotency_key=idempotency_key,
+        portfolio_id, prepared.target_weights, prepared.prices, prepared.min_cash_pct,
+        prepared.max_gross_leverage, prepared.rebalance_frequency,
+        idempotency_key=idempotency_key,
+        contract_multipliers=prepared.contract_multipliers,
+        asset_classes=prepared.asset_classes,
+        signal_date=prepared.signal_date,
     )
 
 

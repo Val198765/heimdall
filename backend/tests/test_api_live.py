@@ -137,6 +137,7 @@ def test_preview_computes_trades_without_submitting(client: TestClient, fake_ibk
     assert resp["ok"] is True, resp.get("error")
     assert resp["submitted"] is False
     assert len(resp["trades"]) > 0
+    assert resp["signal_date"]
     assert fake_ibkr_adapter.submitted == []  # preview must never place orders
 
 
@@ -156,6 +157,39 @@ def test_rebalance_submits_and_reconciles_against_existing_holdings(client: Test
     assert "CCC" in symbols_traded  # existing holding gets liquidated
     assert {"AAA", "BBB"} <= symbols_traded  # new target gets bought
     assert fake_ibkr_adapter.submitted == FakeIBKRExecutionAdapter.submitted
+
+
+def test_preview_uses_broker_position_mark_when_vendor_data_lacks_a_held_name(
+    client: TestClient, fake_ibkr_adapter, monkeypatch: pytest.MonkeyPatch
+):
+    import pandas as pd
+
+    import app.api.live as live_mod
+    from tests.conftest import FakeFeed
+
+    class PartialFeed(FakeFeed):
+        def get_eod_bars(self, symbol, start, end):
+            if symbol == "ZZZ":
+                return pd.DataFrame()
+            return super().get_eod_bars(symbol, start, end)
+
+    monkeypatch.setattr(live_mod, "default_feed", PartialFeed())
+    fake_ibkr_adapter.account_snapshot = AccountSnapshot(
+        net_liquidation=10_000.0, total_cash_value=5_000.0, buying_power=5_000.0,
+        positions={"ZZZ": 10.0}, account_id="DU1234567",
+        position_details=[
+            PositionDetail(
+                symbol="ZZZ", quantity=10.0, market_price=42.0, market_value=420.0,
+                average_cost=40.0, unrealized_pnl=20.0, realized_pnl=0.0, con_id=1,
+            )
+        ],
+    )
+    portfolio_id = _create_portfolio()
+    resp = client.get(f"/api/live/portfolios/{portfolio_id}/preview").json()
+    assert resp["ok"] is True, resp.get("error")
+    by_symbol = {t["symbol"]: t for t in resp["trades"]}
+    assert by_symbol["ZZZ"]["side"] == "SELL"
+    assert by_symbol["ZZZ"]["price"] == 42.0
 
 
 def test_unknown_portfolio_id_returns_error(client: TestClient, fake_ibkr_adapter):

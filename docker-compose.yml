@@ -98,13 +98,13 @@ services:
         condition: service_healthy
 
   # Containerized IB Gateway (paper) -- ghcr.io/gnzsnz/ib-gateway, an IBC (IBCAlpha)-based
-  # image with IB Gateway 10.x + Xvfb + x11vnc. Login story (docs/README "Live trading in
-  # Docker"): IBC submits TWS_USERID/TWS_PASSWORD at startup; 2FA is accepted by a human in
-  # the noVNC browser console (http://localhost:6080); the mounted settings volume holds
-  # jts.ini + the account's key store so a restart doesn't re-login from scratch. Values
-  # come from the project-root .env (see .env.example) -- never committed, never baked at
-  # build time. If IBKR_USERNAME/IBKR_PASSWORD are unset, IBC sits at the login screen and
-  # you log in manually through the noVNC console.
+  # image with IB Gateway 10.x + Xvfb + x11vnc. IBC submits TWS_USERID/TWS_PASSWORD from the
+  # project-root .env at startup (typical paper accounts log in automatically with no 2FA);
+  # if IBKR does prompt for 2FA, accept it in the noVNC console at http://localhost:6080/.
+  # Pull a current image occasionally: IBKR blocks outdated Gateway builds with an
+  # "application version no longer supported" dialog. The mounted settings volume holds
+  # jts.ini + the account's key store so restarts reuse the session. If credentials are
+  # unset, IBC sits at the login screen and you log in manually through noVNC.
   ibgateway:
     image: ghcr.io/gnzsnz/ib-gateway:stable
     restart: unless-stopped
@@ -142,14 +142,19 @@ services:
       # write it (Docker Desktop virtualizes ownership on Windows/macOS).
       - ./data/ibgateway:/home/ibgateway/tws_settings
 
-  # noVNC browser console for the Gateway GUI: open http://localhost:6080/vnc.html, enter
+  # noVNC browser console for the Gateway GUI: open http://localhost:6080/, enter
   # the IBKR_VNC_PASSWORD, and you see the Gateway's desktop -- where IBKR's 2FA prompt
   # appears (IBC auto-logs-in with the .env credentials first). gotget/novnc bundles the
   # noVNC client + websockify; `--vnc HOST:PORT` is its documented command form (it proxies
   # to the ibgateway service's x11vnc on 5900).
   novnc:
     image: gotget/novnc:latest
-    command: ["--vnc", "ibgateway:5900"]
+    # The bundled noVNC build has no index.html at the web root (a directory listing is shown).
+    # Symlink vnc.html -> index.html at startup so http://localhost:6080/ opens the console
+    # directly (http://localhost:6080/vnc.html also works).
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - "ln -sf /usr/src/app/noVNC/vnc.html /usr/src/app/noVNC/index.html && exec bash /usr/src/app/noVNC/utils/launch.sh --vnc ibgateway:5900"
     ports:
       - "127.0.0.1:6080:6080"
       - "[::1]:6080:6080"

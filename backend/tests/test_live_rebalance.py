@@ -141,3 +141,63 @@ def test_stats_after_exposure_reflects_leverage_scaling_even_for_untouched_symbo
     assert abs(stats.gross_exposure_after - 1.0) < 1e-9
     assert abs(stats.net_exposure_after - 1.0) < 1e-9
     assert abs(stats.gross_exposure_before - 0.5) < 1e-9
+
+
+def test_short_target_weights_open_and_cover_short_positions():
+    # From flat -> negative weight opens a short via SELL of whole shares.
+    trades = generate_trade_list(
+        target_weights={"AAA": -0.5, "BBB": 0.5},
+        current_positions={},
+        prices={"AAA": 100.0, "BBB": 100.0},
+        net_liquidation=10_000.0,
+    )
+    by_symbol = {t.symbol: t for t in trades}
+    assert by_symbol["AAA"].side == "SELL"
+    assert by_symbol["AAA"].quantity == 50
+    assert by_symbol["AAA"].target_qty == -50
+    assert by_symbol["BBB"].side == "BUY"
+
+    # Existing short position of -20 -> target -50 means SELL 30 more.
+    cover = generate_trade_list(
+        target_weights={"AAA": -0.5},
+        current_positions={"AAA": -20.0},
+        prices={"AAA": 100.0},
+        net_liquidation=10_000.0,
+    )
+    assert cover[0].side == "SELL" and cover[0].quantity == 30
+
+    # Target 0 covers the short entirely with a BUY.
+    close = generate_trade_list(
+        target_weights={},
+        current_positions={"AAA": -20.0},
+        prices={"AAA": 100.0},
+        net_liquidation=10_000.0,
+    )
+    assert close[0].side == "BUY" and close[0].quantity == 20 and close[0].target_qty == 0
+
+
+def test_futures_contract_multiplier_sizes_contracts_and_notional():
+    trades = generate_trade_list(
+        target_weights={"ES-2026Z": 0.5},
+        current_positions={},
+        prices={"ES-2026Z": 5_000.0},
+        net_liquidation=1_000_000.0,
+        contract_multipliers={"ES-2026Z": 50.0},
+        asset_classes={"ES-2026Z": "future"},
+    )
+    assert len(trades) == 1
+    t = trades[0]
+    # 0.5 * 1,000,000 / (5,000 * 50) = 2 contracts
+    assert t.quantity == 2 and t.target_qty == 2
+    assert t.multiplier == 50.0 and t.asset_class == "future"
+    assert t.order_type == "MKT"
+    assert t.market_value == 500_000.0
+    assert t.estimated_commission == 5.0  # 2 contracts * $2.50 formula fallback
+    assert t.estimated_slippage == 150.0  # 500k * 3bps
+
+    stats = compute_rebalance_stats(
+        trades, {"ES-2026Z": 0.5}, {}, {"ES-2026Z": 5_000.0}, 1_000_000.0,
+        contract_multipliers={"ES-2026Z": 50.0},
+    )
+    assert stats.turnover_dollars == 500_000.0
+    assert abs(stats.gross_exposure_after - 0.5) < 1e-9

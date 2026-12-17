@@ -2,7 +2,7 @@
 
 Covers the asset classes in the current Norgate trial/path:
 - Canadian equities: `.ca` suffix (e.g. `RY.ca`, `CCL.B.ca`) -> SMART Stock in CAD, primary
-  exchange TSX (IBKR share-class convention: dots become spaces).
+  exchange TSE (IBKR's Toronto code; share-class dots become spaces).
 - US / other equities: plain ticker -> SMART Stock in USD (share-class dots become spaces).
 - Futures: Norgate contract symbols like `ES-2026H` (market-year-month-code) -> IBKR Future
   with expiry YYYYMM, exchange/currency/multiplier taken from Norgate metadata.  Continuous
@@ -43,6 +43,43 @@ def parse_futures_symbol(symbol: str) -> tuple[str, str] | None:
 def is_fx_pair(symbol: str) -> bool:
     up = symbol.strip().upper()
     return len(up) == 6 and up[:3] in _CURRENCIES and up[3:] in _CURRENCIES
+
+
+_MONTH_CODE_BY_NUMBER = {int(month): code for code, month in _MONTH_CODES.items()}
+
+
+def norgate_symbol_from_ib_contract(contract: Any) -> str:
+    """Map an IBKR contract/position/order back to Heimdall's canonical Norgate symbol.
+
+    Norgate symbols carry a `.ca` suffix for Canadian equities and use dots for share classes
+    (`RY.ca`, `BRK.B`), while IBKR's contract API reports `RY` + currency CAD and `BRK B`.
+    Dated futures resolve back to `ES-2026Z` from symbol + expiry so live positions reconcile
+    against accounting-engine target weights. Falls back to the raw symbol for unknown types.
+    """
+    symbol = str(getattr(contract, "symbol", "") or "").strip()
+    if not symbol:
+        return ""
+    sec_type = str(getattr(contract, "secType", "") or "").upper()
+    currency = str(getattr(contract, "currency", "") or "").upper()
+    if sec_type == "FUT" or parse_futures_symbol(symbol) is not None:
+        expiry = str(getattr(contract, "lastTradeDateOrContractMonth", "") or "")
+        match = re.match(r"^(\d{4})(\d{2})", expiry)
+        if match:
+            year, month = match.groups()
+            code = _MONTH_CODE_BY_NUMBER.get(int(month))
+            if code:
+                return f"{symbol.upper()}-{year}{code}"
+        return symbol
+    if sec_type == "CASH":
+        quote = currency or str(getattr(contract, "quoteCurrency", "") or "").upper()
+        if len(symbol) == 3 and len(quote) == 3:
+            return f"{symbol.upper()}{quote}"
+        return symbol
+    # Equities (STK, and the default when secType is absent): IBKR spaces -> Norgate dots.
+    out = symbol.replace(" ", ".")
+    if currency == "CAD" and not out.lower().endswith(".ca"):
+        out += ".ca"
+    return out
 
 
 def ib_equity_symbol(symbol: str) -> tuple[str, bool]:
@@ -110,7 +147,9 @@ def contract_from_norgate(
             return Forex(pair=pair, exchange="IDEALPRO", currency=pair[3:6] if len(pair) == 6 else instrument.currency)
         ib_symbol, is_ca = ib_equity_symbol(symbol)
         exchange = (instrument.exchange or "").upper()
-        primary = "TSX" if (is_ca or exchange == "TSX" or instrument.currency == "CAD") else ""
+        # IBKR's exchange code for the Toronto Stock Exchange is "TSE" (not "TSX"); sending
+        # "TSX" makes IBKR reject the contract with "destination or exchange is invalid".
+        primary = "TSE" if (is_ca or exchange in ("TSX", "TSE") or instrument.currency == "CAD") else ""
         kwargs: dict[str, Any] = {"primaryExchange": primary} if primary else {}
         return Stock(ib_symbol, "SMART", instrument.currency, **kwargs)
 
@@ -131,5 +170,5 @@ def contract_from_norgate(
 
     ib_symbol, is_ca = ib_equity_symbol(symbol)
     if is_ca:
-        return Stock(ib_symbol, "SMART", "CAD", primaryExchange="TSX")
+        return Stock(ib_symbol, "SMART", "CAD", primaryExchange="TSE")
     return Stock(ib_symbol, "SMART", "USD")

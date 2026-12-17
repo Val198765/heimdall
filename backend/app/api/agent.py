@@ -131,12 +131,13 @@ def confirm_pending_action(request: ConfirmRequest) -> ConfirmResponse:
                 ok=False, error=prepared.error,
                 pending_action_id=action.id, pending_status="pending",
             )
-        target_weights, prices, gross_leverage, rebalance_frequency = prepared
-
         result = _execute_submission(
-            action.portfolio_id, target_weights, prices, action.min_cash_pct,
-            gross_leverage, rebalance_frequency,
+            action.portfolio_id, prepared.target_weights, prepared.prices,
+            prepared.min_cash_pct, prepared.max_gross_leverage, prepared.rebalance_frequency,
             idempotency_key=action.idempotency_key or action.id,
+            contract_multipliers=prepared.contract_multipliers,
+            asset_classes=prepared.asset_classes,
+            signal_date=prepared.signal_date,
         )
         if result.ok:
             confirmed = pending_actions_store.complete_pending_action(

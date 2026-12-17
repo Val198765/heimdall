@@ -69,6 +69,8 @@ type TradeInstruction = {
   estimated_slippage: number;
   estimated_cost: number;
   commission_source: string;
+  asset_class?: string;
+  multiplier?: number;
 };
 
 type RebalanceStats = {
@@ -91,6 +93,7 @@ type RebalanceResponse = {
   rebalance_frequency: string;
   min_cash_pct: number;
   max_gross_leverage: number;
+  signal_date?: string;
   error: string | null;
 };
 
@@ -164,6 +167,8 @@ type BlotterTrade = {
   estimated_slippage: number;
   estimated_cost: number;
   commission_source: string;
+  asset_class?: string;
+  multiplier?: number;
 };
 type BlotterEntry = {
   id: string;
@@ -193,7 +198,7 @@ const CANCEL_CUTOFF_ET = { hour: 15, minute: 45 };
 const EMPTY_REBALANCE: RebalanceResponse = {
   ok: false, submitted: false, net_liquidation: 0, target_weights: {}, trades: [],
   stats: null, estimated_cost: 0, estimated_cost_bps: 0, rebalance_frequency: "",
-  min_cash_pct: 0, max_gross_leverage: 1, error: null,
+  min_cash_pct: 0, max_gross_leverage: 1, signal_date: "", error: null,
 };
 
 function pct(v: number): string {
@@ -860,14 +865,19 @@ export default function LiveTradingPage() {
               <div className="panel-label">Strategy Parameters</div>
               <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
                 To change sleeve weights or strategy code, use Portfolio Builder or Risk &amp; Optimization —
-                this page only executes whatever that saved portfolio currently resolves to.
+                this page executes the saved portfolio&apos;s latest target weights from the unified accounting
+                signal engine (whole-share, shorting and futures-roll aware, same Settings/overrides as backtests).
               </span>
             </div>
-            <div className="mb-2 grid grid-cols-3 gap-4">
+            <div className="mb-2 grid grid-cols-4 gap-4">
               <StatTile label="Benchmark" value={selectedPortfolio.benchmark_symbol} />
               <StatTile
                 label="Rebalance Frequency"
                 value={preview?.ok ? preview.rebalance_frequency : "— (preview to see)"}
+              />
+              <StatTile
+                label="Signal Date"
+                value={preview?.ok ? preview.signal_date || "—" : "— (preview to see)"}
               />
               <StatTile label="Sleeves" value={String(selectedPortfolio.sleeves.length)} />
             </div>

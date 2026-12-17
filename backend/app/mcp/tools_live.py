@@ -22,7 +22,7 @@ from app.mcp._broker_thread import run_broker_call
 
 def preview_rebalance(
     portfolio_id: str,
-    min_cash_pct: float = 0.0,
+    min_cash_pct: float | None = None,
     max_gross_leverage: float | None = None,
     idempotency_key: str | None = None,
 ) -> dict:

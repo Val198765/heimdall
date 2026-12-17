@@ -18,11 +18,22 @@ from __future__ import annotations
 IBKR_COMMISSION_PER_SHARE = 0.005
 IBKR_MIN_COMMISSION = 1.00
 IBKR_MAX_COMMISSION_PCT_OF_NOTIONAL = 0.01
+IBKR_FUTURES_COMMISSION_PER_CONTRACT = 2.50
 SLIPPAGE_BPS_PER_SIDE = 3.0
 
 
-def estimate_commission(quantity: float, price: float) -> float:
-    notional = abs(quantity) * price
+def estimate_commission(
+    quantity: float,
+    price: float,
+    *,
+    multiplier: float = 1.0,
+    asset_class: str = "equity",
+) -> float:
+    """Formula fallback estimate; futures use a per-contract estimate and are normally
+    replaced by the account's real IBKR what-if commission in previews."""
+    if str(asset_class).lower() == "future":
+        return IBKR_FUTURES_COMMISSION_PER_CONTRACT * abs(quantity)
+    notional = abs(quantity) * price * abs(multiplier)
     if notional <= 0:
         return 0.0
     # Floor at the $1 minimum, then cap at 1% of trade value -- the cap has to win over the
@@ -32,11 +43,24 @@ def estimate_commission(quantity: float, price: float) -> float:
     return min(floored, IBKR_MAX_COMMISSION_PCT_OF_NOTIONAL * notional)
 
 
-def estimate_slippage(quantity: float, price: float, slippage_bps: float = SLIPPAGE_BPS_PER_SIDE) -> float:
-    return abs(quantity) * price * slippage_bps / 10_000
+def estimate_slippage(
+    quantity: float,
+    price: float,
+    slippage_bps: float = SLIPPAGE_BPS_PER_SIDE,
+    *,
+    multiplier: float = 1.0,
+) -> float:
+    return abs(quantity) * price * abs(multiplier) * slippage_bps / 10_000
 
 
 def estimate_trade_cost(
-    quantity: float, price: float, slippage_bps: float = SLIPPAGE_BPS_PER_SIDE
+    quantity: float,
+    price: float,
+    slippage_bps: float = SLIPPAGE_BPS_PER_SIDE,
+    *,
+    multiplier: float = 1.0,
+    asset_class: str = "equity",
 ) -> float:
-    return estimate_commission(quantity, price) + estimate_slippage(quantity, price, slippage_bps)
+    return estimate_commission(
+        quantity, price, multiplier=multiplier, asset_class=asset_class
+    ) + estimate_slippage(quantity, price, slippage_bps, multiplier=multiplier)

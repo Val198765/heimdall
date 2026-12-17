@@ -32,6 +32,8 @@ class TradeInstruction(BaseModel):
     estimated_commission: float = 0.0  # see `commission_source` for where this number came from
     estimated_slippage: float = 0.0  # always the 3bps-of-notional buffer, see live/costs.py
     estimated_cost: float = 0.0  # commission + slippage
+    asset_class: str = "equity"
+    multiplier: float = 1.0  # 1 for equities; futures point value per contract
     # "formula": live/costs.py's hardcoded IBKR-fixed-schedule approximation (no broker round
     # trip needed, always available). "ibkr_whatif": IBKR's own real, account-specific
     # commission via a what-if order request -- see `IBKRClient.whatif_commission`. The preview
@@ -57,6 +59,8 @@ def generate_trade_list(
     net_liquidation: float,
     min_cash_pct: float = 0.0,
     max_gross_leverage: float = 1.0,
+    contract_multipliers: dict[str, float] | None = None,
+    asset_classes: dict[str, str] | None = None,
 ) -> list[TradeInstruction]:
     """`prices` must have an entry for every symbol in `target_weights` or `current_positions`
     with a nonzero position -- raises `KeyError` (via the price lookup below) otherwise, the
@@ -65,22 +69,33 @@ def generate_trade_list(
     (the API layer) is expected to fetch prices for exactly this symbol set before calling in.
     """
     scale = _investable_scale(target_weights, min_cash_pct, max_gross_leverage)
+    multipliers = contract_multipliers or {}
+    asset_classes = asset_classes or {}
 
     touched = set(target_weights) | set(current_positions)
     instructions: list[TradeInstruction] = []
 
     for symbol in touched:
         price = prices[symbol]
+        multiplier = float(multipliers.get(symbol, 1.0))
+        asset_class = str(asset_classes.get(symbol, "equity")).lower()
         current_qty = current_positions.get(symbol, 0.0)
         target_weight = target_weights.get(symbol, 0.0) * scale
         target_dollars = target_weight * net_liquidation
-        target_qty = float(round(target_dollars / price)) if price > 0 else current_qty
+        notional_price = price * multiplier
+        target_qty = (
+            float(round(target_dollars / notional_price))
+            if notional_price > 0
+            else current_qty
+        )
 
         delta = target_qty - current_qty
         if round(delta) == 0:
             continue
 
-        current_weight = (current_qty * price) / net_liquidation if net_liquidation else 0.0
+        current_weight = (
+            (current_qty * notional_price) / net_liquidation if net_liquidation else 0.0
+        )
         quantity = abs(delta)
         instructions.append(
             TradeInstruction(
@@ -92,10 +107,19 @@ def generate_trade_list(
                 current_weight=current_weight,
                 target_weight=target_weight,
                 price=price,
-                market_value=quantity * price,
-                estimated_commission=estimate_commission(quantity, price),
-                estimated_slippage=estimate_slippage(quantity, price),
-                estimated_cost=estimate_trade_cost(quantity, price),
+                market_value=quantity * notional_price,
+                estimated_commission=estimate_commission(
+                    quantity, price, multiplier=multiplier, asset_class=asset_class
+                ),
+                estimated_slippage=estimate_slippage(
+                    quantity, price, multiplier=multiplier
+                ),
+                estimated_cost=estimate_trade_cost(
+                    quantity, price, multiplier=multiplier, asset_class=asset_class
+                ),
+                order_type="MKT" if asset_class in ("future", "fx") else "MOC",
+                asset_class=asset_class,
+                multiplier=multiplier,
             )
         )
 
@@ -122,17 +146,19 @@ def compute_rebalance_stats(
     net_liquidation: float,
     min_cash_pct: float = 0.0,
     max_gross_leverage: float = 1.0,
+    contract_multipliers: dict[str, float] | None = None,
 ) -> RebalanceStats:
     scale = _investable_scale(target_weights, min_cash_pct, max_gross_leverage)
+    multipliers = contract_multipliers or {}
     scaled_targets = {s: w * scale for s, w in target_weights.items()}
     current_weights = {
-        s: (qty * prices[s]) / net_liquidation
+        s: (qty * prices[s] * float(multipliers.get(s, 1.0))) / net_liquidation
         for s, qty in current_positions.items()
         if net_liquidation and s in prices
     }
 
     return RebalanceStats(
-        turnover_dollars=sum(t.quantity * prices[t.symbol] for t in trades),
+        turnover_dollars=sum(t.quantity * prices[t.symbol] * t.multiplier for t in trades),
         gross_exposure_before=sum(abs(w) for w in current_weights.values()),
         net_exposure_before=sum(current_weights.values()),
         gross_exposure_after=sum(abs(w) for w in scaled_targets.values()),

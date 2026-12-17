@@ -16,7 +16,12 @@ from ib_async.objects import UNSET_DOUBLE
 
 from app.core.config import settings
 from app.live import client_id_pool
-from app.live.contracts import contract_from_norgate
+from app.live.contracts import (
+    contract_from_norgate,
+    is_fx_pair,
+    norgate_symbol_from_ib_contract,
+    parse_futures_symbol,
+)
 
 # Ports IBKR reserves for paper accounts (IB Gateway and TWS respectively), plus the
 # containerized Gateway's socat-forwarded paper socket (4004 -- ghcr.io/gnzsnz/ib-gateway
@@ -174,14 +179,15 @@ class IBKRClient:
 
     def get_account_snapshot(self) -> AccountSnapshot:
         base_currency, values, cash_by_currency = summarize_account_rows(self.ib.accountSummary())
-        positions = {
-            pos.contract.symbol: pos.position
-            for pos in self.ib.positions()
-            if pos.position != 0
-        }
+        positions: dict[str, float] = {}
+        for pos in self.ib.positions():
+            if pos.position == 0:
+                continue
+            key = norgate_symbol_from_ib_contract(pos.contract)
+            positions[key] = positions.get(key, 0.0) + float(pos.position)
         position_details = [
             PositionDetail(
-                symbol=item.contract.symbol,
+                symbol=norgate_symbol_from_ib_contract(item.contract),
                 quantity=item.position,
                 market_price=item.marketPrice,
                 market_value=item.marketValue,
@@ -251,7 +257,7 @@ class IBKRClient:
         return [
             OrderStatusSnapshot(
                 order_id=t.order.orderId,
-                symbol=t.contract.symbol,
+                symbol=norgate_symbol_from_ib_contract(t.contract),
                 action=t.order.action,
                 order_type=t.order.orderType,
                 quantity=t.order.totalQuantity,
@@ -268,6 +274,14 @@ class IBKRClient:
         from app.data.norgate_live_source import NorgateLiveSource
 
         return NorgateLiveSource(max_workers=1).fetch_instrument(symbol)
+
+    @staticmethod
+    def _order_type_for_symbol(symbol: str) -> str:
+        """Equities use Market-on-Close (auction); futures/FX do not support MOC at IBKR, so
+        use plain market orders for them."""
+        if parse_futures_symbol(symbol) is not None or is_fx_pair(symbol):
+            return "MKT"
+        return "MOC"
 
     def qualify(self, symbol: str) -> Contract:
         """Resolve a Norgate symbol to a qualified IBKR contract across asset classes.
@@ -286,10 +300,13 @@ class IBKRClient:
         return qualified_list[0]
 
     def place_moc_order(self, symbol: str, action: str, quantity: float) -> Trade:
-        """`action` is "BUY" or "SELL"; `quantity` is a positive share count. Submits a
-        Market-on-Close order, day time-in-force -- fills at that session's closing auction."""
+        """`action` is "BUY" or "SELL"; `quantity` is a positive share/contract count. Equities
+        use Market-on-Close (fills at the closing auction); futures/FX use market orders."""
         contract = self.qualify(symbol)
-        order = Order(action=action, totalQuantity=abs(quantity), orderType="MOC", tif="DAY")
+        order = Order(
+            action=action, totalQuantity=abs(quantity),
+            orderType=self._order_type_for_symbol(symbol), tif="DAY",
+        )
         return self.ib.placeOrder(contract, order)
 
     def whatif_commission(self, symbol: str, action: str, quantity: float) -> float | None:
@@ -307,7 +324,10 @@ class IBKRClient:
         IBKR provided neither a point estimate nor a range (e.g. the what-if request itself
         failed some other way)."""
         contract = self.qualify(symbol)
-        order = Order(action=action, totalQuantity=abs(quantity), orderType="MOC", tif="DAY")
+        order = Order(
+            action=action, totalQuantity=abs(quantity),
+            orderType=self._order_type_for_symbol(symbol), tif="DAY",
+        )
         state = self.ib.whatIfOrder(contract, order)
         if state.commission != UNSET_DOUBLE:
             return state.commission
@@ -326,7 +346,10 @@ class IBKRClient:
         zero-impact order is the safest read for a gate that only refuses on a *negative*
         projection."""
         contract = self.qualify(symbol)
-        order = Order(action=action, totalQuantity=abs(quantity), orderType="MOC", tif="DAY")
+        order = Order(
+            action=action, totalQuantity=abs(quantity),
+            orderType=self._order_type_for_symbol(symbol), tif="DAY",
+        )
         state = self.ib.whatIfOrder(contract, order)
         maint_change = state.maintMarginChange if state.maintMarginChange != UNSET_DOUBLE else 0.0
         equity_change = state.equityWithLoanChange if state.equityWithLoanChange != UNSET_DOUBLE else 0.0

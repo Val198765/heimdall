@@ -12,6 +12,7 @@ from app.live.contracts import (
     contract_from_norgate,
     ib_equity_symbol,
     is_fx_pair,
+    norgate_symbol_from_ib_contract,
     parse_futures_symbol,
 )
 from app.live.ibkr_client import IBKRClient, summarize_account_rows
@@ -36,7 +37,7 @@ def test_equity_contract_mapping_canadian_us_and_share_class():
     assert ca.symbol == "RY"
     assert ca.currency == "CAD"
     assert ca.exchange == "SMART"
-    assert ca.primaryExchange == "TSX"
+    assert ca.primaryExchange == "TSE"
 
     ccl = contract_from_norgate("CCL.B.ca")
     assert ccl.symbol == "CCL B"
@@ -133,3 +134,35 @@ def test_summarize_account_rows_keeps_base_currency_values_and_all_cash():
     assert values["BuyingPower"] == 300000.0
     assert values["Cushion"] == 0.5
     assert cash == {"CAD": 50000.0, "USD": 20000.0}
+
+
+def test_ib_contract_symbols_normalize_back_to_norgate_convention():
+    # Canadian equity: IBKR keeps symbol RY + CAD, Norgate uses RY.ca.
+    assert norgate_symbol_from_ib_contract(
+        SimpleNamespace(secType="STK", symbol="RY", currency="CAD")
+    ) == "RY.ca"
+    # Share class: IBKR spaces -> Norgate dots.
+    assert norgate_symbol_from_ib_contract(
+        SimpleNamespace(secType="STK", symbol="BRK B", currency="USD")
+    ) == "BRK.B"
+    assert norgate_symbol_from_ib_contract(
+        SimpleNamespace(secType="STK", symbol="CCL B", currency="CAD")
+    ) == "CCL.B.ca"
+    # Dated future back from expiry (YYYYMM or YYYYMMDD).
+    assert norgate_symbol_from_ib_contract(
+        SimpleNamespace(secType="FUT", symbol="ES", currency="USD", lastTradeDateOrContractMonth="202612")
+    ) == "ES-2026Z"
+    assert norgate_symbol_from_ib_contract(
+        SimpleNamespace(secType="FUT", symbol="ES", currency="USD", lastTradeDateOrContractMonth="20261218")
+    ) == "ES-2026Z"
+    # FX pair reconstructed from base symbol + quote currency.
+    assert norgate_symbol_from_ib_contract(
+        SimpleNamespace(secType="CASH", symbol="CAD", currency="USD")
+    ) == "CADUSD"
+
+
+def test_ibkr_order_type_is_moc_for_equities_and_mkt_for_futures_fx():
+    assert IBKRClient._order_type_for_symbol("RY.ca") == "MOC"
+    assert IBKRClient._order_type_for_symbol("AAPL") == "MOC"
+    assert IBKRClient._order_type_for_symbol("ES-2027H") == "MKT"
+    assert IBKRClient._order_type_for_symbol("CADUSD") == "MKT"

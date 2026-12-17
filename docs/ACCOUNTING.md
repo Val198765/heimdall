@@ -221,8 +221,9 @@ normal ledger path, and records a `delisting_liquidation` event/fill.
 ## IBKR status (paper-only for now)
 
 `app/live/ibkr_client.py` now maps contracts through `app/live/contracts.py`:
-- Canadian `.ca` equities -> SMART `Stock` in CAD with TSX primary exchange (share-class dots
-  converted to IBKR spaces, e.g. `CCL.B.ca` -> `CCL B`).
+- Canadian `.ca` equities -> SMART `Stock` in CAD with **TSE** primary exchange (IBKR's code
+  for Toronto; `TSX` is rejected as an invalid destination; share-class dots converted to
+  IBKR spaces, e.g. `CCL.B.ca` -> `CCL B`).
 - US/plain tickers -> SMART `Stock` in USD (existing behaviour).
 - Dated futures (`ES-2026H`) -> IBKR `Future` using Norgate exchange/currency/point-value
   metadata and YYYYMM expiry; continuous futures (`&ES`) are rejected for order routing.
@@ -230,8 +231,19 @@ normal ledger path, and records a `delisting_liquidation` event/fill.
 - Qualification now raises cleanly if IBKR returns an unresolved contract (conId 0).
 - `AccountSnapshot` exposes `base_currency` and per-currency `cash_by_currency` from IBKR
   account summary rows instead of filtering everything to USD; `/api/live/account` surfaces both.
+- **Target weights use the unified accounting signal path** (`live/target_weights.py`):
+  `compute_live_target_portfolio` fetches live Norgate data into memory, runs each sleeve's
+  code with the same point-in-time membership/warmup/`STRATEGY_SETTINGS` handling as the
+  accounting engine, preserves short (negative) weights, resolves continuous futures aliases
+  to dated contracts using `futures_contract_offset`/roll days, and returns prices + instrument
+  metadata. Previews/sizing handle futures point-value multipliers; equities use MOC orders
+  and futures/FX use MKT (IBKR rejects MOC for futures). IBKR positions/orders/contract details
+  normalize back to Norgate symbols (`.ca` CAD suffix, share-class dots, dated futures,
+  FX pairs) so live reconciliation matches target weights. If vendor data lacks a currently-held
+  symbol, preview falls back to IBKR's own position mark for sizing.
 
-Orders remain MOC, paper ports only; broker-vs-ledger reconciliation is still next.
+Paper ports only; broker-vs-ledger trade reconciliation (matching broker fills/commissions
+against persisted ledger entries) is still next.
 
 ## Known limitations / next increments
 

@@ -295,6 +295,9 @@ def test_simulator_rejects_untradeable_names_records_reasons():
     assert [f.symbol for f in result.fills] == ["GOOD"]
     reasons = {r.symbol: r.reason for r in result.rejected}
     assert reasons["NANO"] in ("not_index_member", "below_min_adv_dollars")
+    summary = result.summary()
+    assert summary["rejected"] == len(result.rejected)
+    assert summary["rejected_by_reason"][reasons["NANO"]] >= 1
 
 
 def test_simulator_volume_cap_carries_residual_to_following_day():
@@ -456,6 +459,153 @@ def test_simulator_dividend_and_split_raw_price_accounting():
     assert result.exposure.iloc[-1]["cash"] == pytest.approx(10_000.0)
     assert result.nav.iloc[-1] == pytest.approx(110_000.0)
     assert result.final_trial_balance["balanced"] is True
+
+
+def test_simulator_split_scales_residual_orders_and_short_positions():
+    from app.accounting.attribution import build_pnl_attribution_from_ledger
+
+    days = _days(4)
+    # Day1: partial fill capped by ADV -> residual order. Day2: 2-for-1 split; the residual
+    # order must also double so the strategy buys the intended post-split share count.
+    bars = {
+        "AAA": _bars(
+            days,
+            [10.0, 10.0, 5.0, 5.0],
+            volume=1_000_000,
+            splits=[1.0, 1.0, 2.0, 1.0],
+        )
+    }
+    # Use raw volumes that set a tight day-1 cap (500 shares) then a deep day-2 market.
+    bars["AAA"]["volume"] = [500.0, 500.0, 5_000_000.0, 5_000_000.0]
+    cfg = SimulationConfig(
+        initial_capital=10_000,
+        auto_repay_margin=False,
+        short_borrow_bps=0.0,
+        execution=ExecutionConfig(
+            max_participation_rate=1.0,
+            auction_spread_bps=0, slippage_bps=0, impact_bps=0,
+            commission_per_share=0.0, min_commission=0.0, min_adv_dollars=0,
+        ),
+    )
+    result = AccountingBacktestEngine(cfg).run(
+        weights_by_signal={days[0]: {"AAA": 1.0}},
+        trading_days=days,
+        bars_by_symbol=bars,
+        instruments={"AAA": _equity("AAA")},
+    )
+    assert [f.quantity for f in result.fills] == [Decimal("500"), Decimal("1000")]
+    assert any(
+        e["event"] == "split" and e["symbol"] == "AAA" and e["factor"] == 2.0
+        and e["old_quantity"] == 500.0 and e["new_quantity"] == 1000.0
+        for e in result.events
+    )
+    final_pos = result.holdings_history.sort_values("date").iloc[-1]
+    assert final_pos["quantity"] == 2000.0
+    assert result.nav.iloc[-1] == pytest.approx(10_000.0, abs=0.01)
+    assert result.final_trial_balance["balanced"] is True
+
+    # Short positions scale by the split factor too (quantity -500 -> -1000, residual -> 1000).
+    short_result = AccountingBacktestEngine(cfg).run(
+        weights_by_signal={days[0]: {"AAA": -1.0}},
+        trading_days=days,
+        bars_by_symbol=bars,
+        instruments={"AAA": _equity("AAA")},
+    )
+    assert [f.quantity for f in short_result.fills] == [Decimal("500"), Decimal("1000")]
+    assert any(
+        e["event"] == "split" and e["old_quantity"] == -500.0 and e["new_quantity"] == -1000.0
+        for e in short_result.events
+    )
+    final_short = short_result.holdings_history.sort_values("date").iloc[-1]
+    assert final_short["quantity"] == -2000.0
+    assert short_result.nav.iloc[-1] == pytest.approx(10_000.0, abs=0.01)
+    assert short_result.final_trial_balance["balanced"] is True
+
+    # `split_ratio` alias is accepted as split factor by the simulator's bar preparation.
+    alias_bars = {"AAA": _bars(days, [10.0, 10.0, 5.0, 5.0]).drop(columns=["split_factor"])}
+    alias_bars["AAA"]["split_ratio"] = [1.0, 1.0, 2.0, 1.0]
+    alias_result = AccountingBacktestEngine(cfg).run(
+        weights_by_signal={days[0]: {"AAA": 1.0}},
+        trading_days=days,
+        bars_by_symbol=alias_bars,
+        instruments={"AAA": _equity("AAA")},
+    )
+    assert any(
+        e["event"] == "split" and e["factor"] == 2.0 and e["new_quantity"] == 2000.0
+        for e in alias_result.events
+    )
+
+    pnl = build_pnl_attribution_from_ledger(
+        alias_result.ledger, avg_nav=float(alias_result.nav.mean()), base_currency="USD"
+    )
+    assert sum(c["amount"] for c in pnl["components"]) == pytest.approx(pnl["net_pnl"], abs=0.01)
+    assert pnl["net_pnl"] == pytest.approx(pnl["retained_earnings"], abs=0.01)
+    assert pnl["reconciliation"]["difference"] == pytest.approx(0.0, abs=0.01)
+
+
+def test_simulator_pnl_attribution_includes_unrealized_costs_and_liabilities():
+    from app.accounting.attribution import (
+        build_pnl_attribution_from_ledger,
+        build_pnl_attribution_from_serialized,
+    )
+    from app.api.accounting import _serialize_result
+
+    days = _days(4)
+    bars = {"AAA": _bars(days, [10.0, 10.0, 10.5, 10.5], dividends=[0, 0, 0.25, 0])}
+    rates = pd.Series([0.05] * 4, index=days)
+    cfg = SimulationConfig(
+        initial_capital=100_000,
+        auto_repay_margin=False,
+        cash_sweep_enabled=False,
+        execution=ExecutionConfig(
+            auction_spread_bps=0, slippage_bps=0, impact_bps=0,
+            commission_per_share=0.01, min_commission=1.0, min_adv_dollars=0,
+        ),
+    )
+    result = AccountingBacktestEngine(cfg).run(
+        weights_by_signal={days[0]: {"AAA": 1.1}},
+        trading_days=days,
+        bars_by_symbol=bars,
+        instruments={"AAA": _equity("AAA")},
+        policy_rates={"USD": rates},
+    )
+    pnl = build_pnl_attribution_from_ledger(
+        result.ledger, avg_nav=float(result.nav.mean()), base_currency="USD"
+    )
+    by_key = {c["key"]: c for c in pnl["components"]}
+    assert by_key["unrealized_gain"]["amount"] > 0
+    assert by_key["dividends"]["amount"] > 0
+    assert by_key["commissions"]["amount"] < 0
+    assert by_key["interest_expense"]["amount"] < 0
+    assert sum(c["amount"] for c in pnl["components"]) == pytest.approx(pnl["net_pnl"], abs=0.01)
+    assert pnl["net_pnl"] == pytest.approx(pnl["retained_earnings"], abs=0.01)
+    recon = pnl["reconciliation"]
+    assert recon["opening_capital"] + recon["net_pnl"] == pytest.approx(recon["ending_nav"], abs=0.01)
+    assert recon["difference"] == pytest.approx(0.0, abs=0.01)
+    liabilities = {item["key"]: item["amount"] for item in pnl["liabilities"]}
+    assert liabilities["margin_loan"] > 0
+    assert pnl["total_liabilities"] == pytest.approx(sum(liabilities.values()), abs=0.01)
+    assets = {item["key"]: item["amount"] for item in pnl["assets"]}
+    assert assets["securities_long"] > 0
+    assert pnl["total_assets"] == pytest.approx(sum(assets.values()), abs=0.01)
+    assert pnl["total_assets"] == pytest.approx(
+        pnl["total_liabilities"] + pnl["net_assets"], abs=0.01
+    )
+    assert pnl["net_assets"] == pytest.approx(recon["ending_nav"], abs=0.01)
+    equity = pnl["equity"]
+    assert equity["contributed_capital"] + equity["retained_earnings"] == pytest.approx(
+        equity["total_equity"], abs=0.01
+    )
+    assert equity["total_equity"] == pytest.approx(pnl["net_assets"], abs=0.01)
+    assert pnl["balance_sheet_check"] == pytest.approx(0.0, abs=0.01)
+
+    serialized = _serialize_result(result).model_dump()
+    rebuilt = build_pnl_attribution_from_serialized(serialized, avg_nav=float(result.nav.mean()))
+    assert rebuilt["net_pnl"] == pytest.approx(pnl["net_pnl"], abs=0.01)
+    assert rebuilt["total_assets"] == pytest.approx(pnl["total_assets"], abs=0.01)
+    assert rebuilt["total_liabilities"] == pytest.approx(pnl["total_liabilities"], abs=0.01)
+    assert rebuilt["balance_sheet_check"] == pytest.approx(0.0, abs=0.01)
+    assert rebuilt["reconciliation"]["difference"] == pytest.approx(0.0, abs=0.01)
 
 
 def test_simulator_futures_margin_variation_and_close():

@@ -31,6 +31,48 @@ export type PortfolioMeta = {
   sleeve_metrics?: Record<string, { final_nav: number; total_return: number; annualized_return: number; annualized_vol: number }>;
 };
 
+export type PnlAttributionComponent = {
+  key: string;
+  label: string;
+  kind: "income" | "expense";
+  amount: number;
+  pct_avg_nav: number | null;
+};
+export type PnlAttributionLine = {
+  key: string;
+  label: string;
+  amount: number;
+};
+export type PnlAttributionLiability = PnlAttributionLine;
+export type PnlAttributionAsset = PnlAttributionLine;
+export type PnlAttribution = {
+  base_currency?: string;
+  components: PnlAttributionComponent[];
+  income_subtotal: number;
+  expenses_subtotal: number;
+  net_pnl: number;
+  retained_earnings?: number;
+  reconciliation: {
+    opening_capital: number;
+    net_pnl: number;
+    ending_nav: number;
+    difference: number;
+    ledger_identity_error?: number;
+  };
+  assets: PnlAttributionAsset[];
+  total_assets: number;
+  liabilities: PnlAttributionLiability[];
+  total_liabilities: number;
+  net_assets: number;
+  equity: {
+    contributed_capital: number;
+    retained_earnings: number;
+    total_equity: number;
+  };
+  balance_sheet_check: number;
+  avg_nav?: number | null;
+};
+
 export type AccountingResult = {
   ok: boolean;
   error: string | null;
@@ -38,6 +80,7 @@ export type AccountingResult = {
   nav: { date: string; nav: number }[];
   returns: { date: string; return: number }[];
   cost_totals: Record<string, number>;
+  pnl_attribution?: PnlAttribution;
   summary: {
     initial_capital?: number;
     final_nav?: number;
@@ -61,6 +104,7 @@ export type AccountingResult = {
     trading_days?: number;
     fills?: number;
     rejected?: number;
+    rejected_by_reason?: Record<string, number>;
     residuals?: number;
   };
   benchmark?: {
@@ -75,7 +119,22 @@ export type AccountingResult = {
   fills: AccountingFill[];
   rejected: AccountingReject[];
   events: Record<string, unknown>[];
-  exposure: { date: string; nav: number; cash: number; securities: number; futures_notional: number; futures_margin_deposit: number; margin_loan: number }[];
+  exposure: {
+    date: string;
+    nav: number;
+    cash: number;
+    operating_cash?: number;
+    parked_cash?: number;
+    restricted_cash?: number;
+    free_cash?: number;
+    securities: number;
+    short_securities?: number;
+    futures_notional: number;
+    futures_margin_deposit: number;
+    margin_loan: number;
+    short_borrow_payable?: number;
+    gross_exposure?: number;
+  }[];
   cash_by_currency: Record<string, string | number>[];
   trial_balance: {
     base_currency?: string;

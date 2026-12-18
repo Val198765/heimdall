@@ -59,12 +59,15 @@ from app.accounting.pdf_report.helpers import (
     activity_rows,
     allocation_table_rows,
     cash_table_rows,
-    cost_rows,
     detailed_stats_rows,
     exposure_stat_rows,
     holdings_rows,
     key_fact_rows,
     period_returns_rows,
+    pnl_attribution_commentary,
+    pnl_attribution_rows,
+    rejected_order_rows,
+    rejection_reason_rows,
     relative_table_rows,
     risk_distribution_rows,
     settings_assumption_pairs,
@@ -720,52 +723,67 @@ def page_trading_costs(c, data: ReportData, page_no: int, total: int) -> None:
         c, 36, top_y + 12, left_w, act_cols, activity_rows(data),
         font_size=6.8, row_height=13.6, header_bg=None, header_color=NAVY,
     )
-    section_heading(c, right_x, top_y, "Cost and P&L breakdown")
-    cost_cols = [
-        {"label": "Component", "weight": 1.65, "align": "left"},
-        {"label": "Amount", "weight": 1.0, "align": "right"},
-        {"label": "% avg NAV", "weight": 0.75, "align": "right"},
-    ]
-    c_rows, avg_nav = cost_rows(data)
-    y_r = draw_table(
-        c, right_x, top_y + 12, right_w, cost_cols, c_rows,
-        font_size=6.2, row_height=12.5, header_height=16.5,
-        empty_message="No cost totals were captured for this run.",
-    )
-    # Events left bottom, rejected right bottom
-    event_y = y_l + 18
+    event_y = y_l + 16
     section_heading(c, 36, event_y, "Events and corporate actions")
-    ev_rows = [[label, fmt_int(count)] for label, count in data.event_counts[:12]]
+    ev_rows = [[label, fmt_int(count)] for label, count in data.event_counts[:5]]
     y_ev = draw_table(
         c, 36, event_y + 12, left_w,
         [{"label": "Event type", "weight": 1.8, "align": "left"}, {"label": "Count", "weight": 0.7, "align": "right"}],
-        ev_rows, font_size=6.4, row_height=12.6, header_bg=None, header_color=NAVY,
+        ev_rows, font_size=6.3, row_height=11.6, header_height=14.5, header_bg=None, header_color=NAVY,
+        pad_y=1.0,
         empty_message="No ledger events were captured for this run.",
     )
-    # rejected reasons
-    reason_counts: dict[str, int] = {}
-    for r in data.rejected:
-        key = str(r.get("reason") or "unknown")
-        reason_counts[key] = reason_counts.get(key, 0) + 1
-    reason_rows = [[k, fmt_int(v)] for k, v in sorted(reason_counts.items(), key=lambda kv: -kv[1])[:8]]
-    rej_y = max(y_r + 14, event_y)
-    section_heading(c, right_x, rej_y, "Rejected orders by reason")
+    rej_y = y_ev + 14
+    section_heading(c, 36, rej_y, "Rejected orders by reason")
     y_rej = draw_table(
-        c, right_x, rej_y + 12, right_w,
-        [{"label": "Reason", "weight": 1.6, "align": "left"}, {"label": "Orders", "weight": 0.7, "align": "right"}],
-        reason_rows, font_size=6.4, row_height=12.6, header_bg=None, header_color=NAVY,
+        c, 36, rej_y + 12, left_w,
+        [{"label": "Reason", "weight": 1.65, "align": "left"},
+         {"label": "Count", "weight": 0.5, "align": "right"},
+         {"label": "Share", "weight": 0.55, "align": "right"}],
+        rejection_reason_rows(data, limit=5),
+        font_size=6.0, row_height=11.2, header_height=14.0, header_bg=None, header_color=NAVY,
+        pad_y=0.9,
         empty_message="No rejected orders were recorded in this run.",
     )
-    y_bottom = max(y_ev, y_rej) + 10
-    costs = data.costs or {}
+    sample_y = y_rej + 12
+    section_heading(c, 36, sample_y, "Sample rejected orders")
+    y_sample = draw_table(
+        c, 36, sample_y + 12, left_w,
+        [{"label": "Date", "weight": 0.9, "align": "left"},
+         {"label": "Symbol", "weight": 0.95, "align": "left"},
+         {"label": "Side", "weight": 0.5, "align": "left"},
+         {"label": "Qty", "weight": 0.6, "align": "right"},
+         {"label": "Reason", "weight": 1.65, "align": "left"}],
+        rejected_order_rows(data, limit=3),
+        font_size=5.6, row_height=10.0, header_height=13.0, header_bg=None, header_color=NAVY,
+        pad_y=0.8, zebra=False,
+        empty_message="No rejected orders were recorded in this run.",
+    )
+
+    # Complete P&L attribution + balance-sheet reconciliation mini-report: P&L components,
+    # net P&L total, assets, liabilities, NAV and equity bridge with an explicit check.
+    section_heading(c, right_x, top_y, "P&L attribution & NAV reconciliation")
+    pnl_cols = [
+        {"label": "Component", "weight": 1.75, "align": "left"},
+        {"label": "Amount", "weight": 0.95, "align": "right"},
+        {"label": "% avg NAV", "weight": 0.7, "align": "right"},
+    ]
+    y_r = draw_table(
+        c, right_x, top_y + 12, right_w, pnl_cols,
+        pnl_attribution_rows(data),
+        font_size=5.8, row_height=10.4, header_height=15.0, header_bg=NAVY, pad_y=1.1,
+        empty_message="No P&L attribution was captured for this run.",
+    )
+    y_bottom = max(y_sample, y_r) + 8
+    avg_nav = safe_float(data.pnl_attribution.get("avg_nav")) if isinstance(data.pnl_attribution, dict) else None
     commentary = (
-        f"The simulated strategy generated {fmt_int(data.activity.get('fills'))} fills across "
-        f"{fmt_int(data.activity.get('trading_days'))} trading days with {fmt_int(data.activity.get('rejected'))} rejected orders. "
-        f"Total commissions were {fmt_money(costs.get('commissions'), data.base_currency, compact=True)}; "
-        f"net interest income was {fmt_money((safe_float(costs.get('interest_income')) or 0.0) - (safe_float(costs.get('interest_expense')) or 0.0), data.base_currency, compact=True)}. "
+        f"{pnl_attribution_commentary(data)} "
         f"Average NAV over the period was {fmt_money(avg_nav, data.base_currency, compact=True)}."
     )
-    callout(c, 36, max(y_bottom, 680), CONTENT_W, "Cost and return commentary", esc(commentary), fill=CARD_BLUE, accent=ORANGE, height=60)
+    callout(
+        c, 36, min(max(y_bottom, 664), 700), CONTENT_W, "P&L attribution and reconciliation commentary",
+        esc(commentary), fill=CARD_BLUE, accent=ORANGE, height=74,
+    )
     draw_footer(c, page_no, total, run_id=data.run_id)
 
 

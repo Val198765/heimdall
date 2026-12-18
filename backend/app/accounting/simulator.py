@@ -176,6 +176,13 @@ class SimulationResult:
         )
         metrics = compute_return_metrics(self.returns)
         metrics["total_return"] = total_return
+        rejected_by_reason: dict[str, int] = {}
+        for rejected in self.rejected:
+            key = str(rejected.reason or "unknown")
+            rejected_by_reason[key] = rejected_by_reason.get(key, 0) + 1
+        rejected_by_reason = dict(
+            sorted(rejected_by_reason.items(), key=lambda kv: (-kv[1], kv[0]))
+        )
         return {
             "initial_capital": float(self.nav.iloc[0]) if len(self.nav) else 0.0,
             "final_nav": float(self.nav.iloc[-1]) if len(self.nav) else 0.0,
@@ -183,6 +190,7 @@ class SimulationResult:
             **metrics,
             "fills": len(self.fills),
             "rejected": len(self.rejected),
+            "rejected_by_reason": rejected_by_reason,
             "residuals": len(self.residual_orders),
             "cost_totals": self.cost_totals,
             "diagnostics": self.diagnostics,
@@ -517,11 +525,14 @@ class AccountingBacktestEngine:
             if "dividend" not in b.columns:
                 b["dividend"] = 0.0
             if "split_factor" not in b.columns:
-                b["split_factor"] = 1.0
+                # Some feeds/legacy frames call the same ex-date share-count multiplier
+                # `split_ratio`; accept it so a split is never silently treated as 1.0.
+                b["split_factor"] = b["split_ratio"] if "split_ratio" in b.columns else 1.0
             b["volume"] = pd.to_numeric(b["volume"], errors="coerce").fillna(0.0)
             b["close"] = pd.to_numeric(b["close"], errors="coerce")
             b["dividend"] = pd.to_numeric(b["dividend"], errors="coerce").fillna(0.0)
             b["split_factor"] = pd.to_numeric(b["split_factor"], errors="coerce").fillna(1.0)
+            b["split_factor"] = b["split_factor"].where(b["split_factor"] > 0, 1.0)
             self._bars_prepared[sym] = b
             close_arr = b["close"].to_numpy(dtype=float)
             vol_arr = b["volume"].to_numpy(dtype=float)
@@ -1214,15 +1225,26 @@ class AccountingBacktestEngine:
     # ----------------------------------------------------------------------------------
     def _apply_splits(self, ts: pd.Timestamp) -> None:
         """Apply split factors at the start of the ex-date (before marks/trades).  Norgate's
-        raw-vs-CAPITAL ratio jumps on the ex-date row, which is where `split_factor` is set."""
-        for sym, pos in list(self._positions.items()):
-            if pos.is_future:
-                continue
-            bar = self._bar(sym, ts)
+        raw-vs-CAPITAL ratio jumps on the ex-date row, which is where `split_factor` is set.
+
+        Unfilled residual orders created before the ex-date are expressed in pre-split shares;
+        scale their quantities as well so a stock split cannot leave a residual order buying or
+        selling only half of the intended post-split position.
+        """
+        split_by_symbol: dict[str, float] = {}
+        for sym, by_day in self._bars_by_day.items():
+            bar = by_day.get(ts)
             if bar is None:
                 continue
             split = float(bar.get("split_factor", 1.0) or 1.0)
-            if abs(split - 1.0) > 1e-6 and split > 0:
+            if split > 0 and abs(split - 1.0) > 1e-6:
+                split_by_symbol[sym] = split
+        if not split_by_symbol:
+            return
+
+        for sym, split in split_by_symbol.items():
+            pos = self._positions.get(sym)
+            if pos is not None and not pos.is_future:
                 old_qty = pos.quantity
                 pos.quantity = pos.quantity * d(split)
                 self._events.append(
@@ -1230,6 +1252,13 @@ class AccountingBacktestEngine:
                      "factor": split, "old_quantity": float(old_qty),
                      "new_quantity": float(pos.quantity)}
                 )
+            for order in self._residuals:
+                if order.symbol != sym:
+                    continue
+                factor = d(split)
+                order.quantity = order.quantity * factor
+                order.current_quantity = order.current_quantity * factor
+                order.target_quantity = order.target_quantity * factor
 
     def _handle_stale_positions(
         self, ts: pd.Timestamp, fx_map: Mapping[str, Decimal]

@@ -17,6 +17,7 @@ from app.accounting import (
     run_store,
     service as accounting_service,
 )
+from app.accounting.attribution import build_pnl_attribution_from_serialized
 from app.accounting.service import AccountingBacktestRequestData
 from app.api import (
     accounting as accounting_api,
@@ -571,6 +572,10 @@ def get_latest_accounting_run() -> dict:
     summary = run.get("summary") or {}
     result = run.get("result") or {}
     benchmark = _accounting_benchmark_summary(result.get("benchmark"))
+    existing_pnl = result.get("pnl_attribution")
+    if not isinstance(existing_pnl, dict) or "assets" not in existing_pnl:
+        existing_pnl = build_pnl_attribution_from_serialized(result, summary=summary)
+    pnl_attribution = existing_pnl
     return {
         "run_id": run.get("run_id"),
         "created_at": run.get("created_at"),
@@ -588,6 +593,7 @@ def get_latest_accounting_run() -> dict:
             "cost_totals": result.get("cost_totals") or {},
             "trial_balance": result.get("trial_balance") or {},
             "accounting_identity": result.get("accounting_identity") or {},
+            "pnl_attribution": pnl_attribution,
             "diagnostics": result.get("diagnostics") or {},
             "fills_count": len(result.get("fills") or []),
             "rejected_count": len(result.get("rejected") or []),

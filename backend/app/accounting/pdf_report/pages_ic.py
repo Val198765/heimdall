@@ -39,10 +39,10 @@ from app.accounting.pdf_report.formatting import (
 from app.accounting.pdf_report.helpers import (
     allocation_table_rows,
     cash_table_rows,
-    cost_rows,
     detailed_stats_rows,
     holdings_rows,
     period_returns_rows,
+    pnl_attribution_rows,
     relative_table_rows,
 )
 from app.accounting.pdf_report.pages_board import (
@@ -218,15 +218,16 @@ def _ic_portfolio_cash_costs(c, data: ReportData, page_no: int, total: int) -> N
         font_size=6.1, row_height=12.3, header_height=15.5,
         empty_message="No holdings on final date.",
     )
-    section_heading(c, 352, bottom_y, "Cost and P&L breakdown")
-    c_rows, _ = cost_rows(data)
+    section_heading(c, 352, bottom_y, "P&L attribution & NAV reconciliation")
     draw_table(
         c, 352, bottom_y + 12, CONTENT_W - (352 - 36),
         [{"label": "Component", "weight": 1.65, "align": "left"},
          {"label": "Amount", "weight": 1.0, "align": "right"},
          {"label": "% avg NAV", "weight": 0.75, "align": "right"}],
-        c_rows[:8], font_size=6.1, row_height=11.9, header_height=15.5,
-        empty_message="No cost totals captured.",
+        pnl_attribution_rows(data, compact=True, hide_zero=True),
+        font_size=5.3, row_height=9.0, header_height=13.5, pad_y=0.6,
+        max_bottom=782.0,
+        empty_message="No P&L attribution captured.",
     )
     draw_footer(c, page_no, total, run_id=data.run_id)
 

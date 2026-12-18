@@ -10,6 +10,10 @@ from pydantic import BaseModel, Field, model_validator
 
 from app.accounting import reporting as run_reporting
 from app.accounting import run_store
+from app.accounting.attribution import (
+    build_pnl_attribution_from_ledger,
+    build_pnl_attribution_from_serialized,
+)
 from app.accounting.service import (
     AccountingBacktestRequestData,
     MultiSleeveRequestData,
@@ -111,6 +115,7 @@ class AccountingBacktestResponse(BaseModel):
     cash_by_currency: list[dict] = []
     trial_balance: dict = {}
     accounting_identity: dict = {}
+    pnl_attribution: dict = {}
     diagnostics: dict = {}
     benchmark: dict | None = None
 
@@ -168,12 +173,14 @@ def _serialize_result(result) -> AccountingBacktestResponse:
         item.update({k: float(v) for k, v in row.items() if v == v})
         cash_rows.append(item)
     tb = result.final_trial_balance
+    avg_nav = float(result.nav.mean()) if len(result.nav) else None
+    summary = result.summary()
     return AccountingBacktestResponse(
         ok=True,
         nav=nav,
         returns=returns,
         cost_totals=result.cost_totals,
-        summary=result.summary(),
+        summary=summary,
         fills=fills,
         rejected=rejected[:500],
         events=result.events[:500],
@@ -197,6 +204,11 @@ def _serialize_result(result) -> AccountingBacktestResponse:
         accounting_identity={
             k: float(v) for k, v in result.ledger.equity_and_earnings().items()
         },
+        pnl_attribution=build_pnl_attribution_from_ledger(
+            result.ledger,
+            avg_nav=avg_nav,
+            base_currency=tb.get("base_currency") or getattr(result.ledger, "base_currency", ""),
+        ),
         diagnostics=result.diagnostics,
         benchmark=getattr(result, "benchmark", None) or None,
     )
@@ -412,6 +424,24 @@ def get_accounting_run(run_id: str) -> dict:
     run = run_store.get_run(run_id)
     if run is None:
         raise HTTPException(status_code=404, detail=f"unknown run {run_id!r}")
+    result = run.get("result") or {}
+    existing_pnl = result.get("pnl_attribution") if isinstance(result, dict) else None
+    if isinstance(result, dict) and (
+        not isinstance(existing_pnl, dict) or "assets" not in existing_pnl
+    ):
+        nav_values = [
+            float(p.get("nav"))
+            for p in (result.get("nav") or [])
+            if isinstance(p, dict) and p.get("nav") is not None
+        ]
+        avg_nav = sum(nav_values) / len(nav_values) if nav_values else None
+        result = {
+            **result,
+            "pnl_attribution": build_pnl_attribution_from_serialized(
+                result, avg_nav=avg_nav, summary=run.get("summary") or {}
+            ),
+        }
+        run = {**run, "result": result}
     return run
 
 

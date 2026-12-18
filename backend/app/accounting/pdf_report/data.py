@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 
 from app.accounting import run_store
+from app.accounting.attribution import build_pnl_attribution_from_serialized
 from app.accounting.performance import (
     compute_benchmark_comparison,
     compute_return_metrics,
@@ -46,6 +47,7 @@ class ReportData:
     final_nav: float | None
     summary: dict[str, Any]
     costs: dict[str, Any]
+    pnl_attribution: dict[str, Any]
     nav: pd.Series
     returns: pd.Series
     benchmark_nav: pd.Series | None
@@ -72,6 +74,7 @@ class ReportData:
     event_counts: list[tuple[str, int]]
     fills: list[dict[str, Any]]
     rejected: list[dict[str, Any]]
+    rejected_by_reason: dict[str, int]
     activity: dict[str, Any]
     trial_balanced: bool
     accounting_identity_error: float | None
@@ -380,6 +383,25 @@ def build_report_data(run_id: str) -> ReportData:
 
     fills = list(result.get("fills") or [])
     rejected = list(result.get("rejected") or [])
+    raw_reason_counts = (
+        summary.get("rejected_by_reason")
+        or result.get("rejected_by_reason")
+        or {}
+    )
+    rejected_by_reason: dict[str, int] = {}
+    if isinstance(raw_reason_counts, dict) and raw_reason_counts:
+        for key, value in raw_reason_counts.items():
+            try:
+                rejected_by_reason[str(key)] = int(value)
+            except (TypeError, ValueError):
+                continue
+    if not rejected_by_reason:
+        for item in rejected:
+            key = str(item.get("reason") or "unknown")
+            rejected_by_reason[key] = rejected_by_reason.get(key, 0) + 1
+    rejected_by_reason = dict(
+        sorted(rejected_by_reason.items(), key=lambda kv: (-kv[1], kv[0]))
+    )
     trading_days = summary.get("trading_days")
     if trading_days is None:
         trading_days = len(nav)
@@ -431,6 +453,18 @@ def build_report_data(run_id: str) -> ReportData:
     period_returns = _period_returns(returns, benchmark_returns)
     annual_returns = _annual_returns(monthly, bm_monthly)
     costs = dict(result.get("cost_totals") or summary.get("cost_totals") or {})
+    avg_nav_pdf = float(nav.mean()) if len(nav) else None
+    pnl_attribution = result.get("pnl_attribution")
+    if (
+        not isinstance(pnl_attribution, dict)
+        or not pnl_attribution.get("components")
+        or "assets" not in pnl_attribution
+    ):
+        pnl_attribution = build_pnl_attribution_from_serialized(
+            {**result, "base_currency": run.get("base_currency") or settings.get("base_currency")},
+            avg_nav=avg_nav_pdf,
+            summary=summary,
+        )
 
     return ReportData(
         run_id=run_id,
@@ -451,6 +485,7 @@ def build_report_data(run_id: str) -> ReportData:
         final_nav=final_nav,
         summary=summary,
         costs=costs,
+        pnl_attribution=pnl_attribution,
         nav=nav,
         returns=returns,
         benchmark_nav=benchmark_nav,
@@ -477,6 +512,7 @@ def build_report_data(run_id: str) -> ReportData:
         event_counts=event_counts,
         fills=fills,
         rejected=rejected,
+        rejected_by_reason=rejected_by_reason,
         activity=activity,
         trial_balanced=bool(trial.get("balanced")),
         accounting_identity_error=safe_float(identity.get("accounting_identity_error")),

@@ -19,6 +19,7 @@ from app.accounting.pdf_report.formatting import (
     fmt_ratio,
     fmt_signed_pct,
     label_for_cost,
+    label_for_rejection,
     safe_float,
 )
 from app.accounting.pdf_report.theme import (
@@ -209,6 +210,231 @@ def cost_rows(data: ReportData, *, limit: int | None = None) -> tuple[list[list[
             fmt_pct(pct_avg, 2) if pct_avg is not None else "—",
         ])
     return rows, avg_nav or 0.0
+
+
+def _signed_amount_cell(value: Any, ccy: str) -> dict[str, Any]:
+    v = safe_float(value) or 0.0
+    if abs(v) < 0.5:
+        v = 0.0
+    color = POS if v > 0 else (NEG if v < 0 else SLATE)
+    return {"text": fmt_money(v, ccy, compact=True), "color": color}
+
+
+def _pnl_row(
+    label: str,
+    amount: Any,
+    data: ReportData,
+    *,
+    bold: bool = False,
+    kind: str | None = None,
+    border_top: bool = False,
+    label_color: str | None = None,
+) -> Any:
+    ccy = data.base_currency
+    v = safe_float(amount)
+    if v is not None and abs(v) < 0.5:
+        v = 0.0
+    avg_nav = safe_float(data.pnl_attribution.get("avg_nav")) if isinstance(data.pnl_attribution, dict) else None
+    pct = (v / avg_nav) if (v is not None and avg_nav and avg_nav > 0) else None
+    if pct is not None and abs(pct) < 0.00005:
+        pct = 0.0
+    row: dict[str, Any] = {"cells": [
+        {"text": label, "color": label_color or INK, "bold": bold},
+        _signed_amount_cell(v, ccy),
+        fmt_pct(pct, 2) if pct is not None else "—",
+    ]}
+    if bold:
+        row["bold"] = True
+    if kind:
+        row["kind"] = kind
+    if border_top:
+        row["border_top"] = True
+    if label_color:
+        row["color"] = label_color
+    return row
+
+
+def _nonzero_for_display(value: Any) -> bool:
+    return abs(safe_float(value) or 0.0) >= 0.5
+
+
+_COMPACT_PNL_LABELS = {
+    "Net P&L / retained earnings (sum)": "Net P&L (sum)",
+    "NAV / net assets (assets - liabilities)": "NAV / net assets",
+    "Retained earnings / cumulative P&L": "Retained earnings",
+    "Balance-sheet check (must equal 0)": "Balance-sheet check",
+    "Futures variation margin (MTM)": "Futures MTM",
+    "FX translation & conversion P&L": "FX P&L",
+    "Margin loan / financing payable": "Margin loan / financing",
+    "Short securities obligation": "Short securities",
+}
+
+
+def pnl_attribution_rows(
+    data: ReportData,
+    *,
+    compact: bool = False,
+    hide_zero: bool = False,
+    include_liabilities: bool = True,
+) -> list[Any]:
+    """Complete P&L attribution and balance-sheet reconciliation mini-report rows.
+
+    The flow is income/expense -> net P&L, then total assets -> total liabilities ->
+    NAV / net assets, then equity (contributed capital + retained earnings) -> NAV plus an
+    explicit balance-sheet check.  `hide_zero` is used for compact templates so one-page packs
+    stay legible while all material lines remain visible.
+    """
+    pnl = data.pnl_attribution if isinstance(data.pnl_attribution, dict) else {}
+    components = list(pnl.get("components") or [])
+    recon = pnl.get("reconciliation") or {}
+    rows: list[Any] = []
+    if not components and not recon:
+        return rows
+
+    def _row(label: str, amount: Any, **kwargs: Any) -> Any:
+        shown_label = _COMPACT_PNL_LABELS.get(label, label) if compact else label
+        return _pnl_row(shown_label, amount, data, **kwargs)
+
+    income = [c for c in components if c.get("kind") == "income"]
+    expenses = [c for c in components if c.get("kind") == "expense"]
+    if not compact:
+        rows.append({"span": "INCOME"})
+    for item in income:
+        if hide_zero and not _nonzero_for_display(item.get("amount")):
+            continue
+        rows.append(_row(str(item.get("label") or item.get("key")), item.get("amount")))
+    rows.append(_row(
+        "Total income (net)", pnl.get("income_subtotal"),
+        bold=True, kind="total", border_top=True,
+    ))
+    if not compact:
+        rows.append({"span": "EXPENSES & FINANCING"})
+    for item in expenses:
+        if hide_zero and not _nonzero_for_display(item.get("amount")):
+            continue
+        rows.append(_row(str(item.get("label") or item.get("key")), item.get("amount")))
+    rows.append(_row(
+        "Total expenses", pnl.get("expenses_subtotal"),
+        bold=True, kind="total", border_top=True,
+    ))
+    rows.append(_row(
+        "Net P&L / retained earnings (sum)", pnl.get("net_pnl"),
+        bold=True, kind="total", border_top=True,
+    ))
+
+    # Balance-sheet reconciliation: show gross assets and liabilities so NAV reads as net
+    # assets/equity rather than gross assets being confused with liabilities.
+    assets = list(pnl.get("assets") or [])
+    liabilities = list(pnl.get("liabilities") or [])
+    equity = pnl.get("equity") or {}
+    if not compact:
+        rows.append({"span": "BALANCE SHEET: ASSETS"})
+    if compact:
+        cash_ops = next((a.get("amount") for a in assets if a.get("key") == "cash_operating"), 0.0)
+        cash_parked = next((a.get("amount") for a in assets if a.get("key") == "cash_parked"), 0.0)
+        cash_total = safe_float(cash_ops) or 0.0
+        cash_total += safe_float(cash_parked) or 0.0
+        if _nonzero_for_display(cash_total):
+            rows.append(_row("Cash & cash equivalents", cash_total))
+    for item in assets:
+        if compact and item.get("key") in {"cash_operating", "cash_parked"}:
+            continue
+        if hide_zero and not _nonzero_for_display(item.get("amount")):
+            continue
+        rows.append(_row(str(item.get("label") or item.get("key")), item.get("amount")))
+    rows.append(_row(
+        "Total assets", pnl.get("total_assets"),
+        bold=True, kind="total", border_top=True,
+    ))
+
+    if include_liabilities:
+        if not compact:
+            rows.append({"span": "BALANCE SHEET: LIABILITIES"})
+        for item in liabilities:
+            if hide_zero and not _nonzero_for_display(item.get("amount")):
+                continue
+            rows.append(_row(str(item.get("label") or item.get("key")), item.get("amount")))
+        rows.append(_row(
+            "Total liabilities", pnl.get("total_liabilities"),
+            bold=True, kind="total", border_top=True,
+        ))
+
+    if not compact:
+        rows.append({"span": "NAV & EQUITY RECONCILIATION"})
+    rows.append(_row(
+        "NAV / net assets (assets - liabilities)",
+        pnl.get("net_assets", recon.get("ending_nav")),
+        bold=True, kind="total", border_top=True,
+    ))
+    rows.append(_row(
+        "Contributed capital", equity.get("contributed_capital", recon.get("opening_capital")),
+    ))
+    rows.append(_row(
+        "Retained earnings / cumulative P&L",
+        equity.get("retained_earnings", pnl.get("retained_earnings", recon.get("net_pnl"))),
+    ))
+    rows.append(_row(
+        "Total equity / NAV",
+        equity.get("total_equity", recon.get("ending_nav")),
+        bold=True, kind="total", border_top=True,
+    ))
+    rows.append(_row("Balance-sheet check (must equal 0)", pnl.get("balance_sheet_check")))
+    return rows
+
+
+def pnl_attribution_commentary(data: ReportData) -> str:
+    pnl = data.pnl_attribution if isinstance(data.pnl_attribution, dict) else {}
+    recon = pnl.get("reconciliation") or {}
+    equity = pnl.get("equity") or {}
+    ccy = data.base_currency
+    if not pnl.get("components"):
+        return "No P&L attribution was captured for this run."
+    net = fmt_money(pnl.get("net_pnl"), ccy, compact=True)
+    assets = fmt_money(pnl.get("total_assets"), ccy, compact=True)
+    liab = fmt_money(pnl.get("total_liabilities"), ccy, compact=True)
+    nav = fmt_money(pnl.get("net_assets", recon.get("ending_nav")), ccy, compact=True)
+    contrib = fmt_money(equity.get("contributed_capital", recon.get("opening_capital")), ccy, compact=True)
+    retained = fmt_money(
+        equity.get("retained_earnings", pnl.get("retained_earnings", recon.get("net_pnl"))),
+        ccy, compact=True,
+    )
+    total_equity = fmt_money(equity.get("total_equity", recon.get("ending_nav")), ccy, compact=True)
+    check = safe_float(pnl.get("balance_sheet_check")) or 0.0
+    return (
+        f"Net P&L of {net} sums the attribution lines above. Assets of {assets} less liabilities of "
+        f"{liab} equal NAV / net assets of {nav}; NAV is equity, so liabilities are already deducted "
+        f"from assets and do not reduce contributed capital again. Equity reconciles: contributed "
+        f"capital {contrib} + retained earnings {retained} = {total_equity} "
+        f"(balance-sheet check {fmt_money(check, ccy, compact=True)})."
+    )
+
+
+def rejection_reason_rows(data: ReportData, limit: int | None = 6) -> list[list[Any]]:
+    items = list((data.rejected_by_reason or {}).items())
+    total = sum(count for _key, count in items) or int(safe_float(data.activity.get("rejected")) or 0)
+    if limit is not None:
+        items = items[:limit]
+    rows: list[list[Any]] = []
+    for key, count in items:
+        rows.append([
+            label_for_rejection(key),
+            fmt_int(count),
+            fmt_pct(count / total, 1) if total else "—",
+        ])
+    return rows
+
+
+def rejected_order_rows(data: ReportData, limit: int = 5) -> list[list[Any]]:
+    rows: list[list[Any]] = []
+    for item in data.rejected[:limit]:
+        rows.append([
+            str(item.get("date") or "—"),
+            str(item.get("symbol") or "—"),
+            str(item.get("side") or "—"),
+            fmt_int(item.get("requested_quantity")),
+            label_for_rejection(str(item.get("reason") or "unknown")),
+        ])
+    return rows
 
 
 def holdings_rows(data: ReportData, limit: int = 15) -> list[list[Any]]:

@@ -50,6 +50,23 @@ def test_run_store_and_export_endpoints(client: TestClient, monkeypatch, tmp_pat
     monkeypatch.setattr(run_store, "RUNS_DB_PATH", tmp_path / "runs.sqlite")
     res, days = _make_result()
     payload = _serialize_result(res)
+    pnl = payload.model_dump()["pnl_attribution"]
+    assert pnl["components"]
+    assert sum(c["amount"] for c in pnl["components"]) == pytest.approx(pnl["net_pnl"], abs=0.01)
+    assert (
+        pnl["reconciliation"]["opening_capital"] + pnl["net_pnl"]
+        == pytest.approx(pnl["reconciliation"]["ending_nav"], abs=0.01)
+    )
+    assert pnl["reconciliation"]["difference"] == pytest.approx(0.0, abs=0.01)
+    assert any(c["key"] == "unrealized_gain" for c in pnl["components"])
+    assert any(item["key"] == "margin_loan" for item in pnl["liabilities"])
+    assert any(item["key"] == "securities_long" for item in pnl["assets"])
+    assert pnl["total_assets"] == pytest.approx(
+        pnl["total_liabilities"] + pnl["net_assets"], abs=0.01
+    )
+    assert pnl["net_assets"] == pytest.approx(pnl["reconciliation"]["ending_nav"], abs=0.01)
+    assert pnl["equity"]["total_equity"] == pytest.approx(pnl["net_assets"], abs=0.01)
+    assert pnl["balance_sheet_check"] == pytest.approx(0.0, abs=0.01)
     run_id = run_store.save_run(
         res, kind="backtest", name="Test Run", serialized=payload.model_dump(),
         request={"symbols": ["AAA"]}, settings=EngineSettings().model_dump(),
@@ -203,7 +220,11 @@ def test_pdf_report_template_selector_and_focused_sections(
                 "SIMULATED / HYPOTHETICAL PERFORMANCE", "Executive Summary", "Performance Review",
                 "Returns & Calendar Analysis", "Risk & Exposure Analytics",
                 "Portfolio Composition & Holdings", "Cash, Collateral & Financing Operations",
-                "Trading Activity, Costs & Operations", "Methodology and Accounting Assumptions",
+                "Trading Activity, Costs & Operations", "P&L attribution & NAV reconciliation",
+                "Net P&L / retained earnings (sum)", "Total assets", "Stocks & securities (long)",
+                "Total liabilities", "NAV / net assets (assets - liabilities)", "Total equity / NAV",
+                "Balance-sheet check (must equal 0)", "Rejected orders by reason",
+                "Sample rejected orders", "Methodology and Accounting Assumptions",
                 "Key Risks, Governance & Implementation", "Important Information", "Cash definitions.",
                 "Monthly portfolio returns",
             ],
@@ -212,6 +233,9 @@ def test_pdf_report_template_selector_and_focused_sections(
             "ic_pack", 4,
             [
                 "Executive Summary", "Performance Review & Returns", "Portfolio, Cash & Costs",
+                "P&L attribution & NAV reconciliation", "Net P&L (sum)",
+                "Total assets", "Total liabilities", "NAV / net assets",
+                "Total equity / NAV", "Balance-sheet check",
                 "Risks, Governance & Important Information", "Important Information",
                 "Methodology and Accounting Assumptions", "SIMULATED / HYPOTHETICAL PERFORMANCE",
             ],

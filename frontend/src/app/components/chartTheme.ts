@@ -69,8 +69,9 @@ export function resolveCssColor(
       }
       out += text.slice(cursor, start);
 
-      // Find the matching close paren for this var().
-      let parens = 0;
+      // Find the matching close paren for this var(). The scan starts just after the
+      // opening "var(", so seed the depth at 1 for that already-open parenthesis.
+      let parens = 1;
       let end = start + 4;
       for (; end < text.length; end++) {
         if (text[end] === "(") parens++;

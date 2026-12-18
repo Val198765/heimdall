@@ -8,6 +8,7 @@ import type {
   LedgerResponse,
 } from "@/lib/accounting";
 import { MultiSeriesChart, type NamedSeries } from "./MultiSeriesChart";
+import { PnlAttributionReport } from "./PnlAttributionReport";
 
 function fmtNum(v: number | null | undefined, digits = 2): string {
   if (v === null || v === undefined || Number.isNaN(v)) return "—";
@@ -23,6 +24,76 @@ function eventDetail(e: Record<string, unknown>): string {
     .filter((k) => e[k] !== undefined && e[k] !== null && e[k] !== "")
     .map((k) => `${k}: ${typeof e[k] === "number" ? fmtNum(e[k] as number, 4) : String(e[k])}`)
     .join(" · ");
+}
+
+const REJECTION_INFO: Record<string, { label: string; description: string }> = {
+  not_index_member: {
+    label: "Not in PIT index at execution",
+    description: "Symbol was not a point-in-time index constituent on the execution date.",
+  },
+  below_min_price: {
+    label: "Below minimum price",
+    description: "Price was below the configured minimum price threshold.",
+  },
+  below_min_adv_dollars: {
+    label: "Below minimum ADV",
+    description: "Trailing average daily dollar volume was below the minimum threshold.",
+  },
+  no_price: {
+    label: "No price on execution date",
+    description: "No usable closing price was available for the symbol on that date.",
+  },
+  no_bar_on_date: {
+    label: "No bar on execution date",
+    description: "No market-data bar existed for the symbol on that date.",
+  },
+  incomplete_bar: {
+    label: "Incomplete bar",
+    description: "Price or volume data was missing/invalid on the execution date.",
+  },
+  no_valid_price: {
+    label: "Invalid price",
+    description: "Price was missing or non-positive on the execution date.",
+  },
+  no_volume: {
+    label: "No volume",
+    description: "No traded volume was reported on the execution date.",
+  },
+  no_adv: {
+    label: "No ADV history",
+    description: "No trailing average-volume observations were available.",
+  },
+  below_volume_cap: {
+    label: "ADV cap below one unit",
+    description: "The participation-rate cap rounded below one share or contract.",
+  },
+  residual_expired: {
+    label: "Residual order expired",
+    description: "An unfilled residual order reached its expiry before completing.",
+  },
+  unknown_instrument: {
+    label: "Unknown instrument",
+    description: "Instrument metadata was unavailable for the symbol.",
+  },
+  continuous_futures_not_tradable: {
+    label: "Continuous futures alias",
+    description: "A continuous futures alias is signal-only and must resolve to a dated contract.",
+  },
+  invalid_contract_notional: {
+    label: "Invalid contract notional",
+    description: "Futures contract price or point value was invalid.",
+  },
+  missing_contract_bar: {
+    label: "Missing contract bar",
+    description: "No bar was available for the dated futures contract.",
+  },
+};
+
+function rejectionInfo(reason: string): { label: string; description: string } {
+  return REJECTION_INFO[reason] ?? {
+    label: reason.replaceAll("_", " "),
+    description: "Order could not be executed under the simulation rules.",
+  };
 }
 
 type Tab = "summary" | "holdings" | "events" | "ledger" | "trades";
@@ -135,10 +206,35 @@ export function AccountingResultPanel({ result }: { result: AccountingResult | n
     return series;
   }, [result]);
 
-  const rejectionCounts = useMemo(() => {
-    const out: Record<string, number> = {};
-    for (const r of result?.rejected ?? []) out[r.reason] = (out[r.reason] ?? 0) + 1;
-    return out;
+  const rejectionSummary = useMemo(() => {
+    const rejected = result?.rejected ?? [];
+    const summaryRaw = result?.summary.rejected_by_reason;
+    const hasFullCounts = Boolean(summaryRaw && Object.keys(summaryRaw).length > 0);
+    const counts: Record<string, number> = {};
+    if (hasFullCounts && summaryRaw) {
+      for (const [reason, count] of Object.entries(summaryRaw)) counts[reason] = Number(count ?? 0);
+    } else {
+      for (const r of rejected) counts[r.reason] = (counts[r.reason] ?? 0) + 1;
+    }
+    const entries = Object.entries(counts).sort((a, b) => b[1] - a[1]);
+    const total = Number(result?.summary.rejected ?? rejected.length);
+    const sampleSeen = new Set<string>();
+    const samples: AccountingResult["rejected"] = [];
+    for (const r of rejected) {
+      const key = `${r.reason}::${r.symbol}`;
+      if (sampleSeen.has(key)) continue;
+      sampleSeen.add(key);
+      samples.push(r);
+      if (samples.length >= 8) break;
+    }
+    return {
+      entries,
+      counts,
+      total,
+      hasFullCounts,
+      sampled: total > rejected.length,
+      samples,
+    };
   }, [result]);
 
   if (!result) return null;
@@ -450,55 +546,118 @@ export function AccountingResultPanel({ result }: { result: AccountingResult | n
             </section>
           )}
 
-          <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
-            <section className="panel p-3">
-              <div className="panel-label mb-2">Costs &amp; P&amp;L Attribution</div>
-              <table className="tabular w-full text-[11.5px]">
-                <tbody>
-                  {Object.entries(result.cost_totals).map(([k, v]) => (
-                    <tr key={k} style={{ borderBottom: "1px solid var(--border)" }}>
-                      <td className="py-1">{k.replaceAll("_", " ")}</td>
-                      <td className="py-1 text-right">{fmtNum(v)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-              <div className="panel-label mb-1 mt-3">Rejections by Reason</div>
-              {Object.keys(rejectionCounts).length === 0 ? (
-                <div className="text-[11.5px]" style={{ color: "var(--text-muted)" }}>None</div>
-              ) : (
-                <div className="flex flex-wrap gap-2 text-[11.5px]">
-                  {Object.entries(rejectionCounts).map(([reason, count]) => (
-                    <span key={reason} className="rounded px-2 py-0.5" style={{ background: "var(--panel-raised)" }}>
-                      {reason}: {count}
-                    </span>
-                  ))}
-                </div>
-              )}
-            </section>
+          <section className="panel p-3">
+            <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+              <span className="panel-label">P&amp;L Attribution &amp; Balance-Sheet Reconciliation</span>
+              <span className="text-[10.5px]" style={{ color: "var(--text-muted)" }}>
+                Complete income, marking, expense, asset, liability and equity mini-report — components sum to net P&amp;L; assets − liabilities = NAV
+              </span>
+            </div>
+            <PnlAttributionReport result={result} />
+          </section>
 
-            <section className="panel p-3">
-              <div className="panel-label mb-2">Trial Balance (final)</div>
-              <div className="max-h-64 overflow-y-auto">
-                <table className="tabular w-full text-[11.5px]">
-                  <thead>
-                    <tr style={{ color: "var(--text-muted)" }}>
-                      <th className="text-left">Account</th><th className="text-right">Debit</th><th className="text-right">Credit</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {(result.trial_balance.rows ?? []).map((r) => (
-                      <tr key={r.account} style={{ borderBottom: "1px solid var(--border)" }}>
-                        <td className="py-0.5">{r.account}</td>
-                        <td className="py-0.5 text-right">{r.debit ? r.debit.toFixed(2) : ""}</td>
-                        <td className="py-0.5 text-right">{r.credit ? r.credit.toFixed(2) : ""}</td>
+          <section className="panel p-3">
+            <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+              <span className="panel-label">Rejections &amp; Execution Exceptions</span>
+              <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                Total rejected orders: <b style={{ color: "var(--text-primary)" }}>{fmtNum(rejectionSummary.total, 0)}</b>
+                {rejectionSummary.sampled
+                  ? ` · ${rejectionSummary.hasFullCounts ? "reason counts cover the full run; details show stored samples" : `counts/details based on the stored ${result.rejected.length}-order sample`}`
+                  : ""}
+              </span>
+            </div>
+            {rejectionSummary.entries.length === 0 ? (
+              <div className="text-[11.5px]" style={{ color: "var(--text-muted)" }}>No rejected orders were recorded in this run.</div>
+            ) : (
+              <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(300px,0.9fr)_minmax(0,1.4fr)]">
+                <div>
+                  <div className="panel-label mb-1">By reason</div>
+                  <table className="tabular w-full text-[11.5px]">
+                    <thead>
+                      <tr style={{ color: "var(--text-muted)" }}>
+                        <th className="pb-1 text-left font-normal">Reason</th>
+                        <th className="pb-1 text-right font-normal">Orders</th>
+                        <th className="pb-1 text-right font-normal">Share</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody>
+                      {rejectionSummary.entries.map(([reason, count]) => {
+                        const info = rejectionInfo(reason);
+                        const share = rejectionSummary.total > 0 ? count / rejectionSummary.total : null;
+                        return (
+                          <tr key={reason} style={{ borderTop: "1px solid var(--border)" }}>
+                            <td className="py-1 pr-2" title={info.description}>
+                              <div>{info.label}</div>
+                              <div className="text-[10px] leading-snug" style={{ color: "var(--text-muted)" }}>{info.description}</div>
+                            </td>
+                            <td className="py-1 text-right align-top">{fmtNum(count, 0)}</td>
+                            <td className="py-1 text-right align-top" style={{ color: "var(--text-muted)" }}>{fmtPct(share, 1)}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+                <div>
+                  <div className="mb-1 flex items-baseline justify-between gap-2">
+                    <span className="panel-label">Rejected order samples</span>
+                    <span className="text-[10.5px]" style={{ color: "var(--text-muted)" }}>
+                      One representative sample per symbol + reason
+                    </span>
+                  </div>
+                  <div className="max-h-72 overflow-auto rounded border" style={{ borderColor: "var(--border)" }}>
+                    <table className="tabular w-full text-[11.5px]">
+                      <thead style={{ position: "sticky", top: 0, background: "var(--panel)" }}>
+                        <tr style={{ color: "var(--text-muted)" }}>
+                          <th className="px-2 py-1 text-left font-normal">Date</th>
+                          <th className="px-2 py-1 text-left font-normal">Symbol</th>
+                          <th className="px-2 py-1 text-left font-normal">Side</th>
+                          <th className="px-2 py-1 text-right font-normal">Requested qty</th>
+                          <th className="px-2 py-1 text-right font-normal">Target wt</th>
+                          <th className="px-2 py-1 text-left font-normal">Reason</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {rejectionSummary.samples.map((r, idx) => {
+                          const info = rejectionInfo(r.reason);
+                          return (
+                            <tr key={`${r.date ?? "na"}-${r.symbol}-${r.reason}-${idx}`} style={{ borderTop: "1px solid var(--border)" }}>
+                              <td className="px-2 py-0.5 whitespace-nowrap">{r.date ?? "—"}</td>
+                              <td className="px-2 py-0.5">{r.symbol}</td>
+                              <td className="px-2 py-0.5">{r.side}</td>
+                              <td className="px-2 py-0.5 text-right">{fmtNum(r.requested_quantity, 0)}</td>
+                              <td className="px-2 py-0.5 text-right">{fmtPct(r.target_weight, 2)}</td>
+                              <td className="px-2 py-0.5" title={info.description}>
+                                {info.label}
+                                <span className="ml-1 text-[10px]" style={{ color: "var(--text-muted)" }}>({r.reason})</span>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
               </div>
-            </section>
-          </div>
+            )}
+            {capacityDiag && (
+              ((capacityDiag.orders_capped ?? 0) > 0 ||
+                (capacityDiag.residual_orders_expired ?? 0) > 0 ||
+                (capacityDiag.below_min_adv_rejections ?? 0) > 0) && (
+                <div className="mt-2 flex flex-wrap gap-2 text-[11px]">
+                  <span className="rounded px-2 py-0.5" style={{ background: "var(--panel-raised)" }}>
+                    ADV-capped orders: {capacityDiag.orders_capped ?? 0}
+                  </span>
+                  <span className="rounded px-2 py-0.5" style={{ background: "var(--panel-raised)" }}>
+                    Residuals expired: {capacityDiag.residual_orders_expired ?? 0}
+                  </span>
+                  <span className="rounded px-2 py-0.5" style={{ background: "var(--panel-raised)" }}>
+                    Min-ADV rejections: {capacityDiag.below_min_adv_rejections ?? 0}
+                  </span>
+                </div>
+              )
+            )}
+          </section>
         </div>
       )}
 

@@ -25,6 +25,24 @@ COST_LABELS = {
     "mer": "Management expense ratio (MER)",
 }
 
+REJECTION_LABELS = {
+    "not_index_member": "Not in PIT index on execution date",
+    "below_min_price": "Price below minimum threshold",
+    "below_min_adv_dollars": "Trailing ADV below minimum dollars",
+    "no_price": "No price available on execution date",
+    "no_bar_on_date": "No price bar on execution date",
+    "incomplete_bar": "Incomplete price / volume bar",
+    "no_valid_price": "Invalid or non-positive price",
+    "no_volume": "No volume on execution date",
+    "no_adv": "No trailing ADV observations",
+    "below_volume_cap": "ADV cap below one tradable share / contract",
+    "residual_expired": "Residual order expired before completion",
+    "unknown_instrument": "Instrument metadata unavailable",
+    "continuous_futures_not_tradable": "Continuous futures alias is signal-only",
+    "invalid_contract_notional": "Invalid futures contract notional",
+    "missing_contract_bar": "Missing futures contract bar",
+}
+
 EVENT_LABELS = {
     "dividend": "Dividends",
     "short_dividend_paid": "Short dividends paid",
@@ -181,3 +199,7 @@ def label_for_cost(key: str) -> str:
 
 def label_for_event(key: str) -> str:
     return EVENT_LABELS.get(str(key), str(key).replace("_", " ").capitalize())
+
+
+def label_for_rejection(key: str) -> str:
+    return REJECTION_LABELS.get(str(key), str(key).replace("_", " ").capitalize())

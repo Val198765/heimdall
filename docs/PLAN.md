@@ -1,7 +1,7 @@
 # Heimdall — Living Build Plan & Status
 
-**Last updated:** 2026-12-17 (warmup effective-start fix, low-vol capacity diagnostics, dark-mode chart theming)
-**Current commit:** `bcfe04d` on `dev` (PDF engine overhaul pushed); warmup/capacity + dark-mode chart fixes are in the working tree pending explicit user approval to commit/push
+**Last updated:** 2026-12-17 (chart theme resolver fix, complete P&L attribution mini-report, split hardening)
+**Current commit:** `3dd8d3d` on `dev`; chart/P&L/split fixes are in the working tree pending explicit user approval to commit/push
 **Purpose:** this is the single, frequently updated operating plan. Update the status snapshot,
 work queue and changelog here whenever a session ships, uncovers or re-prioritises work.
 `ROADMAP.md` is the historical archive; `FUTURE_IDEAS.md` / `ENGINE_ISSUES.md` hold deeper notes.
@@ -25,7 +25,7 @@ work queue and changelog here whenever a session ships, uncovers or re-prioritis
 | Strategies runtime sandbox | ✅ Fixed / ⚠️ bounded | guarded NumPy/Pandas internal imports; empty weights = 100% cash allowed; strategy timeout exists, no hard process kill for a hung call |
 | MCP / AI assistant | ✅ Accounting tools added | 6 read-only MCP tools now cover run accounting backtest, latest run, holdings, ledger, events and fact-sheet export; legacy research tools still exist for the old fast engine |
 | Scheduled EOD NAV snapshot | ✅ Shipped | `core/nav_snapshot.py` daemon thread captures a final weekday snapshot at 21:05 UTC (configurable via `HEIMDALL_NAV_SNAPSHOT_*`); dedupes per UTC day, safe under tests / broker errors |
-| Backend verification | ✅ 696 tests pass | `backend/.venv/Scripts/python.exe -m pytest -q`; ruff clean |
+| Backend verification | ✅ 704 tests pass | `backend/.venv/Scripts/python.exe -m pytest -q`; ruff clean |
 | Frontend verification | ✅ Clean | `npx tsc --noEmit`, `npm run lint`, `npm run build` |
 
 ### Startup after a reboot
@@ -93,6 +93,14 @@ cd frontend && npx tsc --noEmit -p tsconfig.json && npm run lint && npm run buil
   price/total-return series and current fundamentals — **no daily index constituent weights**.
   Index-level benchmark comparison is implemented; weighted index attribution needs another data
   source.
+- Current working tree (pending commit approval) — **Dark-mode canvas colour fix, complete P&L/balance-sheet reconciliation mini-report, rejection insights, split hardening**
+  - Fixed the `resolveCssColor()` var() paren-depth bug in `chartTheme.ts` that returned raw `var(--series-1)` to lightweight-charts; verified in headless Chrome that canvas line pixels now resolve to the theme blue (`rgb(57,135,229)`) instead of black.
+  - Added `accounting/attribution.py` (`build_pnl_attribution_from_ledger` / `_from_serialized`) and exposed `pnl_attribution` in the accounting API/latest-run enrichment/MCP. It lists all income, realized/unrealized/FX/futures MTM, expense/commission/financing/MER/borrow/short-dividend components, income/expense subtotals, net P&L total; **total assets** (cash operating/parked, restricted collateral, long securities, futures margin, other); liabilities (margin loan, short borrow payable, short securities obligation); **NAV / net assets = total assets - liabilities**; equity reconciliation (contributed capital + retained earnings = total equity/NAV) and a balance-sheet check (assets - liabilities - equity). This makes clear NAV is net assets/equity and liabilities are already deducted, not a loss of contributed capital.
+  - Replaced the UI “Costs & P&L Attribution” raw-key table and PDF “Cost and P&L breakdown” with complete mini-report tables (Board page 7, IC pack page 3) plus reconciliation commentary; UI includes a client fallback for older stored runs. Summary-tab raw “Trial Balance (final)” panel was removed as redundant (ledger still available in the Ledger tab and Trial Balance Excel sheet).
+  - Reworked rejections: simulator summary now records full `rejected_by_reason`; PDF shows friendly reason labels, counts, share and sample rejected-order details instead of raw keys like `not_index_member: 1`; UI has a full-width “Rejections & Execution Exceptions” panel with reason descriptions, share, representative samples, and ADV-capped/residual/min-ADV counters.
+  - Hardened split handling: simulator accepts `split_ratio` as a fallback factor, normalizes invalid factors, scales pending residual-order quantities on the ex-date (not just held positions), and tests cover 2-for-1 split/residual orders/short quantities + `split_ratio` alias.
+  - Verification: backend 704 tests pass; ruff clean; frontend tsc/lint/build clean; Docker backend/frontend rebuilt, latest run PDF exports HTTP 200 for all three templates; ledger identity/reconciliation green.
+
 - Current working tree (pending commit approval) — **Warmup start resolution + capacity diagnostics + dark-mode chart colours**
   - Added `core/warmup.py`; accounting single-strategy and portfolio/optimize paths (plus `run_strategy_code`)
     fetch warmup history before the requested start and, when the source lacks pre-start coverage, move the

@@ -95,7 +95,8 @@ exposing a local HTTP API on `localhost:38889/api/v1/`.
   `backend/data/accounting_runs.sqlite` (`run_store.py`): app-owned trades, daily holdings/cash,
   events, ledger entries/postings, valuation snapshots and metrics — never raw vendor history.
   The UI/API browses those runs (daily holdings, events, paginated ledger, trades) and exports
-  CSV zip / Excel workbook / PDF fact sheet.
+  CSV zip / Excel workbook / PDF reports (full Board review, 4-page IC pack, 1-page fact sheet;
+  selectable via `template=board_review|ic_pack|fact_sheet`).
 
 ## Execution model (`execution.py`)
 

@@ -179,3 +179,69 @@ def test_holdings_exposes_per_short_cash_subaccounts(client: TestClient, monkeyp
     assert usd["total_cash"] == pytest.approx(
         usd["operating_cash"] + usd["parked_cash"] + usd["restricted_cash"]
     )
+
+
+def test_pdf_report_template_selector_and_focused_sections(
+    client: TestClient, monkeypatch, tmp_path
+):
+    import io
+
+    from pypdf import PdfReader
+
+    monkeypatch.setattr(run_store, "RUNS_DB_PATH", tmp_path / "runs.sqlite")
+    res, _days = _make_result()
+    payload = _serialize_result(res)
+    run_id = run_store.save_run(
+        res, kind="backtest", name="Template Run", serialized=payload.model_dump(),
+        request={"symbols": ["AAA"]}, settings=EngineSettings().model_dump(),
+    )
+
+    cases = [
+        (
+            "board_review", 10,
+            [
+                "SIMULATED / HYPOTHETICAL PERFORMANCE", "Executive Summary", "Performance Review",
+                "Returns & Calendar Analysis", "Risk & Exposure Analytics",
+                "Portfolio Composition & Holdings", "Cash, Collateral & Financing Operations",
+                "Trading Activity, Costs & Operations", "Methodology and Accounting Assumptions",
+                "Key Risks, Governance & Implementation", "Important Information", "Cash definitions.",
+                "Monthly portfolio returns",
+            ],
+        ),
+        (
+            "ic_pack", 4,
+            [
+                "Executive Summary", "Performance Review & Returns", "Portfolio, Cash & Costs",
+                "Risks, Governance & Important Information", "Important Information",
+                "Methodology and Accounting Assumptions", "SIMULATED / HYPOTHETICAL PERFORMANCE",
+            ],
+        ),
+        (
+            "fact_sheet", 1,
+            [
+                "STRATEGY FACT SHEET", "Performance (%)", "Monthly portfolio returns (%)",
+                "Key facts", "Important Information", "SIMULATED / HYPOTHETICAL PERFORMANCE",
+            ],
+        ),
+    ]
+    for template, expected_pages, required_text in cases:
+        resp = client.get(
+            f"/api/accounting/runs/{run_id}/export",
+            params={"format": "pdf", "template": template},
+        )
+        assert resp.status_code == 200, (template, resp.text[:300])
+        assert resp.headers["content-type"] == "application/pdf"
+        assert resp.content[:5] == b"%PDF-"
+        reader = PdfReader(io.BytesIO(resp.content))
+        assert len(reader.pages) == expected_pages, template
+        text = " ".join(
+            " ".join((page.extract_text() or "").split()) for page in reader.pages
+        )
+        for needle in required_text:
+            assert needle in text, (template, needle)
+
+    bad = client.get(
+        f"/api/accounting/runs/{run_id}/export",
+        params={"format": "pdf", "template": "not-a-template"},
+    )
+    assert bad.status_code == 422

@@ -1,7 +1,7 @@
 # Heimdall — Living Build Plan & Status
 
-**Last updated:** 2026-12-17 (accounting subaccounts, 2% cash floor/leverage, performance and Docker verification)
-**Current commit:** `6b04293` on `dev` (latest pushed); current accounting/perf increment is in the working tree pending explicit user approval to commit/push
+**Last updated:** 2026-12-17 (PDF report generator overhaul: clean hybrid design, focused pages, template selector)
+**Current commit:** `7fa1c48` on `dev` (latest pushed); PDF redesign is in the working tree pending explicit user approval to commit/push
 **Purpose:** this is the single, frequently updated operating plan. Update the status snapshot,
 work queue and changelog here whenever a session ships, uncovers or re-prioritises work.
 `ROADMAP.md` is the historical archive; `FUTURE_IDEAS.md` / `ENGINE_ISSUES.md` hold deeper notes.
@@ -18,7 +18,7 @@ work queue and changelog here whenever a session ships, uncovers or re-prioritis
 | Accounting engine | ✅ Authoritative | double-entry ledger, whole shares / integer futures, auction fills, ADV caps, FX/margin, per-short collateral subaccounts + 102% collateral, per-contract futures margin subaccounts + old→new roll transfers + excess-margin VM draw, borrow fees/dividends, cash parking, 2% independent free-cash floor backed by revolver/margin borrow, leverage >1x up to max_gross_leverage, futures rolls, events |
 | Strategy Console | ✅ Shipped | minimal code/universe/dates, saved strategy library (11 seeded examples), no run-history UI; defaults to point-in-time index universe + index benchmark (fixed tickers marked advanced); full ex-post stats table (Sharpe/Sortino/Calmar/Omega/drawdown/ulcer/VaR/CVaR/skew/kurtosis/etc.) + expanded benchmark comparison; result tabs Summary / Daily Holdings / Events / Ledger / Trades |
 | Portfolio Builder / Risk & Optimization | ✅ Shipped | ledger-backed sleeves, optimization and re-simulation; same cash/short/futures settings |
-| Exports | ✅ Shipped | CSV zip, direct-xlsxwriter Excel workbook (fast), institutional 9-page PDF strategy review / board report (benchmark, monthly returns, charts, composition, cash/collateral operations, costs, methodology, risks, disclosures, simulated disclaimer) |
+| Exports | ✅ Shipped | CSV zip, direct-xlsxwriter Excel workbook (fast), modular PDF report engine (`pdf_report/`): full 10-page Board / IC review, 4-page IC pack and 1-page dense Investor/LP fact sheet; template selector in API/UI/MCP; clean navy/cool-blue/orange design + dense tables/heatmaps; page 1 Executive Summary and a clear goal on every subsequent page |
 | Index benchmark comparison | ✅ Shipped | `universe_index` runs attach Norgate index level series (e.g. `$SPTSX60TR.ca`) + ex-post IR/TE/alpha/beta/capture metrics; shown in UI and PDF |
 | Live paper trading | ✅ Core shipped / ⚠️ verify orders | unified accounting signal path, Settings/overrides, shorts, futures multipliers, MKT for futures/FX, symbol normalisation (`.ca`, share classes, dated futures), TSE routing; **no paper orders submitted yet** (previews only); read-only `GET /api/live/reconciliation` compares broker account/open orders with blotter |
 | Cash clarity | ✅ Shipped | API/UI/report define unrestricted Operating, per-short Restricted collateral, Parked (swept), per-contract Futures margin, Free/available, Total cash, Base value, plus per-subaccount ledger detail (`cash_subaccounts`) |
@@ -93,6 +93,27 @@ cd frontend && npx tsc --noEmit -p tsconfig.json && npm run lint && npm run buil
   price/total-return series and current fundamentals — **no daily index constituent weights**.
   Index-level benchmark comparison is implemented; weighted index attribution needs another data
   source.
+- Current working tree (pending commit approval) — **PDF report generator overhaul**
+  - Replaced the monolithic `reporting.py` PDF function with a modular ReportLab engine under
+    `backend/app/accounting/pdf_report/` (`data`, `theme`, `components`, `charts`, `helpers`,
+    `content`, `pages_board`, `pages_ic`, `pages_factsheet`, `render`).
+  - Chosen visual direction: clean airy white-space with subtle washes and restrained cards
+    (navy `#0B2A4A` / cool blue `#1C5D8C` / orange `#EF7F36`, serif display + sans body), combined
+    with dense native tables, monthly heatmaps, KPI strips and exposure modules (Option 2 clean +
+    Option 4 data density).
+  - Templates: `board_review` full 10-page Board/IC review (default), `ic_pack` 4-page IC pack,
+    `fact_sheet` 1-page dense Investor/LP fact sheet; selectable via
+    `GET /api/accounting/runs/{run_id}/export?format=pdf&template=...`, MCP
+    `export_accounting_fact_sheet(format="pdf", template=...)` and the result-panel links.
+  - Page 1 is always the Executive Summary dashboard; pages 2–10 each own a focused topic with an
+    explicit goal lede (Performance Review, Returns & Calendar Analysis, Risk & Exposure,
+    Portfolio Composition & Holdings, Cash/Collateral & Financing Operations, Trading Activity/Costs
+    & Operations, Methodology & Accounting Assumptions, Key Risks/Governance & Implementation,
+    Important Information).
+  - Design catalogue/mockups retained in `docs/PDF_DESIGN_CATALOGUE.md`, `docs/PDF_REDESIGN_PLAN.md`
+    and `docs/pdf_design/`; tests cover page counts and required section headings for all templates.
+  - Backend suite 697 tests passing; ruff clean; frontend tsc/lint/build clean.
+
 - Current working tree (pending commit approval) — **Accounting subaccounts, independent cash floor/leverage, performance**
   - Per-short collateral moved into ledger subaccounts `asset:short_collateral:<SYMBOL>` (daily mark-to-market, auto-funding, cover release, FX translation).
   - Per-contract futures margin subaccounts `asset:futures_margin:<SYMBOL>` with explicit old→new `futures_margin_transfer` on roll; excess margin above maintenance is drawn for negative variation margin (`futures_margin_vm_draw`) before cash/parked/revolver; maintenance breach restores initial margin; margin earns no interest.

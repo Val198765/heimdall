@@ -188,8 +188,29 @@ export function AccountingResultPanel({ result }: { result: AccountingResult | n
               <a className="rounded px-2 py-1" style={{ background: "var(--panel-raised)", color: "var(--series-1)" }} href={`${API_BASE}/accounting/runs/${runId}/export?format=excel`}>
                 Excel
               </a>
-              <a className="rounded px-2 py-1" style={{ background: "var(--panel-raised)", color: "var(--series-1)" }} href={`${API_BASE}/accounting/runs/${runId}/export?format=pdf`}>
-                PDF fact sheet
+              <a
+                className="rounded px-2 py-1"
+                style={{ background: "var(--panel-raised)", color: "var(--series-1)" }}
+                href={`${API_BASE}/accounting/runs/${runId}/export?format=pdf&template=board_review`}
+                title="Full multi-page Board / Investment Committee review"
+              >
+                PDF Board Review
+              </a>
+              <a
+                className="rounded px-2 py-1"
+                style={{ background: "var(--panel-raised)", color: "var(--series-1)" }}
+                href={`${API_BASE}/accounting/runs/${runId}/export?format=pdf&template=ic_pack`}
+                title="Four-page Investment Committee pack"
+              >
+                PDF IC Pack
+              </a>
+              <a
+                className="rounded px-2 py-1"
+                style={{ background: "var(--panel-raised)", color: "var(--series-1)" }}
+                href={`${API_BASE}/accounting/runs/${runId}/export?format=pdf&template=fact_sheet`}
+                title="One-page dense Investor / LP fact sheet"
+              >
+                PDF Fact Sheet
               </a>
             </>
           )}

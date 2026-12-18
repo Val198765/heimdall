@@ -638,10 +638,11 @@ def get_accounting_events() -> dict:
     return {"run_id": run_id, "events": run_store.get_events(run_id)}
 
 
-def export_accounting_fact_sheet(format: str = "pdf") -> dict:
-    """Export the latest accounting run as a base64 payload: `pdf` (fact sheet), `csv`
-    (zipped CSV bundle), or `excel` (xlsx workbook). Returns `{base64, media_type,
-    filename}`."""
+def export_accounting_fact_sheet(format: str = "pdf", template: str = "board_review") -> dict:
+    """Export the latest accounting run as a base64 payload: `pdf` (board review, IC pack or
+    one-page fact sheet), `csv` (zipped CSV bundle), or `excel` (xlsx workbook). For PDF,
+    `template` is `board_review` (default), `ic_pack` or `fact_sheet`. Returns
+    `{base64, media_type, filename}`."""
     fmt = (format or "pdf").lower()
     if fmt not in ("pdf", "csv", "excel"):
         return {"error": "`format` must be one of: pdf, csv, excel."}
@@ -660,9 +661,16 @@ def export_accounting_fact_sheet(format: str = "pdf") -> dict:
             )
             filename = f"heimdall_{run_id}.xlsx"
         else:
-            content = accounting_reporting.export_pdf_factsheet(run_id)
+            pdf_template = (template or "board_review").lower()
+            if pdf_template not in ("board_review", "ic_pack", "fact_sheet"):
+                return {"error": "`template` must be one of: board_review, ic_pack, fact_sheet."}
+            content = accounting_reporting.export_pdf(run_id, template=pdf_template)
             media_type = "application/pdf"
-            filename = f"heimdall_{run_id}_factsheet.pdf"
+            filename = (
+                f"heimdall_{run_id}_ic_pack.pdf"
+                if pdf_template == "ic_pack"
+                else f"heimdall_{run_id}_factsheet.pdf"
+            )
     except KeyError as exc:
         return {"error": str(exc)}
     except Exception as exc:  # noqa: BLE001 - export failures should answer cleanly

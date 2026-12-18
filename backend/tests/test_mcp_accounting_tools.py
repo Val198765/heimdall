@@ -240,6 +240,24 @@ def test_run_accounting_backtest_and_latest_run_reads(accounting_env, mcp):
     assert pdf["filename"] == f"heimdall_{run_id}_factsheet.pdf"
     assert base64.b64decode(pdf["base64"])[:5] == b"%PDF-"
 
+    pdf_fact = _call(
+        mcp, "export_accounting_fact_sheet", {"format": "pdf", "template": "fact_sheet"}
+    )
+    assert pdf_fact["media_type"] == "application/pdf"
+    assert pdf_fact["filename"] == f"heimdall_{run_id}_factsheet.pdf"
+    assert base64.b64decode(pdf_fact["base64"])[:5] == b"%PDF-"
+
+    pdf_ic = _call(
+        mcp, "export_accounting_fact_sheet", {"format": "pdf", "template": "ic_pack"}
+    )
+    assert pdf_ic["filename"] == f"heimdall_{run_id}_ic_pack.pdf"
+    assert base64.b64decode(pdf_ic["base64"])[:5] == b"%PDF-"
+
+    bad_template = _call(
+        mcp, "export_accounting_fact_sheet", {"format": "pdf", "template": "unknown"}
+    )
+    assert "template" in bad_template["error"].lower()
+
     csv_export = _call(mcp, "export_accounting_fact_sheet", {"format": "csv"})
     assert csv_export["media_type"] == "application/zip"
     assert csv_export["filename"] == f"heimdall_{run_id}.zip"

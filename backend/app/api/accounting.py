@@ -445,7 +445,12 @@ def get_run_trades(run_id: str) -> dict:
 
 
 @router.get("/runs/{run_id}/export")
-def export_run(run_id: str, format: str = Query("csv", pattern="^(csv|excel|pdf)$")) -> Response:
+def export_run(
+    run_id: str,
+    format: str = Query("csv", pattern="^(csv|excel|pdf)$"),
+    template: str = Query("board_review", pattern="^(board_review|ic_pack|fact_sheet)$"),
+) -> Response:
+    """Export latest-run artifacts; PDF templates: board_review (default), ic_pack, fact_sheet."""
     if run_store.get_run(run_id) is None:
         raise HTTPException(status_code=404, detail=f"unknown run {run_id!r}")
     try:
@@ -459,12 +464,14 @@ def export_run(run_id: str, format: str = Query("csv", pattern="^(csv|excel|pdf)
             return Response(content=data, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", headers={
                 "Content-Disposition": f'attachment; filename="heimdall_{run_id}.xlsx"'
             })
-        data = run_reporting.export_pdf_factsheet(run_id)
+        data = run_reporting.export_pdf(run_id, template=template)
         return Response(content=data, media_type="application/pdf", headers={
-            "Content-Disposition": f'attachment; filename="heimdall_{run_id}_factsheet.pdf"'
+            "Content-Disposition": f'attachment; filename="heimdall_{run_id}_{template}.pdf"'
         })
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=safe_error_message(exc, "export_run")) from exc
 

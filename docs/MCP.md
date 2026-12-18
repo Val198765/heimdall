@@ -118,7 +118,7 @@ With no token set, only stdio is available. The token lives in `backend/.env` on
 | `get_accounting_holdings` | Latest run's daily holdings, cash (operating/parked/restricted/free) and margin snapshot, optionally for a specific `date` |
 | `get_accounting_ledger` | Latest run's double-entry ledger, paginated and filterable by date range and account prefix |
 | `get_accounting_events` | Latest run's corporate-action/trade event timeline |
-| `export_accounting_fact_sheet` | Latest run export as base64 `{base64, media_type, filename}`: `pdf` fact sheet, `csv` zipped CSV bundle, or `excel` workbook |
+| `export_accounting_fact_sheet` | Latest run export as base64 `{base64, media_type, filename}`: `pdf` with `template=board_review` (default, 10-page Board review) / `ic_pack` (4 pages) / `fact_sheet` (1 page), `csv` zipped CSV bundle, or `excel` workbook |
 
 These accounting tools are read-only / compute-only — they never place or stage orders. Only
 the latest accounting run is retained (`backend/data/accounting_runs.sqlite`); re-run

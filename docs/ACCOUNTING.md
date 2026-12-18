@@ -197,9 +197,12 @@ switch alongside `allow_margin`.
   in-memory Norgate live source and the ledger simulator. Request accepts fixed `symbols` or
   `universe_index`, dates, base currency/capital, execution/filter/cap parameters, FX symbol
   overrides, policy-rate symbol mapping, short/cash-parking settings and futures roll config
-  (`futures_contract_offset`, `futures_roll_days_before_expiry`). Response returns NAV/returns
-  series, fills, rejections with reasons, events, exposure, cash by currency, trial balance,
-  accounting identity, diagnostics and a persisted `run_id`.
+  (`futures_contract_offset`, `futures_roll_days_before_expiry`). Warmup history is fetched
+  before `start`; when the source lacks that history the effective start is moved forward so
+  trading begins as soon as warmup is available (`diagnostics.warmup`). Response returns
+  NAV/returns series, fills, rejections with reasons, events, exposure, cash by currency, trial
+  balance, accounting identity, diagnostics, execution-capacity diagnostics and a persisted
+  `run_id`.
 - `POST /api/accounting/{backtest,portfolio,optimize}/start` — background job variants
   returning `{job_id}`; `GET /api/accounting/jobs/{job_id}` reports progress and the final
   result (including `run_id`).

@@ -280,14 +280,23 @@ def _start_accounting_job(work) -> dict:
     return {"job_id": job.id}
 
 
-def _run_name(request, default_kind: str) -> str:
+def _run_name(request, default_kind: str, result=None) -> str:
     name = getattr(request, "name", None)
     if name:
         return str(name)
+    start = getattr(request, "start", None)
+    end = getattr(request, "end", None)
+    nav = getattr(result, "nav", None)
+    if nav is not None and len(nav):
+        try:
+            start = nav.index[0].date()
+            end = nav.index[-1].date()
+        except Exception:  # noqa: BLE001 - fall back to request dates
+            pass
     universe = getattr(request, "universe_index", None) or ", ".join(getattr(request, "symbols", None) or [])
     if universe:
-        return f"{universe} ({request.start}..{request.end})"
-    return f"{default_kind} ({request.start}..{request.end})"
+        return f"{universe} ({start}..{end})"
+    return f"{default_kind} ({start}..{end})"
 
 
 def _finalize_run(result, *, kind: str, request, request_dict: dict) -> AccountingBacktestResponse:
@@ -297,7 +306,7 @@ def _finalize_run(result, *, kind: str, request, request_dict: dict) -> Accounti
             payload.run_id = run_store.save_run(
                 result,
                 kind=kind,
-                name=_run_name(request, kind),
+                name=_run_name(request, kind, result),
                 serialized=payload.model_dump(),
                 request=request_dict,
                 settings=load_settings().model_dump(),

@@ -63,15 +63,15 @@ export function FrontierChart({
       })}
       <text x={PAD.left} y={HEIGHT - 4} fontSize={9} fill="var(--text-muted)">Volatility (annualized) →</text>
 
-      <path d={pathD} fill="none" stroke="#3987e5" strokeWidth={2} strokeLinecap="round" />
+      <path d={pathD} fill="none" stroke="var(--series-1)" strokeWidth={2} strokeLinecap="round" />
       {sorted.map((p) => (
         <circle
           key={p.risk_aversion}
           cx={sx(p.volatility_annualized)}
           cy={sy(p.expected_return_annualized)}
           r={4}
-          fill="#3987e5"
-          stroke="#1a1a19"
+          fill="var(--series-1)"
+          stroke="var(--panel)"
           strokeWidth={2}
         />
       ))}
@@ -80,8 +80,8 @@ export function FrontierChart({
           cx={sx(selected.volatility_annualized)}
           cy={sy(selected.expected_return_annualized)}
           r={6}
-          fill="#d95926"
-          stroke="#1a1a19"
+          fill="var(--series-2)"
+          stroke="var(--panel)"
           strokeWidth={2}
         />
       )}

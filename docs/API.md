@@ -390,7 +390,7 @@ accounting model, Norgate live-fetch behaviour and limitations.
 Execution, cash, leverage, currency and delisting defaults now come from `GET/PUT /api/settings`
 (`EngineSettings`). Pages send only code/universe/dates.
 
-- `POST /api/accounting/backtest/run` — `{code, symbols|universe_index, start, end, lookback_days?, rebalance_frequency?}` -> ledger-backed whole-share backtest result.
+- `POST /api/accounting/backtest/run` — `{code, symbols|universe_index, start, end, lookback_days?, rebalance_frequency?}` -> ledger-backed whole-share backtest result. Warmup history is fetched before `start`; if the data source lacks it, the effective start shifts forward to `data_coverage_start + WARMUP_DAYS` and `diagnostics.warmup` reports `{requested_start, effective_start, data_coverage_start, warmup_days, start_adjusted}` (portfolio/optimize runs also include per-sleeve detail). `diagnostics.execution_capacity` reports average/max gross exposure, cash, capped orders, expired residuals and min-ADV rejections, with `capacity_limited=true` when a trading strategy was materially under-invested by liquidity/capacity constraints.
 - `POST /api/accounting/portfolio/run` — `{sleeves:[{name,code,symbols|universe_index,weight}], start, end}` -> blend sleeve target weights and run one ledger simulation.
 - `POST /api/accounting/optimize` — same as portfolio plus `optimize_mode` (`risk_aversion` or `target_te`), `risk_aversion`, `target_tracking_error`, optional per-sleeve `bounds`; sleeve returns come from the ledger engine, then the optimized blend is re-simulated.
 - Local market-data cache/sync endpoints (`/data-status/auto-sync*`) are removed; `/data-coverage` is a static empty compatibility shape.

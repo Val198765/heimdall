@@ -385,17 +385,17 @@ function ExPostAnalytics({ gm, nm, esm }: { gm: Metrics; nm: Metrics; esm?: Metr
 }
 
 const SECTOR_COLORS = [
-  "#3987e5", "#199e70", "#c98500", "#d55181", "#9085e9",
-  "#e66767", "#5ec8d9", "#b0ae9f", "#e0c341", "#4caf7d",
+  "var(--series-1)", "var(--series-3)", "var(--series-4)", "var(--series-5)", "var(--series-6)",
+  "var(--status-critical)", "#5ec8d9", "#b0ae9f", "#e0c341", "#4caf7d",
 ];
 
 /** Shared so a page that renders its own chart layout (Overview's chart + Layers side panel)
  * can still build the same three named series `BacktestResultPanel` would use internally. */
 export function buildChartSeries(result: BacktestResultShape, benchmarkLabel = "Benchmark"): NamedSeries[] {
   return [
-    { name: "Net (after costs)", color: "#ffffff", points: result.series.map((p) => ({ date: p.date, value: p.net_cum_return })) },
-    { name: "Gross", color: "#3987e5", points: result.series.map((p) => ({ date: p.date, value: p.gross_cum_return })) },
-    { name: benchmarkLabel, color: "#d95926", points: result.series.map((p) => ({ date: p.date, value: p.benchmark_cum_return })) },
+    { name: "Net (after costs)", color: "var(--text-primary)", points: result.series.map((p) => ({ date: p.date, value: p.net_cum_return })) },
+    { name: "Gross", color: "var(--series-1)", points: result.series.map((p) => ({ date: p.date, value: p.gross_cum_return })) },
+    { name: benchmarkLabel, color: "var(--series-2)", points: result.series.map((p) => ({ date: p.date, value: p.benchmark_cum_return })) },
   ];
 }
 
@@ -447,8 +447,8 @@ export function BacktestResultPanel({
   );
   const navDollarSeries: NamedSeries[] = useMemo(
     () => [
-      { name: "NAV", color: "#3987e5", points: (result?.leverage_series ?? []).map((p) => ({ date: p.date, value: p.nav })) },
-      { name: "Revolver drawn", color: "#e66767", points: (result?.leverage_series ?? []).map((p) => ({ date: p.date, value: p.revolver_draw })) },
+      { name: "NAV", color: "var(--series-1)", points: (result?.leverage_series ?? []).map((p) => ({ date: p.date, value: p.nav })) },
+      { name: "Revolver drawn", color: "var(--status-critical)", points: (result?.leverage_series ?? []).map((p) => ({ date: p.date, value: p.revolver_draw })) },
     ],
     [result?.leverage_series],
   );
@@ -459,11 +459,11 @@ export function BacktestResultPanel({
     () => {
       const points = result?.margin_ledger_series ?? [];
       return [
-        { name: "Long MV", color: "#199e70", points: points.map((p) => ({ date: p.date, value: p.long_mv })) },
-        { name: "Short MV", color: "#d55181", points: points.map((p) => ({ date: p.date, value: p.short_mv })) },
-        { name: "Margin debit", color: "#c98500", points: points.map((p) => ({ date: p.date, value: p.margin_debit_balance })) },
-        { name: "Revolver balance", color: "#e66767", points: points.map((p) => ({ date: p.date, value: p.revolver_balance })) },
-        { name: "Free cash", color: "#3987e5", points: points.map((p) => ({ date: p.date, value: p.free_cash })) },
+        { name: "Long MV", color: "var(--series-3)", points: points.map((p) => ({ date: p.date, value: p.long_mv })) },
+        { name: "Short MV", color: "var(--series-5)", points: points.map((p) => ({ date: p.date, value: p.short_mv })) },
+        { name: "Margin debit", color: "var(--series-4)", points: points.map((p) => ({ date: p.date, value: p.margin_debit_balance })) },
+        { name: "Revolver balance", color: "var(--status-critical)", points: points.map((p) => ({ date: p.date, value: p.revolver_balance })) },
+        { name: "Free cash", color: "var(--series-1)", points: points.map((p) => ({ date: p.date, value: p.free_cash })) },
         { name: "Escrowed short proceeds", color: "#8b5cf6", points: points.map((p) => ({ date: p.date, value: p.escrowed_short_proceeds })) },
         { name: "Initial margin required", color: "#0891b2", points: points.map((p) => ({ date: p.date, value: p.initial_margin_required })) },
         { name: "Maintenance margin required", color: "#b45309", points: points.map((p) => ({ date: p.date, value: p.maintenance_margin_required })) },

@@ -71,6 +71,15 @@ engine to fetch that much extra price history *before* your requested start date
 real rebalance day already has data instead of silently sitting empty. Rule of thumb: trading
 days × 1.45 to buffer for weekends/holidays (252 trading days ≈ 365 calendar days).
 
+If the data source does not have enough pre-start history (for example a trial subscription that
+only begins in Dec 2024, while the requested start plus warmup reaches earlier), the engine now
+moves the effective simulation start forward to `data_coverage_start + WARMUP_DAYS` so trading
+begins as soon as warmup is satisfied instead of baking a flat no-trade prefix into the result.
+The returned `diagnostics.warmup` reports `requested_start`, `data_coverage_start`,
+`effective_start`, `warmup_days` and `start_adjusted`; the run name and report period use the
+effective dates. If the adjusted start is after the requested end the run returns a clear error
+asking for a later end date or a smaller warmup/lookback.
+
 **`REBALANCE_FREQUENCY`**: how often the engine actually calls `on_rebalance` for a new decision.
 On the other days, the prior rebalance's weights carry forward unchanged (zero turnover, no new
 cost) instead of re-querying you. Pick this based on your signal's natural horizon, not out of
@@ -253,6 +262,9 @@ signal before running a full backtest. **"Run backtest"** runs it through the fu
   100% cash, useful for cash-parking demos); if every day is empty unintentionally, this counter
   is the clue that your lookback window needs more history than the run window provides (raise
   `WARMUP_DAYS`, widen `lookback_days`, or push `start` later).
+- `warmup` -- requested vs effective start, data-coverage start and whether the start was moved
+  forward because pre-start history was unavailable; also `execution_capacity` when the book
+  ended up mostly in cash because ADV caps / residual expiry / min-ADV filters clipped orders.
 - `effective_lookback_days` -- `max(your WARMUP_DAYS, any caller-supplied lookback_days)`, i.e.
   how much extra history was actually pre-fetched.
 

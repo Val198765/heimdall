@@ -21,6 +21,10 @@ class Diagnostics(BaseModel):
     total_rebalance_days: int
     empty_weight_days: int
     effective_lookback_days: int
+    requested_start: str | None = None
+    effective_start: str | None = None
+    data_coverage_start: str | None = None
+    start_adjusted: bool = False
 
 
 class RunStrategyResponse(BaseModel):
@@ -53,5 +57,9 @@ def run_strategy(request: RunStrategyRequest) -> RunStrategyResponse:
             total_rebalance_days=diag.total_rebalance_days,
             empty_weight_days=diag.empty_weight_days,
             effective_lookback_days=diag.effective_lookback_days,
+            requested_start=diag.requested_start,
+            effective_start=diag.effective_start,
+            data_coverage_start=diag.data_coverage_start,
+            start_adjusted=diag.start_adjusted,
         ),
     )

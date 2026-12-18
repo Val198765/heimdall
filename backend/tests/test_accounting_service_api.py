@@ -428,3 +428,133 @@ def test_service_levered_book_keeps_2pct_free_cash_buffer():
     assert exp["gross_exposure"] > exp["nav"] * 1.4
     assert any(e["event"] == "cash_buffer_topup" for e in result.events)
     assert result.final_trial_balance["balanced"] is True
+
+
+# ---------------------------------------------------------------------------------------------
+# Warmup / effective start-date handling
+# ---------------------------------------------------------------------------------------------
+WARMUP_EQUAL_WEIGHT = """
+WARMUP_DAYS = 30
+
+def on_rebalance(snapshot):
+    syms = sorted(snapshot.bars.keys())
+    if not syms or any(len(snapshot.bars[s]) < 10 for s in syms):
+        return {}
+    w = 1.0 / len(syms)
+    return {s: w for s in syms}
+"""
+
+ZERO_COSTS = ExecutionConfig(
+    auction_spread_bps=0, slippage_bps=0, impact_bps=0,
+    commission_per_share=0.0, min_commission=0.0, min_adv_dollars=0,
+)
+
+
+class FilteredWarmupSource(FakeSource):
+    """All price/membership data begin at self.days[0] and honour [start, end] filters."""
+
+    def _filtered(self, start, end):
+        return [d for d in self.days if start <= d.date() <= end]
+
+    def load_bars_bulk(self, symbols, start, end):
+        ds = self._filtered(start, end)
+        closes = [10.0 + i * 0.01 for i in range(len(ds))]
+        return {s: _frame(ds, closes) for s in symbols}
+
+    def load_index_membership(self, index_name, symbols, start, end):
+        ds = self._filtered(start, end)
+        return {d.date(): {"AAA", "BBB"} for d in ds}
+
+    def fetch_bars(self, symbol, start, end):
+        ds = self._filtered(start, end)
+        return _frame(ds, [1.0] * len(ds))
+
+
+def test_accounting_warmup_uses_history_before_requested_start():
+    data_days = list(pd.bdate_range("2024-06-03", "2025-01-10"))
+    req = AccountingBacktestRequestData(
+        code=WARMUP_EQUAL_WEIGHT,
+        symbols=["AAA", "BBB"],
+        start=date(2025, 1, 2),
+        end=date(2025, 1, 10),
+        initial_capital=100_000,
+        execution=ZERO_COSTS,
+        cash_sweep_enabled=False,
+    )
+    result = run_accounting_backtest(req, source=FilteredWarmupSource(data_days))
+    warmup = result.diagnostics["warmup"]
+    assert warmup["requested_start"] == "2025-01-02"
+    assert warmup["effective_start"] == "2025-01-02"
+    assert warmup["start_adjusted"] is False
+    # Pre-start history is visible on the first signal day, so trading starts immediately.
+    assert result.nav.index[0].date() == date(2025, 1, 2)
+    assert result.fills and result.fills[0].date == date(2025, 1, 3)
+
+
+def test_accounting_warmup_moves_start_forward_when_pre_start_data_is_missing():
+    data_days = list(pd.bdate_range("2025-01-02", "2025-03-14"))
+    req = AccountingBacktestRequestData(
+        code=WARMUP_EQUAL_WEIGHT,
+        symbols=["AAA", "BBB"],
+        start=date(2024, 12, 1),
+        end=date(2025, 3, 14),
+        initial_capital=100_000,
+        execution=ZERO_COSTS,
+        cash_sweep_enabled=False,
+    )
+    result = run_accounting_backtest(req, source=FilteredWarmupSource(data_days))
+    warmup = result.diagnostics["warmup"]
+    assert warmup["requested_start"] == "2024-12-01"
+    assert warmup["data_coverage_start"] == "2025-01-02"
+    assert warmup["effective_start"] == "2025-02-01"  # Jan 2 + 30 calendar days
+    assert warmup["start_adjusted"] is True
+    # The flat no-trade prefix is gone: the series starts at the first session after the
+    # adjusted start, with weights computed and first fills on the next session.
+    assert result.nav.index[0].date() == date(2025, 2, 3)
+    assert result.fills and result.fills[0].date == date(2025, 2, 4)
+    assert all(f.date >= date(2025, 2, 4) for f in result.fills)
+    runner_diag = result.diagnostics["strategy_runner"]
+    assert runner_diag["empty_weight_days"] == 0
+
+
+def test_accounting_warmup_raises_when_adjusted_start_is_past_end():
+    data_days = list(pd.bdate_range("2025-01-02", "2025-01-15"))
+    req = AccountingBacktestRequestData(
+        code=WARMUP_EQUAL_WEIGHT,
+        symbols=["AAA", "BBB"],
+        start=date(2024, 12, 1),
+        end=date(2025, 1, 15),
+        initial_capital=100_000,
+        execution=ZERO_COSTS,
+    )
+    with pytest.raises(ValueError, match="Not enough price history"):
+        run_accounting_backtest(req, source=FilteredWarmupSource(data_days))
+
+
+def test_portfolio_warmup_shifts_shared_start_when_data_starts_late():
+    from app.accounting.service import (
+        MultiSleeveRequestData,
+        SleeveRequestData,
+        run_accounting_portfolio,
+    )
+
+    data_days = list(pd.bdate_range("2025-01-02", "2025-03-14"))
+    req = MultiSleeveRequestData(
+        sleeves=[
+            SleeveRequestData(name="A", code=WARMUP_EQUAL_WEIGHT, symbols=["AAA"], weight=0.5),
+            SleeveRequestData(name="B", code=WARMUP_EQUAL_WEIGHT, symbols=["BBB"], weight=0.5),
+        ],
+        start=date(2024, 12, 1),
+        end=date(2025, 3, 14),
+        base_currency="USD",
+        initial_capital=100_000,
+        execution=ZERO_COSTS,
+        cash_sweep_enabled=False,
+    )
+    result = run_accounting_portfolio(req, source=FilteredWarmupSource(data_days))
+    warmup = result.diagnostics["warmup"]
+    assert warmup["start_adjusted"] is True
+    assert warmup["effective_start"] == "2025-02-01"
+    assert result.nav.index[0].date() == date(2025, 2, 3)
+    assert result.fills and result.fills[0].date >= date(2025, 2, 4)
+    assert result.final_trial_balance["balanced"] is True

@@ -233,3 +233,39 @@ def test_strategy_error_message_includes_exception_type():
     code = "def on_rebalance(snapshot):\n    raise ValueError('boom')\n"
     with pytest.raises(StrategyRunError, match="ValueError: boom"):
         run_strategy_code(code, FakeFeed(), ["AAA"], date(2024, 1, 1), date(2024, 1, 15))
+
+
+class DelayedCoverageFeed:
+    """Bars only exist from 2025-01-02 even when an earlier lookback start is requested."""
+
+    def get_eod_bars(self, symbol: str, start: date, end: date) -> pd.DataFrame:
+        from datetime import date as _date
+        start_d = max(start, _date(2025, 1, 2))
+        if start_d > end:
+            return pd.DataFrame()
+        dates = pd.date_range(start_d, end, freq="B")
+        return pd.DataFrame(
+            {"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1000},
+            index=dates,
+        )
+
+    def get_index_constituents(self, index_symbol: str, as_of: date) -> list[str]:
+        return []
+
+
+def test_runner_moves_effective_start_when_warmup_history_is_unavailable():
+    results, diag = run_strategy_code(
+        _WARMUP_CODE,
+        DelayedCoverageFeed(),
+        ["AAA", "BBB"],
+        date(2024, 12, 1),
+        date(2025, 3, 14),
+    )
+    assert results
+    assert all(date.fromisoformat(r["date"]) >= date(2025, 2, 3) for r in results)
+    assert results[0]["weights"] == {"AAA": 0.5, "BBB": 0.5}
+    assert diag.empty_weight_days == 0
+    assert diag.requested_start == "2024-12-01"
+    assert diag.data_coverage_start == "2025-01-02"
+    assert diag.effective_start == "2025-02-01"
+    assert diag.start_adjusted is True

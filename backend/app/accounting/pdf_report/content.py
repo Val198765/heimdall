@@ -306,6 +306,16 @@ def committee_attention_items(data: ReportData) -> list[str]:
             "The review period is shorter than one year; annualized statistics may be unstable "
             "and should be treated as indicative only."
         )
+    cap = (data.diagnostics or {}).get("execution_capacity") or {}
+    if isinstance(cap, dict) and cap.get("capacity_limited"):
+        avg_gross = safe_float(cap.get("avg_gross_exposure_pct_nav"))
+        avg_cash = safe_float(cap.get("avg_cash_pct_nav"))
+        items.append(
+            "The book was only partly invested on average "
+            f"({fmt_pct(avg_gross, 1)} gross exposure, {fmt_pct(avg_cash, 1)} cash); "
+            "orders were clipped/expired by liquidity and ADV limits. Review mandate size, "
+            "participation caps, residual expiry or the universe/liquidity filter."
+        )
     if len(items) < 3:
         items.append(
             "Confirm mandate, risk appetite, liquidity limits and operational readiness; a live "

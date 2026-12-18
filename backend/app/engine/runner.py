@@ -21,6 +21,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from app.core.warmup import coverage_start_from_bars, resolve_effective_start
 from app.data.feed import DataFeed, get_constituents_frame, get_eod_bars_bulk
 from app.engine.strategy import (
     LazyBars,
@@ -41,6 +42,10 @@ class RunDiagnostics:
     total_rebalance_days: int
     empty_weight_days: int
     effective_lookback_days: int
+    requested_start: str | None = None
+    effective_start: str | None = None
+    data_coverage_start: str | None = None
+    start_adjusted: bool = False
 
 _SAFE_BUILTIN_NAMES = [
     # types / constructors
@@ -238,7 +243,10 @@ def run_strategy_code(
     for bars in bars_by_symbol.values():
         if bars is not None and not bars.empty:
             all_dates.update(bars.index)
-    start_ts = pd.Timestamp(start)
+    coverage_start = coverage_start_from_bars(bars_by_symbol)
+    warmup_resolution = resolve_effective_start(start, coverage_start, effective_lookback_days)
+    effective_start = warmup_resolution.effective_start
+    start_ts = pd.Timestamp(effective_start)
     trading_days = sorted(d for d in all_dates if d >= start_ts)
 
     # Loaded once (when the feed supports it) instead of once per trading day — see
@@ -325,5 +333,12 @@ def run_strategy_code(
         total_rebalance_days=len(results),
         empty_weight_days=empty_weight_days,
         effective_lookback_days=effective_lookback_days,
+        requested_start=warmup_resolution.requested_start.isoformat(),
+        effective_start=effective_start.isoformat(),
+        data_coverage_start=(
+            warmup_resolution.data_coverage_start.isoformat()
+            if warmup_resolution.data_coverage_start else None
+        ),
+        start_adjusted=warmup_resolution.adjusted,
     )
     return results, diagnostics

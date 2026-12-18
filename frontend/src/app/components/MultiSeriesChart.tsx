@@ -8,16 +8,18 @@ import {
   type ISeriesApi,
   type UTCTimestamp,
 } from "lightweight-charts";
+import {
+  chartOptionsForTheme,
+  resolveChartTheme,
+  resolveCssColor,
+  useChartTheme,
+} from "./chartTheme";
 
 export type NamedSeries = {
   name: string;
   color: string;
   points: { date: string; value: number }[];
 };
-
-const GRIDLINE = "#2c2c2a";
-const TEXT_MUTED = "#898781";
-const PANEL = "#1a1a19";
 
 function toUtc(dateStr: string): UTCTimestamp {
   return (new Date(dateStr + "T00:00:00Z").getTime() / 1000) as UTCTimestamp;
@@ -42,27 +44,13 @@ export function MultiSeriesChart({
   const chartRef = useRef<IChartApi | null>(null);
   const seriesRefs = useRef<ISeriesApi<"Line">[]>([]);
   const [hoverValues, setHoverValues] = useState<(number | null)[] | null>(null);
+  const theme = useChartTheme(containerRef);
 
   useEffect(() => {
     if (!containerRef.current) return;
 
     const chart = createChart(containerRef.current, {
-      layout: {
-        background: { color: PANEL },
-        textColor: TEXT_MUTED,
-        fontSize: 11,
-        fontFamily: "var(--font-geist-mono), ui-monospace, monospace",
-      },
-      grid: {
-        vertLines: { visible: false },
-        horzLines: { color: GRIDLINE, style: 0 },
-      },
-      rightPriceScale: { borderColor: GRIDLINE },
-      timeScale: { borderColor: GRIDLINE, timeVisible: false },
-      crosshair: {
-        vertLine: { color: TEXT_MUTED, width: 1, style: 3, labelBackgroundColor: PANEL },
-        horzLine: { color: TEXT_MUTED, width: 1, style: 3, labelBackgroundColor: PANEL },
-      },
+      ...chartOptionsForTheme(resolveChartTheme(containerRef.current)),
       handleScroll: false,
       handleScale: false,
     });
@@ -91,9 +79,22 @@ export function MultiSeriesChart({
     return () => {
       resizeObserver.disconnect();
       chart.remove();
+      chartRef.current = null;
       seriesRefs.current = [];
     };
   }, []);
+
+  // Keep canvas-painted colours in sync when the theme switches (e.g. print/light).
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    const container = containerRef.current;
+    chart.applyOptions(chartOptionsForTheme(theme));
+    seriesRefs.current.forEach((lineSeries, i) => {
+      const s = series[i];
+      if (s) lineSeries.applyOptions({ color: resolveCssColor(s.color, container) });
+    });
+  }, [theme, series]);
 
   useEffect(() => {
     const chart = chartRef.current;
@@ -104,7 +105,8 @@ export function MultiSeriesChart({
     seriesRefs.current = [];
     for (const s of series) {
       const lineSeries = chart.addSeries(LineSeries, {
-        color: s.color,
+        // Lightweight-charts paints to canvas and cannot parse CSS `var(...)`; resolve it first.
+        color: resolveCssColor(s.color, containerRef.current),
         lineWidth: 2,
         priceFormat:
           valueFormat === "percent"

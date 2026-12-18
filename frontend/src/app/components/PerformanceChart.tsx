@@ -11,6 +11,12 @@ import {
   type Time,
   type UTCTimestamp,
 } from "lightweight-charts";
+import {
+  chartOptionsForTheme,
+  resolveChartTheme,
+  resolveCssColor,
+  useChartTheme,
+} from "./chartTheme";
 
 export type PerformancePoint = {
   date: string; // YYYY-MM-DD
@@ -18,11 +24,9 @@ export type PerformancePoint = {
   benchmark_cum_return: number;
 };
 
-const SERIES_1 = "#3987e5"; // portfolio / alpha
-const SERIES_2 = "#d95926"; // benchmark / beta
-const GRIDLINE = "#2c2c2a";
-const TEXT_MUTED = "#898781";
-const PANEL = "#1a1a19";
+// DOM/CSS legends can use these directly; canvas colours are resolved via resolveCssColor().
+const SERIES_1 = "var(--series-1)"; // portfolio / alpha
+const SERIES_2 = "var(--series-2)"; // benchmark / beta
 
 function toUtc(dateStr: string): UTCTimestamp {
   return (new Date(dateStr + "T00:00:00Z").getTime() / 1000) as UTCTimestamp;
@@ -46,38 +50,20 @@ export function PerformanceChart({
   const portfolioSeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
   const benchmarkSeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
   const markersRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
+  const theme = useChartTheme(containerRef);
 
   useEffect(() => {
     if (!containerRef.current) return;
+    const container = containerRef.current;
 
-    const chart = createChart(containerRef.current, {
-      layout: {
-        background: { color: PANEL },
-        textColor: TEXT_MUTED,
-        fontSize: 11,
-        fontFamily: "var(--font-geist-mono), ui-monospace, monospace",
-      },
-      grid: {
-        vertLines: { visible: false },
-        horzLines: { color: GRIDLINE, style: 0 },
-      },
-      rightPriceScale: {
-        borderColor: GRIDLINE,
-      },
-      timeScale: {
-        borderColor: GRIDLINE,
-        timeVisible: false,
-      },
-      crosshair: {
-        vertLine: { color: TEXT_MUTED, width: 1, style: 3, labelBackgroundColor: PANEL },
-        horzLine: { color: TEXT_MUTED, width: 1, style: 3, labelBackgroundColor: PANEL },
-      },
+    const chart = createChart(container, {
+      ...chartOptionsForTheme(resolveChartTheme(container)),
       handleScroll: false,
       handleScale: false,
     });
 
     const portfolioSeries = chart.addSeries(LineSeries, {
-      color: SERIES_1,
+      color: resolveCssColor(SERIES_1, container),
       lineWidth: 2,
       priceFormat: { type: "percent", precision: 1 },
       lastValueVisible: false,
@@ -85,7 +71,7 @@ export function PerformanceChart({
     });
 
     const benchmarkSeries = chart.addSeries(LineSeries, {
-      color: SERIES_2,
+      color: resolveCssColor(SERIES_2, container),
       lineWidth: 2,
       priceFormat: { type: "percent", precision: 1 },
       lastValueVisible: false,
@@ -109,6 +95,16 @@ export function PerformanceChart({
     };
   }, []);
 
+  // Keep canvas-painted colours in sync when the theme switches (e.g. print/light).
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    const container = containerRef.current;
+    chart.applyOptions(chartOptionsForTheme(theme));
+    portfolioSeriesRef.current?.applyOptions({ color: resolveCssColor(SERIES_1, container) });
+    benchmarkSeriesRef.current?.applyOptions({ color: resolveCssColor(SERIES_2, container) });
+  }, [theme]);
+
   useEffect(() => {
     if (!portfolioSeriesRef.current || !benchmarkSeriesRef.current) return;
     portfolioSeriesRef.current.setData(
@@ -123,18 +119,19 @@ export function PerformanceChart({
   useEffect(() => {
     if (!markersRef.current) return;
     const markerDateSet = new Set(markerDates);
+    const markerColor = resolveCssColor(SERIES_2, containerRef.current);
     markersRef.current.setMarkers(
       data
         .filter((d) => markerDateSet.has(d.date))
         .map((d) => ({
           time: toUtc(d.date),
           position: "belowBar" as const,
-          color: SERIES_2,
+          color: markerColor,
           shape: "arrowUp" as const,
           text: "Rebalance",
         }))
     );
-  }, [data, markerDates]);
+  }, [data, markerDates, theme]);
 
   return (
     <div>

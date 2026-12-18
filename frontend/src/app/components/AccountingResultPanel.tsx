@@ -152,6 +152,13 @@ export function AccountingResultPanel({ result }: { result: AccountingResult | n
 
   const meta = result.diagnostics.optimization ?? result.diagnostics.portfolio;
   const sleeves = meta?.sleeves ?? [];
+  const rawDiag = result.diagnostics as Record<string, unknown>;
+  const warmupDiag = rawDiag.warmup as
+    | { requested_start?: string; effective_start?: string; warmup_days?: number; data_coverage_start?: string | null; start_adjusted?: boolean }
+    | undefined;
+  const capacityDiag = rawDiag.execution_capacity as
+    | { avg_gross_exposure_pct_nav?: number | null; avg_cash_pct_nav?: number | null; orders_capped?: number; residual_orders_expired?: number; below_min_adv_rejections?: number; capacity_limited?: boolean }
+    | undefined;
   const tabs: { id: Tab; label: string }[] = [
     { id: "summary", label: "Summary" },
     { id: "holdings", label: "Daily Holdings" },
@@ -240,6 +247,26 @@ export function AccountingResultPanel({ result }: { result: AccountingResult | n
               </div>
             ))}
           </div>
+
+          {warmupDiag?.start_adjusted && (
+            <div className="rounded px-3 py-2 text-[11px]" style={{ background: "var(--panel-raised)", border: "1px solid var(--border)", color: "var(--text-secondary)" }}>
+              <b style={{ color: "var(--text-primary)" }}>Warmup start adjusted:</b>{" "}
+              requested start {warmupDiag.requested_start} moved to {warmupDiag.effective_start} to provide{" "}
+              {warmupDiag.warmup_days ?? 0} calendar days of warmup history
+              {warmupDiag.data_coverage_start ? ` (price history begins ${warmupDiag.data_coverage_start})` : ""}.
+              Trading begins on the first session at/after the adjusted start instead of carrying a flat no-trade prefix.
+            </div>
+          )}
+          {capacityDiag?.capacity_limited && (
+            <div className="rounded px-3 py-2 text-[11px]" style={{ background: "var(--panel-raised)", border: "1px solid var(--status-warning, #c98500)", color: "var(--text-secondary)" }}>
+              <b style={{ color: "var(--status-warning, #c98500)" }}>Liquidity / capacity limited:</b>{" "}
+              average gross exposure was {fmtPct(capacityDiag.avg_gross_exposure_pct_nav)} with{" "}
+              {fmtPct(capacityDiag.avg_cash_pct_nav)} average cash. Orders were clipped to the ADV participation cap
+              ({capacityDiag.orders_capped ?? 0} capping events; {capacityDiag.residual_orders_expired ?? 0} residuals expired;{" "}
+              {capacityDiag.below_min_adv_rejections ?? 0} below min-ADV rejections). A flat/under-invested NAV can reflect
+              mandate size vs. universe liquidity, residual-expiry settings, or an illiquid low-volatility selection rather than missing signals.
+            </div>
+          )}
 
           <section className="panel p-3">
             <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">

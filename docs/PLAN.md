@@ -1,7 +1,7 @@
 # Heimdall — Living Build Plan & Status
 
-**Last updated:** 2026-12-17 (PDF report generator overhaul: clean hybrid design, focused pages, template selector)
-**Current commit:** `7fa1c48` on `dev` (latest pushed); PDF redesign is in the working tree pending explicit user approval to commit/push
+**Last updated:** 2026-12-17 (warmup effective-start fix, low-vol capacity diagnostics, dark-mode chart theming)
+**Current commit:** `bcfe04d` on `dev` (PDF engine overhaul pushed); warmup/capacity + dark-mode chart fixes are in the working tree pending explicit user approval to commit/push
 **Purpose:** this is the single, frequently updated operating plan. Update the status snapshot,
 work queue and changelog here whenever a session ships, uncovers or re-prioritises work.
 `ROADMAP.md` is the historical archive; `FUTURE_IDEAS.md` / `ENGINE_ISSUES.md` hold deeper notes.
@@ -93,6 +93,27 @@ cd frontend && npx tsc --noEmit -p tsconfig.json && npm run lint && npm run buil
   price/total-return series and current fundamentals — **no daily index constituent weights**.
   Index-level benchmark comparison is implemented; weighted index attribution needs another data
   source.
+- Current working tree (pending commit approval) — **Warmup start resolution + capacity diagnostics + dark-mode chart colours**
+  - Added `core/warmup.py`; accounting single-strategy and portfolio/optimize paths (plus `run_strategy_code`)
+    fetch warmup history before the requested start and, when the source lacks pre-start coverage, move the
+    effective start forward to `data_coverage_start + WARMUP_DAYS`. Runs report `diagnostics.warmup`
+    (`requested_start`, `effective_start`, `data_coverage_start`, `warmup_days`, `start_adjusted`), and the
+    run name/series/report period use effective dates instead of carrying a flat no-trade prefix.
+  - Added `diagnostics.execution_capacity` (average/max gross exposure, cash, capped orders, expired
+    residuals, min-ADV rejections, `capacity_limited`) and a UI/PDF committee-attention note explaining
+    liquidity-constrained results.
+  - Inspected Low Volatility on S&P TSX SmallCap: no data/warmup bug in the run itself — at $10m AUM the
+    bottom-10 low-volatility small caps are illiquid under the 3% ADV cap + 5-day residual expiry, so average
+    gross exposure was ~36% (cash ~64%), 232 capping events / 44 residuals expired / 30 below-min-ADV
+    rejections; NAV ended -4.1% vs the +51% small-cap benchmark. The new capacity diagnostic surfaces this
+    directly; increase residual carry, reduce AUM/add a liquidity screen, or adjust ADV settings for a
+    capacity-constrained effective run.
+  - Dark-mode chart fix (frontend subagent): added `components/chartTheme.ts` to resolve CSS `var(--...)`
+    colours to concrete values for lightweight-charts canvas/SVG, read active theme tokens dynamically and
+    update on theme/print changes; fixed hard-coded dark palette/white line colours across MultiSeriesChart,
+    PerformanceChart, FrontierChart and BacktestResultPanel.
+  - Verification: backend 702 tests pass; ruff clean; frontend tsc/lint/build clean.
+
 - Current working tree (pending commit approval) — **PDF report generator overhaul**
   - Replaced the monolithic `reporting.py` PDF function with a modular ReportLab engine under
     `backend/app/accounting/pdf_report/` (`data`, `theme`, `components`, `charts`, `helpers`,

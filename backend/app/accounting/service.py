@@ -35,6 +35,7 @@ from app.core.settings_store import (
     default_simulation_config,
     load_settings,
 )
+from app.core.warmup import coverage_start_from_bars, resolve_effective_start
 from app.core.strategy_overrides import (
     StrategyOverrides,
     apply_overrides_to_settings_dict,
@@ -732,6 +733,49 @@ def _simulation_config(
     )
 
 
+def _attach_execution_capacity_diagnostics(result: SimulationResult) -> None:
+    """Summarize how invested the book actually was and why orders were clipped/expired.
+
+    Capacity-constrained universes (e.g. a $10m mandate in low-volatility small caps under a
+    3% ADV cap and short residual expiry) can legitimately end up mostly in cash; surfacing this
+    in diagnostics keeps a low-volatility-looking flat NAV explainable instead of mysterious.
+    """
+    exposure = getattr(result, "exposure", None)
+    avg_gross = max_gross = avg_cash = None
+    if exposure is not None and not exposure.empty and "nav" in exposure.columns:
+        nav = pd.to_numeric(exposure["nav"], errors="coerce").replace(0, float("nan"))
+        if "gross_exposure" in exposure.columns:
+            gross = pd.to_numeric(exposure["gross_exposure"], errors="coerce") / nav
+            gross = gross.dropna()
+            if not gross.empty:
+                avg_gross = float(gross.mean())
+                max_gross = float(gross.max())
+        if "cash" in exposure.columns:
+            cash = (pd.to_numeric(exposure["cash"], errors="coerce") / nav).dropna()
+            if not cash.empty:
+                avg_cash = float(cash.mean())
+    events = getattr(result, "events", None) or []
+    rejected = getattr(result, "rejected", None) or []
+    capped = sum(1 for e in events if str(e.get("event")) == "capped")
+    expired = sum(1 for r in rejected if str(getattr(r, "reason", "")) == "residual_expired")
+    below_adv = sum(
+        1 for r in rejected if str(getattr(r, "reason", "")) == "below_min_adv_dollars"
+    )
+    fills = len(getattr(result, "fills", None) or [])
+    capacity_limited = bool(
+        fills > 0 and avg_gross is not None and avg_gross < 0.60
+    )
+    result.diagnostics["execution_capacity"] = {
+        "avg_gross_exposure_pct_nav": avg_gross,
+        "max_gross_exposure_pct_nav": max_gross,
+        "avg_cash_pct_nav": avg_cash,
+        "orders_capped": capped,
+        "residual_orders_expired": expired,
+        "below_min_adv_rejections": below_adv,
+        "capacity_limited": capacity_limited,
+    }
+
+
 def run_accounting_backtest(
     request: AccountingBacktestRequestData,
     *,
@@ -751,22 +795,35 @@ def run_accounting_backtest(
     rebalance_freq = (
         request.rebalance_frequency or code_rebalance_frequency or settings.rebalance_frequency
     )
-    fetch_start = request.start - timedelta(days=lookback_days)
+    requested_start = request.start
+    fetch_start = requested_start - timedelta(days=lookback_days)
     prepared = _prepare_universe(
         source,
         symbols=request.symbols,
         universe_index=request.universe_index,
-        start=request.start,
+        start=requested_start,
         end=request.end,
         fetch_start=fetch_start,
         progress_cb=progress_cb,
     )
+    coverage_start = coverage_start_from_bars(prepared.raw_bars)
+    warmup_resolution = resolve_effective_start(
+        requested_start, coverage_start, lookback_days
+    )
+    effective_start = warmup_resolution.effective_start
+    if effective_start >= request.end:
+        raise ValueError(
+            f"Not enough price history for {lookback_days} calendar days of warmup: "
+            f"data coverage begins {coverage_start}, so the earliest valid start is "
+            f"{effective_start}, on/after the requested end {request.end}. Choose a later "
+            f"end date or reduce WARMUP_DAYS/lookback_days."
+        )
     weights_by_signal, trading_days, run_diag = _strategy_weights(
         request.code,
         prepared,
         symbols=request.symbols,
         universe_index=request.universe_index,
-        start=request.start,
+        start=effective_start,
         end=request.end,
         lookback_days=lookback_days,
         rebalance_freq=rebalance_freq,
@@ -781,13 +838,13 @@ def run_accounting_backtest(
         source, weights_by_signal, trading_days, prepared.raw_bars, prepared.instruments,
         contract_offset=request.futures_contract_offset,
         roll_days_before_expiry=request.futures_roll_days_before_expiry,
-        start=request.start, end=request.end, progress_cb=progress_cb,
+        start=effective_start, end=request.end, progress_cb=progress_cb,
     )
     fx_rates, policy_rates, used_fx, used_rates = _load_fx_and_rates(
         source,
         base=base,
         instruments=instruments,
-        start=request.start,
+        start=effective_start,
         end=request.end,
         fx_symbols=request.fx_symbols,
         policy_rate_symbols=request.policy_rate_symbols,
@@ -830,6 +887,7 @@ def run_accounting_backtest(
             "empty_weight_days": run_diag.empty_weight_days,
             "effective_lookback_days": run_diag.effective_lookback_days,
         }
+    result.diagnostics["warmup"] = warmup_resolution.as_dict()
     result.diagnostics["policy_rate_symbols_used"] = used_rates
     result.diagnostics["policy_rate_symbols_missing"] = [
         ccy for ccy in request.policy_rate_symbols if ccy.upper() not in used_rates
@@ -840,7 +898,10 @@ def run_accounting_backtest(
     if roll_summary:
         result.diagnostics["futures_rolls"] = roll_summary
     _annotate_index_removals(result, prepared.membership, request.universe_index)
-    _attach_index_benchmark(result, source, request.universe_index, request.start, request.end)
+    _attach_index_benchmark(
+        result, source, request.universe_index, effective_start, request.end
+    )
+    _attach_execution_capacity_diagnostics(result)
     return result
 
 
@@ -1051,6 +1112,8 @@ def _run_sleeves_and_combine(
     all_universes_same_index = True
     prepared_by_sleeve: list[_PreparedUniverse] = []
 
+    # Pass 1: prepare each distinct sleeve universe (shared cache) so we can determine the
+    # earliest effective start that gives every sleeve enough warmup history.
     for sleeve, _warmup, code_freq, sleeve_ov in compiled:
         def sleeve_progress(done, total, phase, _name=sleeve.name, _cb=progress_cb):
             _emit(_cb, done, total, f"{_name}: {phase}")
@@ -1080,6 +1143,35 @@ def _run_sleeves_and_combine(
             membership_for_execution = prepared.membership
         elif sleeve.universe_index != membership_index_used:
             all_universes_same_index = False
+
+    sleeve_resolutions = [
+        resolve_effective_start(
+            request.start, coverage_start_from_bars(prepared.raw_bars), lookback_days
+        )
+        for prepared in prepared_by_sleeve
+    ]
+    effective_start = max(
+        [request.start] + [r.effective_start for r in sleeve_resolutions]
+    )
+    if effective_start >= request.end:
+        coverages = sorted({
+            r.data_coverage_start.isoformat()
+            for r in sleeve_resolutions if r.data_coverage_start is not None
+        })
+        raise ValueError(
+            f"Not enough price history for {lookback_days} calendar days of warmup: "
+            f"data coverage begins {', '.join(coverages) or 'unknown'}, so the earliest valid "
+            f"start is {effective_start}, on/after the requested end {request.end}. Choose a "
+            f"later end date or reduce WARMUP_DAYS/lookback_days."
+        )
+
+    # Pass 2: evaluate each sleeve with the shared effective start.
+    for idx, (sleeve, _warmup, code_freq, sleeve_ov) in enumerate(compiled):
+        prepared = prepared_by_sleeve[idx]
+
+        def sleeve_progress(done, total, phase, _name=sleeve.name, _cb=progress_cb):
+            _emit(_cb, done, total, f"{_name}: {phase}")
+
         freq = (
             sleeve_ov.rebalance_frequency
             or (request.rebalance_frequency if len(request.sleeves) == 1 else None)
@@ -1091,7 +1183,7 @@ def _run_sleeves_and_combine(
             prepared,
             symbols=sleeve.symbols,
             universe_index=sleeve.universe_index,
-            start=request.start,
+            start=effective_start,
             end=request.end,
             lookback_days=lookback_days,
             rebalance_freq=freq,
@@ -1138,13 +1230,13 @@ def _run_sleeves_and_combine(
         source, combined_preview, days_preview, all_raw_bars, all_instruments,
         contract_offset=request.futures_contract_offset,
         roll_days_before_expiry=request.futures_roll_days_before_expiry,
-        start=request.start, end=request.end, progress_cb=progress_cb,
+        start=effective_start, end=request.end, progress_cb=progress_cb,
     )
     fx_rates, policy_rates, used_fx, used_rates = _load_fx_and_rates(
         source,
         base=base,
         instruments=all_instruments,
-        start=request.start,
+        start=effective_start,
         end=request.end,
         fx_symbols=request.fx_symbols,
         policy_rate_symbols=request.policy_rate_symbols,
@@ -1167,7 +1259,7 @@ def _run_sleeves_and_combine(
                 source, combined_one, days, prep_i.raw_bars, prep_i.instruments,
                 contract_offset=request.futures_contract_offset,
                 roll_days_before_expiry=request.futures_roll_days_before_expiry,
-                start=request.start, end=request.end, progress_cb=None,
+                start=effective_start, end=request.end, progress_cb=None,
             )
             res = AccountingBacktestEngine(sim_cfg).run(
                 weights_by_signal=combined_one,
@@ -1227,7 +1319,7 @@ def _run_sleeves_and_combine(
         source, combined, days, all_raw_bars, all_instruments,
         contract_offset=request.futures_contract_offset,
         roll_days_before_expiry=request.futures_roll_days_before_expiry,
-        start=request.start, end=request.end,
+        start=effective_start, end=request.end,
         progress_cb=(lambda done, total, phase: _emit(progress_cb, done, total, f"Futures roll schedule: {phase}")) if progress_cb else None,
     )
     result = AccountingBacktestEngine(sim_cfg).run(
@@ -1253,6 +1345,20 @@ def _run_sleeves_and_combine(
         **optimization_meta,
     }
     result.diagnostics["portfolio"] = meta
+    coverages = [
+        r.data_coverage_start for r in sleeve_resolutions if r.data_coverage_start is not None
+    ]
+    result.diagnostics["warmup"] = {
+        "requested_start": request.start.isoformat(),
+        "effective_start": effective_start.isoformat(),
+        "data_coverage_start": min(coverages).isoformat() if coverages else None,
+        "warmup_days": int(lookback_days),
+        "start_adjusted": effective_start > request.start,
+        "sleeves": {
+            request.sleeves[i].name: sleeve_resolutions[i].as_dict()
+            for i in range(min(len(request.sleeves), len(sleeve_resolutions)))
+        },
+    }
     result.diagnostics["policy_rate_symbols_used"] = used_rates
     result.diagnostics["fx_symbols_used"] = used_fx
     if request.applied_sleeve_overrides:
@@ -1262,8 +1368,9 @@ def _run_sleeves_and_combine(
     if membership_for_execution and all_universes_same_index:
         _annotate_index_removals(result, membership_for_execution, membership_index_used)
         _attach_index_benchmark(
-            result, source, membership_index_used, request.start, request.end
+            result, source, membership_index_used, effective_start, request.end
         )
+    _attach_execution_capacity_diagnostics(result)
     return result, meta
 
 

@@ -269,7 +269,7 @@ def test_project_gates_oos_data_until_frozen(client: TestClient, monkeypatch, se
             "name": "Research Guard Project",
             "splits": {
                 "train": {"start": "2024-12-02", "end": "2025-01-31"},
-                "validation": {"start": "2025-02-03", "end": "2025-03-31"},
+                "validation": {"start": "2025-02-01", "end": "2025-03-31"},
                 "oos": {"start": "2025-04-01", "end": "2025-05-16"},
             },
         },

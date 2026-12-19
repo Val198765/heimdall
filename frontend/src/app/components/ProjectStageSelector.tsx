@@ -27,11 +27,36 @@ export function ProjectStageSelector({
   ];
   const lockedReason = (key: SplitStage): string | null => {
     if (key !== "oos") return null;
-    if (!allowOos) return "OOS is evaluated only on the full layered portfolio (Portfolio Builder) after freeze.";
-    if (building) return "OOS data is locked until the project is frozen after layering the full portfolio.";
+    if (building) return "OOS data is hidden until the project is frozen after layering the full portfolio.";
+    if (!allowOos) return "OOS is evaluated only on the full layered portfolio (Portfolio & Layers) after freeze.";
     if (activeProject.oos_evaluated) return "OOS test already evaluated once; project is deploy-only.";
     return null;
   };
+  const notice = activeProject.oos_evaluated
+    ? {
+        tone: "muted",
+        text:
+          `OOS already evaluated${activeProject.oos_evaluated_at ? ` (${activeProject.oos_evaluated_at.slice(0, 10)})` : ""}` +
+          " — one-time only; project is deploy-only.",
+      }
+    : building
+      ? {
+          tone: "warning",
+          text:
+            "OOS data is hidden until freeze. Build/layer the full portfolio, freeze the project, " +
+            "then run the one-time OOS test in Portfolio & Layers.",
+        }
+      : stage === "oos" && allowOos
+        ? {
+            tone: "warning",
+            text: "One-time frozen OOS test: a successful run records the result permanently and unlocks deployment.",
+          }
+        : !allowOos
+          ? {
+              tone: "muted",
+              text: "OOS is reserved for the one-time full-portfolio test in Portfolio & Layers after the project is frozen.",
+            }
+          : null;
 
   return (
     <div
@@ -88,26 +113,12 @@ export function ProjectStageSelector({
           })}
         </div>
       </div>
-      {!allowOos && (
-        <div className="mt-1.5 text-[10.5px]" style={{ color: "var(--text-muted)" }}>
-          OOS is reserved for the one-time full-portfolio test in Portfolio &amp; Layers after the project is frozen.
-        </div>
-      )}
-      {building && (
-        <div className="mt-1.5 text-[10.5px]" style={{ color: "var(--status-warning, #c98500)" }}>
-          OOS data is hidden until freeze. Build/layer the full portfolio, freeze the project, then run the one-time OOS test on the portfolio.
-        </div>
-      )}
-      {stage === "oos" && !building && !activeProject.oos_evaluated && allowOos && (
-        <div className="mt-1.5 text-[10.5px]" style={{ color: "var(--status-warning, #c98500)" }}>
-          One-time frozen OOS test: a successful run records the result permanently and unlocks deployment.
-        </div>
-      )}
-      {activeProject.oos_evaluated && (
-        <div className="mt-1.5 text-[10.5px]" style={{ color: "var(--text-muted)" }}>
-          OOS already evaluated
-          {activeProject.oos_evaluated_at ? ` (${activeProject.oos_evaluated_at.slice(0, 10)})` : ""}
-          {" "}— one-time only; project is deploy-only.
+      {notice && (
+        <div
+          className="mt-1.5 text-[10.5px]"
+          style={{ color: notice.tone === "warning" ? "var(--status-warning, #c98500)" : "var(--text-muted)" }}
+        >
+          {notice.text}
         </div>
       )}
     </div>

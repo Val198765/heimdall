@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { apiGet, apiPost, apiPut } from "@/lib/api";
+import { apiGet, apiPut } from "@/lib/api";
 
 type EngineSettings = {
   rebalance_frequency: string;
@@ -42,13 +42,6 @@ type EngineSettings = {
   futures_roll_days_before_expiry: number;
   norgate_max_workers: number;
   [key: string]: unknown;
-};
-
-type NduStatus = {
-  ndu_connected: boolean;
-  launch_mode: string;
-  auto_start_enabled: boolean;
-  supervisor_configured: boolean;
 };
 
 function booleanish(value: unknown): boolean {
@@ -98,17 +91,10 @@ function Field({
 export default function SettingsPage() {
   const [settings, setSettings] = useState<EngineSettings | null>(null);
   const [status, setStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
-  const [ndu, setNdu] = useState<NduStatus | null>(null);
-  const [nduStarting, setNduStarting] = useState(false);
   const [policyRateText, setPolicyRateText] = useState("");
   const [fxSymbolsText, setFxSymbolsText] = useState("");
   const [loadError, setLoadError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
-  const [nduMessage, setNduMessage] = useState<string | null>(null);
-
-  const refreshNdu = () => {
-    apiGet<NduStatus>("/data-status/ndu").then(setNdu).catch(() => setNdu(null));
-  };
 
   useEffect(() => {
     apiGet<EngineSettings>("/settings")
@@ -122,7 +108,6 @@ export default function SettingsPage() {
         setLoadError(String(e));
         setStatus("error");
       });
-    apiGet<NduStatus>("/data-status/ndu").then(setNdu).catch(() => setNdu(null));
   }, [reloadKey]);
 
   if (!settings) {
@@ -162,20 +147,6 @@ export default function SettingsPage() {
     }
   };
 
-  const startNdu = async () => {
-    setNduStarting(true);
-    setNduMessage(null);
-    try {
-      const res = await apiPost<{ ok: boolean; message: string }>("/data-status/ndu/start", {});
-      setNduMessage(res.ok ? null : res.message);
-      refreshNdu();
-    } catch (e) {
-      setNduMessage(`Backend error: ${String(e)}`);
-    } finally {
-      setNduStarting(false);
-    }
-  };
-
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -183,7 +154,7 @@ export default function SettingsPage() {
           <h1 className="text-sm font-semibold tracking-tight">Settings</h1>
           <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
             One place for all engine defaults. Backtests always use whole shares, dividends and
-            splits; individual pages only ask for strategy code, universe and dates.
+            splits; workflow pages only ask for strategy code, universe, fund role and dates.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -198,37 +169,7 @@ export default function SettingsPage() {
 
       {/* Norgate / data */}
       <section className="panel p-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <div className="panel-label">Data Source — Norgate Data Updater (live, no local market-data store)</div>
-            <div className="mt-1 flex items-center gap-2 text-[12px]">
-              <span
-                className="h-2 w-2 rounded-full"
-                style={{ background: ndu?.ndu_connected ? "var(--status-good)" : "var(--status-critical)" }}
-              />
-              {ndu?.ndu_connected ? "Connected to NDU" : "NDU not reachable"}
-              {ndu && (
-                <span style={{ color: "var(--text-muted)" }}>
-                  · launch mode: {ndu.launch_mode}
-                  {ndu.supervisor_configured ? " (host supervisor configured)" : ""}
-                </span>
-              )}
-            </div>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {nduMessage && (
-              <span className="text-[11px]" style={{ color: "var(--status-critical)" }}>{nduMessage}</span>
-            )}
-            <button className="rounded px-2 py-1 text-[11px]" style={{ background: "var(--panel-raised)" }} onClick={refreshNdu}>
-              Refresh
-            </button>
-            {ndu && !ndu.ndu_connected && (
-              <button className="btn-primary" onClick={() => void startNdu()} disabled={nduStarting}>
-                {nduStarting ? "Starting NDU…" : "Start NDU"}
-              </button>
-            )}
-          </div>
-        </div>
+        <div className="panel-label">Data Source — Norgate Data Updater (live, no local market-data store)</div>
         <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-3">
           <Field label="Norgate parallel fetch workers" hint="Higher = faster large index loads (local NDU HTTP API)">
             <input
@@ -242,8 +183,9 @@ export default function SettingsPage() {
           </Field>
         </div>
         <p className="mt-2 text-[10.5px]" style={{ color: "var(--text-muted)" }}>
-          Market data is requested from Norgate per run into memory and discarded. Only strategy
-          code, settings, notebooks and our own accounting ledger are stored locally.
+          NDU connection status and Start controls live in the top status bar. Market data is
+          requested from Norgate per run into memory and discarded. Only strategy code, settings,
+          notebooks and our own accounting ledger are stored locally.
         </p>
       </section>
 

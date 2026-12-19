@@ -4,33 +4,20 @@ import { useEffect, useRef, useState } from "react";
 import { apiGet } from "@/lib/api";
 import type { AccountingResult } from "@/lib/accounting";
 import { runAccountingJob, type JobProgress } from "@/lib/accounting";
+import { DEFAULT_PROJECT_END, DEFAULT_PROJECT_START } from "@/lib/dateSplits";
+import type { SavedPortfolio } from "@/lib/libraryTypes";
 import { AccountingResultPanel } from "../components/AccountingResultPanel";
 import { ProgressBar } from "../components/ProgressBar";
 import { useProjects, type SplitStage } from "../components/ProjectContext";
 import { ProjectStageSelector } from "../components/ProjectStageSelector";
-
-type SavedSleeve = {
-  name: string;
-  code: string;
-  symbols: string[] | null;
-  universe_index: string | null;
-  weight: number;
-};
-
-type SavedPortfolio = {
-  id: string;
-  name: string;
-  benchmark_symbol: string;
-  sleeves: SavedSleeve[];
-};
 
 export default function RiskPage() {
   const { activeProject, loading: projectsLoading } = useProjects();
   const loadedProjectRef = useRef<string | null>(null);
   const [portfolios, setPortfolios] = useState<SavedPortfolio[]>([]);
   const [portfolioId, setPortfolioId] = useState("");
-  const [start, setStart] = useState("2025-06-02");
-  const [end, setEnd] = useState("2026-12-15");
+  const [start, setStart] = useState(DEFAULT_PROJECT_START);
+  const [end, setEnd] = useState(DEFAULT_PROJECT_END);
   const [stage, setStage] = useState<SplitStage | "custom">("train");
   const [targetTePct, setTargetTePct] = useState(10);
   const [running, setRunning] = useState(false);

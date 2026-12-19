@@ -175,7 +175,7 @@ never-mutated record of what an agent changed and when.
 | Tool | What it does |
 |---|---|
 | `save_strategy(name, code, symbols \| universe_index, layer_type="alpha")` | Add a strategy/fund to the library — **exactly one** of `symbols` / `universe_index` required; `layer_type` is `alpha` or `beta` (single market/passive core); returns the saved strategy with its new `id` |
-| `create_project(name, start?, end?, splits?, universe_index?, benchmark_symbol?, notes?)` | Create a project workspace; Train/Validation/OOS dates are locked once created |
+| `create_project(name, start?, end?, splits?, universe_index?, benchmark_symbol?, notes?)` | Create a project workspace; Train/Validation/OOS dates are locked once created. Explicit `splits` must be contiguous (Train ends the day before Validation starts; Validation ends the day before OOS starts), or pass `start`/`end` for an automatic 60/20/20 split |
 | `update_project(project_id, ...)` | Partial update of a building project's brief/links (dates immutable; frozen/deployed projects reject changes) |
 | `freeze_project(project_id)` | Freeze a fully layered project (requires alpha fund(s), exactly one beta fund, and a layered portfolio); unlocks one-time OOS and locks all edits |
 | `deploy_project(project_id)` | Mark a frozen, OOS-evaluated project deployed to IBKR paper |

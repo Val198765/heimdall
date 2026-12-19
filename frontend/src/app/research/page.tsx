@@ -2,6 +2,8 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { apiDelete, apiGet, apiPost } from "@/lib/api";
+import { DEFAULT_PROJECT_END, DEFAULT_PROJECT_START, autoSplitDates } from "@/lib/dateSplits";
+import type { NotebookSummary } from "@/lib/libraryTypes";
 import { CodeEditor } from "../components/CodeEditor";
 import { MultiSeriesChart, type NamedSeries } from "../components/MultiSeriesChart";
 import { useProjects } from "../components/ProjectContext";
@@ -108,18 +110,18 @@ type Notebook = {
   cells: NotebookCell[];
   updated_at?: string;
 };
-type NotebookSummary = { id: string; title: string; updated_at: string; cell_count: number };
-
 const CHART_COLORS = ["var(--series-1)", "var(--series-2)", "var(--series-3)", "var(--series-4)", "var(--series-5)"];
 
 const newId = () => Math.random().toString(36).slice(2, 10);
 
 function buildMlNotebook(project: { universe_index?: string | null; splits?: { train: { start: string; end: string }; validation: { start: string; end: string }; oos: { start: string; end: string } } } | null): Notebook {
-  const splits = project?.splits ?? {
-    train: { start: "2025-06-02", end: "2026-03-04" },
-    validation: { start: "2026-03-05", end: "2026-07-21" },
-    oos: { start: "2026-07-22", end: "2026-12-15" },
-  };
+  const splits = project?.splits
+    ?? autoSplitDates(DEFAULT_PROJECT_START, DEFAULT_PROJECT_END)
+    ?? {
+      train: { start: DEFAULT_PROJECT_START, end: DEFAULT_PROJECT_START },
+      validation: { start: DEFAULT_PROJECT_START, end: DEFAULT_PROJECT_START },
+      oos: { start: DEFAULT_PROJECT_START, end: DEFAULT_PROJECT_END },
+    };
   const universe = (project?.universe_index || "S&P TSX 60").replaceAll('"', '\\"');
   return {
     title: "AI / ML Research Template",

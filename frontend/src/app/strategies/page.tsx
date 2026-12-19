@@ -3,6 +3,8 @@
 import { useEffect, useState } from "react";
 import { apiDelete, apiGet, apiPost, apiPut } from "@/lib/api";
 import type { AccountingResult } from "@/lib/accounting";
+import { DEFAULT_PROJECT_END, DEFAULT_PROJECT_START } from "@/lib/dateSplits";
+import type { SavedStrategy } from "@/lib/libraryTypes";
 import { runAccountingJob, type JobProgress } from "@/lib/accounting";
 import { AccountingResultPanel } from "../components/AccountingResultPanel";
 import { CodeEditor } from "../components/CodeEditor";
@@ -11,16 +13,6 @@ import { useProjects, type SplitStage } from "../components/ProjectContext";
 import { ProjectStageSelector } from "../components/ProjectStageSelector";
 import { SymbolTypeahead } from "../components/SymbolTypeahead";
 import { UniversePicker } from "../components/UniversePicker";
-
-type SavedStrategy = {
-  id: string;
-  name: string;
-  code: string;
-  symbols: string[] | null;
-  universe_index: string | null;
-  layer_type?: string;
-};
-
 
 const DEFAULT_CODE = `# on_rebalance receives every day's snapshot (bars with history up to and
 # including that date) and returns target weights. Backtests always use whole
@@ -54,8 +46,8 @@ export default function StrategiesPage() {
   const [universeMode, setUniverseMode] = useState<"symbols" | "index">("index");
   const [symbols, setSymbols] = useState("");
   const [universeIndex, setUniverseIndex] = useState("S&P TSX 60");
-  const [start, setStart] = useState("2025-06-02");
-  const [end, setEnd] = useState("2026-12-15");
+  const [start, setStart] = useState(DEFAULT_PROJECT_START);
+  const [end, setEnd] = useState(DEFAULT_PROJECT_END);
 
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<AccountingResult | null>(null);

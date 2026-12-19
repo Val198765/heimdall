@@ -406,7 +406,7 @@ def _research_request_error(request, *, allow_oos: bool = False) -> str | None:
         )
     if not allow_oos:
         return (
-            "OOS test is only available on the full layered portfolio (Portfolio Builder), not "
+            "OOS test is only available on the full layered portfolio (Portfolio & Layers), not "
             "on individual strategies or optimization."
         )
     if project.oos_evaluated:
@@ -419,7 +419,7 @@ def _research_request_error(request, *, allow_oos: bool = False) -> str | None:
     if not _request_matches_linked_portfolio(project, request):
         return (
             "OOS test must run on the project's saved layered portfolio (alpha + beta sleeves). "
-            "Open the linked portfolio in Portfolio Builder and run the OOS window from there."
+            "Open the linked portfolio in Portfolio & Layers and run the OOS window from there."
         )
     return None
 

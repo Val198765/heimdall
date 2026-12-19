@@ -152,11 +152,15 @@ strategies and portfolios into risk and paper trading. Persisted to `backend/dat
 `current_step` is one of `research`, `strategy`, `portfolio`, `risk`, `live`. `status` is the
 lifecycle **`building` → `frozen` → `deployed`**.
 
-**Immutable dates.** `splits` is the chronological Train/Validation/OOS framework (windows must
-satisfy `train.end < validation.start` and `validation.end < oos.start`; creation auto-splits
-the sample 60/20/20 if omitted, and `start`/`end` mirror `train.start`/`oos.end`). Dates are set
-at creation and **can never be changed afterwards**: any `PUT /{id}` containing `start`, `end`
-or `splits` returns 409 (`ProjectDateLockedError`). There is no OOS reset endpoint/function.
+**Immutable dates.** `splits` is the contiguous Train/Validation/OOS framework: the UI asks for
+four boundaries — beginning (Train start), Gate 1 (Validation start), Gate 2 (OOS start) and End
+of OOS — and derives Train (`beginning` → day before Gate 1), Validation (`Gate 1` → day before
+Gate 2) and OOS (`Gate 2` → `end`). Windows must be adjacent with no overlaps or gaps
+(`validation.start` is the day after `train.end`; `oos.start` is the day after
+`validation.end`); creation auto-splits the sample 60/20/20 if omitted, and `start`/`end` mirror
+`train.start`/`oos.end`. Dates are set at creation and **can never be changed afterwards**: any
+`PUT /{id}` containing `start`, `end` or `splits` returns 409 (`ProjectDateLockedError`). There
+is no OOS reset endpoint/function.
 
 **Building → frozen → deployed.**
 - `building` — editable brief/links; the project, linked strategies/portfolios and dates can be

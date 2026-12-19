@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { API_BASE, apiGet, apiPost } from "@/lib/api";
+import type { SavedPortfolio } from "@/lib/libraryTypes";
 import { useProjects } from "../components/ProjectContext";
 import { StatTile } from "../components/StatTile";
 import { WaterfallChart, type WaterfallItem } from "../components/WaterfallChart";
@@ -96,14 +97,6 @@ type RebalanceResponse = {
   max_gross_leverage: number;
   signal_date?: string;
   error: string | null;
-};
-
-type SavedPortfolioSleeve = { name: string; weight: number; symbols: string[] | null; universe_index: string | null };
-type SavedPortfolio = {
-  id: string;
-  name: string;
-  benchmark_symbol: string;
-  sleeves: SavedPortfolioSleeve[];
 };
 
 type ExAnteRiskMetrics = {
@@ -989,7 +982,7 @@ export default function LiveTradingPage() {
             <div className="mb-2 flex items-baseline justify-between">
               <div className="panel-label">Strategy Parameters</div>
               <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                To change sleeve weights or strategy code, use Portfolio Builder or Risk &amp; Optimization —
+                To change sleeve weights or strategy code, use Portfolio &amp; Layers or Risk &amp; Optimization —
                 this page executes the saved portfolio&apos;s latest target weights from the unified accounting
                 signal engine (whole-share, shorting and futures-roll aware, same Settings/overrides as backtests).
               </span>

@@ -4,35 +4,13 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { apiGet } from "@/lib/api";
+import type { NotebookSummary, SavedPortfolio, SavedStrategy } from "@/lib/libraryTypes";
 import {
   PROJECT_STEPS,
   useProjects,
   type Project,
   type ProjectStep,
 } from "./components/ProjectContext";
-
-type NotebookSummary = {
-  id: string;
-  title: string;
-  updated_at?: string;
-  cell_count: number;
-};
-
-type SavedStrategy = {
-  id: string;
-  name: string;
-  code: string;
-  symbols: string[] | null;
-  universe_index: string | null;
-  layer_type?: string;
-};
-
-type SavedPortfolio = {
-  id: string;
-  name: string;
-  benchmark_symbol: string;
-  sleeves: { name: string; weight: number; layer_type?: string }[];
-};
 
 type LinkedArtifacts = {
   notebooks: NotebookSummary[];
@@ -129,7 +107,7 @@ function ProjectBriefEditor({ project }: { project: Project }) {
       </div>
       {immutable && (
         <div className="mb-3 rounded border px-3 py-2 text-[11px]" style={{ borderColor: "var(--status-warning, #c98500)", color: "var(--text-secondary)" }}>
-          <b style={{ color: "var(--status-warning, #c98500)" }}>Project is frozen and immutable</b> — dates, brief, linked
+          <b style={{ color: "var(--status-warning, #c98500)" }}>Project is {project.status} and immutable</b> — dates, brief, linked
           artifacts and settings cannot be changed. It is deploy-only.
         </div>
       )}
@@ -654,7 +632,7 @@ function ProjectWorkspace({ project }: { project: Project }) {
             <p className="text-[11.5px]" style={{ color: "var(--text-muted)" }}>Loading…</p>
           ) : linked.portfolios.length === 0 ? (
             <p className="text-[11.5px]" style={{ color: "var(--text-muted)" }}>
-              No portfolio linked yet. Save a blend in Portfolio Builder to attach it to this project.
+              No portfolio linked yet. Save a blend in Portfolio &amp; Layers to attach it to this project.
             </p>
           ) : (
             <div className="flex flex-col gap-1.5">

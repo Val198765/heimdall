@@ -11,7 +11,16 @@ import {
   type ReactNode,
 } from "react";
 import { apiDelete, apiGet, apiPost, apiPut } from "@/lib/api";
-import { autoSplitDates, validateDateSplits, type DateSplits } from "@/lib/dateSplits";
+import {
+  DEFAULT_PROJECT_END,
+  DEFAULT_PROJECT_START,
+  autoSplitDates,
+  gatesFromSplits,
+  splitsFromGates,
+  validateDateGates,
+  type DateGates,
+  type DateSplits,
+} from "@/lib/dateSplits";
 
 export type ProjectStepId = "research" | "strategy" | "portfolio" | "risk" | "live";
 export type SplitStage = "train" | "validation" | "oos";
@@ -109,9 +118,7 @@ export type ProjectPatch = Partial<
 export type NewProjectInput = {
   name: string;
   description?: string;
-  start?: string | null;
-  end?: string | null;
-  splits?: DateSplits;
+  splits: DateSplits;
   universe_index?: string | null;
   benchmark_symbol?: string;
   notes?: string;
@@ -152,32 +159,29 @@ function ProjectCreateDialog({
   const [description, setDescription] = useState("");
   const [universeIndex, setUniverseIndex] = useState("S&P TSX 60");
   const [benchmark, setBenchmark] = useState("SPY");
-  const initialSplits = autoSplitDates("2025-06-02", "2026-12-15") as DateSplits;
-  const [trainStart, setTrainStart] = useState(initialSplits.train.start);
-  const [trainEnd, setTrainEnd] = useState(initialSplits.train.end);
-  const [valStart, setValStart] = useState(initialSplits.validation.start);
-  const [valEnd, setValEnd] = useState(initialSplits.validation.end);
-  const [oosStart, setOosStart] = useState(initialSplits.oos.start);
-  const [oosEnd, setOosEnd] = useState(initialSplits.oos.end);
+  const defaultSplits = autoSplitDates(DEFAULT_PROJECT_START, DEFAULT_PROJECT_END);
+  const defaultGates: DateGates = defaultSplits
+    ? gatesFromSplits(defaultSplits)
+    : { start: "2025-06-02", gate1: "2026-03-05", gate2: "2026-07-22", end: "2026-12-15" };
+  const [start, setStart] = useState(defaultGates.start);
+  const [gate1, setGate1] = useState(defaultGates.gate1);
+  const [gate2, setGate2] = useState(defaultGates.gate2);
+  const [end, setEnd] = useState(defaultGates.end);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const splits: DateSplits = {
-    train: { start: trainStart, end: trainEnd },
-    validation: { start: valStart, end: valEnd },
-    oos: { start: oosStart, end: oosEnd },
-  };
+  const gates: DateGates = { start, gate1, gate2, end };
+  const gateError = validateDateGates(gates);
+  const splits = splitsFromGates(gates);
   const autoSplit = () => {
-    const next = autoSplitDates(trainStart, oosEnd);
+    const next = autoSplitDates(start, end);
     if (!next) {
-      setError("Need a valid overall span (Train start to OOS end, at least 3 days).");
+      setError("Need a valid overall span (Beginning before End of OOS, at least 3 days).");
       return;
     }
-    setTrainEnd(next.train.end);
-    setValStart(next.validation.start);
-    setValEnd(next.validation.end);
-    setOosStart(next.oos.start);
-    setOosEnd(next.oos.end);
+    const nextGates = gatesFromSplits(next);
+    setGate1(nextGates.gate1);
+    setGate2(nextGates.gate2);
     setError(null);
   };
 
@@ -187,9 +191,8 @@ function ProjectCreateDialog({
       setError("Give the project a name.");
       return;
     }
-    const splitErr = validateDateSplits(splits);
-    if (splitErr) {
-      setError(splitErr);
+    if (!splits) {
+      setError(gateError ?? "Check the date order.");
       return;
     }
     setSaving(true);
@@ -199,8 +202,6 @@ function ProjectCreateDialog({
         name: name.trim(),
         description: description.trim(),
         splits,
-        start: splits.train.start,
-        end: splits.oos.end,
         universe_index: universeIndex.trim() || null,
         benchmark_symbol: benchmark.trim() || "SPY",
       });
@@ -282,7 +283,7 @@ function ProjectCreateDialog({
               />
             </label>
             <div className="md:col-span-2 flex items-center justify-between gap-2 pt-1">
-              <span className="panel-label">Dates — locked after creation</span>
+              <span className="panel-label">Dates — beginning, 2 gates, OOS end (locked after creation)</span>
               <button
                 type="button"
                 className="rounded px-2 py-1 text-[10.5px]"
@@ -292,23 +293,77 @@ function ProjectCreateDialog({
                 Auto-split 60 / 20 / 20
               </button>
             </div>
-            {[
-              { title: "Train", s: trainStart, e: trainEnd, setS: setTrainStart, setE: setTrainEnd },
-              { title: "Validation", s: valStart, e: valEnd, setS: setValStart, setE: setValEnd },
-              { title: "OOS test (one-time)", s: oosStart, e: oosEnd, setS: setOosStart, setE: setOosEnd },
-            ].map((w) => (
-              <div key={w.title} className="rounded border p-2 md:col-span-2" style={{ borderColor: "var(--border)" }}>
-                <div className="mb-1 text-[10.5px] font-semibold">{w.title}</div>
-                <div className="grid grid-cols-2 gap-2">
-                  <input type="date" className="input" value={w.s} onChange={(e) => w.setS(e.target.value)} aria-label={`${w.title} start`} />
-                  <input type="date" className="input" value={w.e} onChange={(e) => w.setE(e.target.value)} aria-label={`${w.title} end`} />
-                </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 md:col-span-2">
+              <label className="block">
+                <span className="panel-label mb-1 block">Beginning — Train start</span>
+                <input
+                  type="date"
+                  className="input"
+                  value={start}
+                  max={end || undefined}
+                  onChange={(e) => { setStart(e.target.value); setError(null); }}
+                  aria-label="Beginning (Train start)"
+                />
+              </label>
+              <label className="block">
+                <span className="panel-label mb-1 block">Gate 1 — Validation starts</span>
+                <input
+                  type="date"
+                  className="input"
+                  value={gate1}
+                  min={start || undefined}
+                  max={end || undefined}
+                  onChange={(e) => { setGate1(e.target.value); setError(null); }}
+                  aria-label="Gate 1 (Validation starts)"
+                />
+              </label>
+              <label className="block">
+                <span className="panel-label mb-1 block">Gate 2 — OOS starts</span>
+                <input
+                  type="date"
+                  className="input"
+                  value={gate2}
+                  min={gate1 || undefined}
+                  max={end || undefined}
+                  onChange={(e) => { setGate2(e.target.value); setError(null); }}
+                  aria-label="Gate 2 (OOS starts)"
+                />
+              </label>
+              <label className="block">
+                <span className="panel-label mb-1 block">End of OOS — last day</span>
+                <input
+                  type="date"
+                  className="input"
+                  value={end}
+                  min={start || undefined}
+                  onChange={(e) => { setEnd(e.target.value); setError(null); }}
+                  aria-label="End of OOS"
+                />
+              </label>
+            </div>
+            {splits ? (
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3 md:col-span-2">
+                {[
+                  { title: "Train", accent: "var(--series-1)", range: splits.train },
+                  { title: "Validation", accent: "var(--series-2)", range: splits.validation },
+                  { title: "OOS test (one-time)", accent: "var(--status-warning, #c98500)", range: splits.oos },
+                ].map((w) => (
+                  <div key={w.title} className="rounded border p-2" style={{ borderColor: "var(--border)" }}>
+                    <div className="mb-0.5 text-[10px] font-semibold" style={{ color: w.accent }}>{w.title}</div>
+                    <div className="tabular text-[11px]">{w.range.start} → {w.range.end}</div>
+                  </div>
+                ))}
               </div>
-            ))}
+            ) : (
+              <p className="md:col-span-2 text-[10.5px]" style={{ color: "var(--status-critical)" }}>
+                {gateError}
+              </p>
+            )}
           </div>
           <p className="text-[10.5px] leading-snug" style={{ color: "var(--text-muted)" }}>
-            Train fits models, Validation compares variants, and OOS is a one-time test only
-            unlocked after the layered project is frozen. Once created, dates cannot be changed.
+            Train ends the day before Gate 1; Validation ends the day before Gate 2. Train fits
+            models, Validation compares variants, and OOS is a one-time test only unlocked after
+            the layered project is frozen. Once created, dates cannot be changed.
           </p>
           {error && <p className="text-[11.5px]" style={{ color: "var(--status-critical)" }}>{error}</p>}
           <div className="flex items-center justify-end gap-2 border-t pt-3" style={{ borderColor: "var(--border)" }}>
@@ -401,13 +456,11 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
     const payload: Record<string, unknown> = {
       name: input.name,
       description: input.description ?? "",
+      splits: input.splits,
       universe_index: input.universe_index ?? null,
       benchmark_symbol: input.benchmark_symbol || "SPY",
       notes: input.notes ?? "",
     };
-    if (input.splits) payload.splits = input.splits;
-    if (input.start) payload.start = input.start;
-    if (input.end) payload.end = input.end;
     const created = await apiPost<Project>("/projects", payload);
     setProjects((prev) => [...prev, created]);
     setActiveProjectId(created.id);
@@ -419,7 +472,7 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
       if (!activeProjectId) return null;
       const active = projects.find((p) => p.id === activeProjectId);
       if (active && active.status !== "building") {
-        throw new Error("Project is frozen and immutable.");
+        throw new Error(`Project is ${active.status} and immutable.`);
       }
       const updated = await apiPut<Project>(`/projects/${activeProjectId}`, patch);
       setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));

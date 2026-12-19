@@ -81,7 +81,7 @@ def test_projects_crud_and_partial_updates(client: TestClient, monkeypatch, tmp_
         {
             "splits": {
                 "train": {"start": "2025-06-02", "end": "2025-12-31"},
-                "validation": {"start": "2026-01-02", "end": "2026-06-30"},
+                "validation": {"start": "2026-01-01", "end": "2026-06-30"},
                 "oos": {"start": "2026-07-01", "end": "2026-12-15"},
             }
         },

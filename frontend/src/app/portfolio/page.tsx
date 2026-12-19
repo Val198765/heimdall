@@ -4,19 +4,12 @@ import { useEffect, useRef, useState } from "react";
 import { apiDelete, apiGet, apiPost, apiPut } from "@/lib/api";
 import type { AccountingResult } from "@/lib/accounting";
 import { runAccountingJob, type JobProgress } from "@/lib/accounting";
+import { DEFAULT_PROJECT_END, DEFAULT_PROJECT_START } from "@/lib/dateSplits";
+import type { SavedPortfolio, SavedStrategy } from "@/lib/libraryTypes";
 import { AccountingResultPanel } from "../components/AccountingResultPanel";
 import { ProgressBar } from "../components/ProgressBar";
 import { useProjects, type SplitStage } from "../components/ProjectContext";
 import { ProjectStageSelector } from "../components/ProjectStageSelector";
-
-type SavedStrategy = {
-  id: string;
-  name: string;
-  code: string;
-  symbols: string[] | null;
-  universe_index: string | null;
-  layer_type?: string;
-};
 
 type Sleeve = {
   key: string;
@@ -26,21 +19,6 @@ type Sleeve = {
   universe_index: string | null;
   weight: number;
   layer_type: "alpha" | "beta";
-};
-
-type SavedPortfolio = {
-  id: string;
-  name: string;
-  benchmark_symbol: string;
-  compare_benchmark_symbols: string[];
-  sleeves: {
-    name: string;
-    code: string;
-    symbols: string[] | null;
-    universe_index: string | null;
-    weight: number;
-    layer_type?: string;
-  }[];
 };
 
 const newKey = () => Math.random().toString(36).slice(2, 10);
@@ -62,8 +40,8 @@ export default function PortfolioPage() {
   const [benchmark, setBenchmark] = useState("SPY");
   const [sleeves, setSleeves] = useState<Sleeve[]>([]);
   const projectLocked = Boolean(activeProject && activeProject.status !== "building");
-  const [start, setStart] = useState("2025-06-02");
-  const [end, setEnd] = useState("2026-12-15");
+  const [start, setStart] = useState(DEFAULT_PROJECT_START);
+  const [end, setEnd] = useState(DEFAULT_PROJECT_END);
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<AccountingResult | null>(null);
   const [progress, setProgress] = useState<JobProgress | null>(null);

@@ -67,10 +67,20 @@ class DateSplits(BaseModel):
                 "Training must end before Validation starts "
                 f"({self.train.end} is not before {self.validation.start})."
             )
+        if val_start != train_end + timedelta(days=1):
+            raise ValueError(
+                "Date splits must be contiguous: Validation must start the day after Training ends "
+                f"(Training ends {self.train.end}, Validation starts {self.validation.start})."
+            )
         if not val_end < oos_start:
             raise ValueError(
                 "Validation must end before the OOS test starts "
                 f"({self.validation.end} is not before {self.oos.start})."
+            )
+        if oos_start != val_end + timedelta(days=1):
+            raise ValueError(
+                "Date splits must be contiguous: OOS must start the day after Validation ends "
+                f"(Validation ends {self.validation.end}, OOS starts {self.oos.start})."
             )
         return self
 

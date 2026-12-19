@@ -38,7 +38,7 @@ def test_default_date_splits_handles_short_sample_and_rejects_tiny_range():
         default_date_splits("2025-02-01", "2025-01-01")
 
 
-def test_date_splits_reject_overlap_or_bad_date_order():
+def test_date_splits_reject_overlap_gaps_or_bad_date_order():
     with pytest.raises(ValueError, match="Training must end before Validation"):
         DateSplits(
             train={"start": "2025-01-01", "end": "2025-06-01"},
@@ -51,6 +51,27 @@ def test_date_splits_reject_overlap_or_bad_date_order():
             validation={"start": "2025-03-02", "end": "2025-09-01"},
             oos={"start": "2025-08-01", "end": "2025-12-01"},
         )
+    # Gaps between phases are rejected too: Validation/OOS must start the day after the prior phase.
+    with pytest.raises(ValueError, match="contiguous: Validation must start the day after"):
+        DateSplits(
+            train={"start": "2025-01-01", "end": "2025-03-01"},
+            validation={"start": "2025-03-03", "end": "2025-06-01"},
+            oos={"start": "2025-06-02", "end": "2025-12-01"},
+        )
+    with pytest.raises(ValueError, match="contiguous: OOS must start the day after"):
+        DateSplits(
+            train={"start": "2025-01-01", "end": "2025-03-01"},
+            validation={"start": "2025-03-02", "end": "2025-06-01"},
+            oos={"start": "2025-06-03", "end": "2025-12-01"},
+        )
+    # Contiguous splits pass.
+    ok = DateSplits(
+        train={"start": "2025-01-01", "end": "2025-03-01"},
+        validation={"start": "2025-03-02", "end": "2025-06-01"},
+        oos={"start": "2025-06-02", "end": "2025-12-01"},
+    )
+    assert ok.train.end == "2025-03-01" and ok.validation.start == "2025-03-02"
+    assert ok.validation.end == "2025-06-01" and ok.oos.start == "2025-06-02"
 
 
 def test_validate_stage_window_requires_exact_configured_dates():

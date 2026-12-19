@@ -13,6 +13,7 @@ from app.api.data_status import router as data_status_router
 from app.api.live import router as live_router
 from app.api.portfolio import router as portfolio_router
 from app.api.portfolio_library import router as portfolio_library_router
+from app.api.projects import router as projects_router
 from app.api.risk import router as risk_router
 from app.api.research import router as research_router
 from app.api.routes import router
@@ -29,6 +30,16 @@ from app.data.ndu_control import auto_start_ndu_if_needed
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Seed/update normal Strategy Library entries with new example strategies once per catalogue
+    # version (never overwrites user strategies; marker prevents re-adding deleted examples).
+    if "PYTEST_CURRENT_TEST" not in os.environ:
+        try:
+            from app.core.strategy_examples import sync_example_library
+
+            sync_example_library()
+        except Exception:  # noqa: BLE001 - example seeding must never block startup
+            pass
+
     # Try to bring the Norgate Data Updater up in the background if it isn't reachable. Skipped
     # under pytest so hermetic tests never launch host applications or wait on the NDU socket.
     if settings.ndu_auto_start and "PYTEST_CURRENT_TEST" not in os.environ:
@@ -72,6 +83,7 @@ app.include_router(accounting_router, prefix="/api")
 app.include_router(research_router, prefix="/api")
 app.include_router(portfolio_router, prefix="/api")
 app.include_router(portfolio_library_router, prefix="/api")
+app.include_router(projects_router, prefix="/api")
 app.include_router(risk_router, prefix="/api")
 app.include_router(strategy_library_router, prefix="/api")
 app.include_router(universes_router, prefix="/api")

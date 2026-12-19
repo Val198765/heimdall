@@ -8,6 +8,7 @@ import json
 import threading
 import uuid
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, model_validator
 
@@ -25,6 +26,9 @@ class SavedStrategy(BaseModel):
     code: str
     symbols: list[str] | None = None
     universe_index: str | None = None
+    # Fund role in a project: alpha funds are active return sleeves; one beta fund is the
+    # passive/market core. Portfolio Builder preserves this role when adding sleeves.
+    layer_type: Literal["alpha", "beta"] = "alpha"
 
     @model_validator(mode="after")
     def _exactly_one_universe_source(self) -> "SavedStrategy":
@@ -48,6 +52,39 @@ def _save_all(strategies: list[SavedStrategy]) -> None:
 
 def list_strategies() -> list[SavedStrategy]:
     return _load_all()
+
+
+def add_examples_if_missing(examples: list[dict]) -> list[SavedStrategy]:
+    """Append example strategies whose ``id`` (or name) is not already in the library.
+
+    Used by ``strategy_examples.sync_example_library`` on startup so new example models reach
+    existing Docker/native libraries without overwriting any user-saved or edited strategy.
+    """
+    added: list[SavedStrategy] = []
+    with _lock:
+        strategies = _load_all()
+        existing_ids = {s.id for s in strategies}
+        existing_names = {s.name for s in strategies}
+        for ex in examples:
+            ex_id = str(ex.get("id") or "")
+            ex_name = str(ex.get("name") or "")
+            if not ex_name or ex_id in existing_ids or ex_name in existing_names:
+                continue
+            strategy = SavedStrategy(
+                id=ex_id or "",
+                name=ex_name,
+                code=str(ex.get("code") or ""),
+                symbols=ex.get("symbols"),
+                universe_index=ex.get("universe_index"),
+                layer_type=ex.get("layer_type") or "alpha",
+            )
+            strategies.append(strategy)
+            existing_ids.add(strategy.id)
+            existing_names.add(strategy.name)
+            added.append(strategy)
+        if added:
+            _save_all(strategies)
+    return added
 
 
 def create_strategy(strategy: SavedStrategy) -> SavedStrategy:

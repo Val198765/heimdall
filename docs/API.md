@@ -95,13 +95,94 @@ Builder and Risk & Optimization.
   "name": "Dow EW",
   "code": "def on_rebalance(snapshot):\n    ...",
   "symbols": null,
-  "universe_index": "Dow Jones Industrial Average"
+  "universe_index": "Dow Jones Industrial Average",
+  "layer_type": "alpha"
 }
 ```
 
-`GET` returns the full list. `POST` creates one (`id` is server-assigned, ignored if sent).
-`PUT /{id}` replaces one; 404 if the id doesn't exist. `DELETE /{id}` removes one; 404 if
-missing, otherwise `{"ok": true}`.
+`layer_type` is `"alpha"` (active fund sleeve, default) or `"beta"` (the single market/passive
+core fund a project may have). `GET` returns the full list. `POST` creates one (`id` is
+server-assigned, ignored if sent). `PUT /{id}` replaces one; 404 if the id doesn't exist.
+`DELETE /{id}` removes one; 404 if missing, otherwise `{"ok": true}`. A strategy linked to a
+frozen/deployed project rejects PUT/DELETE with 409 (the project and its artifacts are
+immutable).
+
+---
+
+## `GET /projects` / `POST /projects` / `GET /projects/{id}` / `PUT /projects/{id}` / `DELETE /projects/{id}`
+
+CRUD for the project workspace — the durable thread linking one research notebook through
+strategies and portfolios into risk and paper trading. Persisted to `backend/data/projects.json`
+(app-owned metadata only; no market data).
+
+**Schema (`SavedProject`)**
+```json
+{
+  "id": "a1b2c3...",
+  "name": "TSX Momentum Study",
+  "description": "Research momentum effects in the S&P/TSX 60.",
+  "current_step": "research",
+  "start": "2025-06-02",
+  "end": "2026-12-15",
+  "splits": {
+    "train": {"start": "2025-06-02", "end": "2026-03-04"},
+    "validation": {"start": "2026-03-05", "end": "2026-07-21"},
+    "oos": {"start": "2026-07-22", "end": "2026-12-15"}
+  },
+  "universe_index": "S&P TSX 60",
+  "benchmark_symbol": "$SPTSX60TR.ca",
+  "notebook_ids": ["nb-1"],
+  "strategy_ids": ["st-1"],
+  "portfolio_ids": ["pf-1"],
+  "notes": "",
+  "status": "building",
+  "frozen_at": null,
+  "deployed_at": null,
+  "deployment": {},
+  "oos_evaluated": false,
+  "oos_evaluated_at": null,
+  "oos_evaluation_run_id": null,
+  "oos_evaluation_kind": null,
+  "oos_evaluation_name": null,
+  "oos_evaluation_summary": {},
+  "created_at": "2026-12-19T...",
+  "updated_at": "2026-12-19T..."
+}
+```
+`current_step` is one of `research`, `strategy`, `portfolio`, `risk`, `live`. `status` is the
+lifecycle **`building` → `frozen` → `deployed`**.
+
+**Immutable dates.** `splits` is the chronological Train/Validation/OOS framework (windows must
+satisfy `train.end < validation.start` and `validation.end < oos.start`; creation auto-splits
+the sample 60/20/20 if omitted, and `start`/`end` mirror `train.start`/`oos.end`). Dates are set
+at creation and **can never be changed afterwards**: any `PUT /{id}` containing `start`, `end`
+or `splits` returns 409 (`ProjectDateLockedError`). There is no OOS reset endpoint/function.
+
+**Building → frozen → deployed.**
+- `building` — editable brief/links; the project, linked strategies/portfolios and dates can be
+  edited. OOS data is **hidden and inaccessible everywhere**: accounting run requests touching
+  or ending on/after `splits.oos.start` are rejected, research notebook execution is capped at
+  Validation end, and the research explorer rejects requests extending past Validation end.
+- `POST /projects/{id}/freeze` — validates the project is fully layered (≥ 1 linked `alpha`
+  strategy, **exactly 1** linked `beta` strategy, and a linked portfolio with both alpha and beta
+  sleeves), then sets `status="frozen"` and `frozen_at`. Frozen projects are **immutable /
+  deploy-only**: any `PUT /projects/{id}`, or edit/delete of a linked notebook, strategy or
+  portfolio, returns 409 (`ProjectLockedError`). Freezing unlocks the one-time OOS test.
+- `POST /projects/{id}/deploy` — requires `status="frozen"` and `oos_evaluated=true`; sets
+  `status="deployed"`, `deployed_at` and `deployment` (IBKR paper mode, linked portfolio id).
+  Deployed projects remain immutable/deploy-only. Attempting to freeze/deploy an already
+  frozen/deployed project (or deploy before OOS) returns 400.
+- `DELETE /projects/{id}` — permanently deletes the project workspace (linked notebooks,
+  strategies and portfolios are not deleted); 404 if missing, otherwise `{"ok": true}`.
+
+**One-time OOS evaluation**: the accounting run endpoints accept optional `project_id` and
+`split_stage` (`"train" | "validation" | "oos"`). When supplied, request dates must exactly
+match the project's split window. While building, windows touching OOS are rejected; after
+freeze, only the one-time `oos` run on the **saved linked layered portfolio** via
+`/accounting/portfolio/*` is allowed (strategy/optimize OOS requests return 409-style request
+errors). A successful frozen OOS run records `oos_evaluated=true` with the run id, kind and
+metrics summary; repeat OOS runs and all other runs after freeze are rejected. There is no
+reset — deployment is the only next step.
 
 ---
 
@@ -376,11 +457,15 @@ accounting model, Norgate live-fetch behaviour and limitations.
   `start` and `end` computed from Norgate `Current & Past` membership flags.
 - `GET /api/research/symbols/{symbol}?start=&end=&limit=` — instrument metadata, summary stats,
   chart series, recent bars, dividends and split events from live Norgate data.
-- `POST /api/research/execute` — run one notebook cell `{code, session_id?}` with restricted
-  builtins, `pd`/`np`, live `data` helpers (`bars`, `search`, `instrument`, `indices`,
-  `index_members`, `index_details`) and `plot()`. Same `session_id` keeps Python variables
-  between cells (in-memory kernel, 64-session bounded cache); response includes stdout, error,
-  and a rich `result_type` (`chart`, `table`, `json`, `text`, `value`, `none`).
+- `POST /api/research/execute` — run one notebook cell `{code, session_id?, project_id?}` with
+  restricted builtins, `pd`/`np`, live `data` helpers (`bars`, `search`, `instrument`,
+  `indices`, `index_members`, `index_details`), `plot()` and the `ml` research framework. Same
+  `session_id` keeps Python variables between cells (in-memory kernel, 64-session bounded
+  cache); response includes stdout, error, and a rich `result_type` (`chart`, `table`, `json`,
+  `text`, `value`, `none`). When `project_id` is a **building** project, data access is capped
+  at Validation end — any code loading data at/after `oos.start` raises a permission error, so
+  OOS data is never observable before freeze. Notebooks linked to frozen/deployed projects are
+  read-only (edits/deletes return 409); frozen notebooks execute guarded code normally.
 - `POST /api/research/notebooks/{id}/kernel/reset` — clear a notebook session's variables.
 - `GET/POST /api/research/notebooks`, `GET/DELETE /api/research/notebooks/{id}` — saved notebooks
   in `backend/data/notebooks.json` (our own notes/code, not market data).
@@ -391,8 +476,8 @@ Execution, cash, leverage, currency and delisting defaults now come from `GET/PU
 (`EngineSettings`). Pages send only code/universe/dates.
 
 - `POST /api/accounting/backtest/run` — `{code, symbols|universe_index, start, end, lookback_days?, rebalance_frequency?}` -> ledger-backed whole-share backtest result. Warmup history is fetched before `start`; if the data source lacks it, the effective start shifts forward to `data_coverage_start + WARMUP_DAYS` and `diagnostics.warmup` reports `{requested_start, effective_start, data_coverage_start, warmup_days, start_adjusted}` (portfolio/optimize runs also include per-sleeve detail). `diagnostics.execution_capacity` reports average/max gross exposure, cash, capped orders, expired residuals and min-ADV rejections, with `capacity_limited=true` when a trading strategy was materially under-invested by liquidity/capacity constraints.
-- `POST /api/accounting/portfolio/run` — `{sleeves:[{name,code,symbols|universe_index,weight}], start, end}` -> blend sleeve target weights and run one ledger simulation.
-- `POST /api/accounting/optimize` — same as portfolio plus `optimize_mode` (`risk_aversion` or `target_te`), `risk_aversion`, `target_tracking_error`, optional per-sleeve `bounds`; sleeve returns come from the ledger engine, then the optimized blend is re-simulated.
+- `POST /api/accounting/portfolio/run` — `{sleeves:[{name,code,symbols|universe_index,weight,layer_type?}], start, end}` -> blend sleeve target weights and run one ledger simulation. Sleeves carry `layer_type` (`alpha` | `beta`); frozen-project OOS runs must match the saved linked layered portfolio (alpha + beta sleeves).
+- `POST /api/accounting/optimize` — same as portfolio plus `optimize_mode` (default `target_te`; `risk_aversion` remains accepted for backward compatibility), `target_tracking_error`, legacy `risk_aversion`, optional per-sleeve `bounds`; sleeve returns come from the ledger engine, then the optimized blend is re-simulated. The Risk & Optimization UI optimizes to a target tracking error. Also accepts optional `project_id`/`split_stage` for Train/Validation/one-time OOS runs.
 - Local market-data cache/sync endpoints (`/data-status/auto-sync*`) are removed; `/data-coverage` is a static empty compatibility shape.
 
 ## Accounting background jobs / progress
@@ -406,7 +491,7 @@ Execution, cash, leverage, currency and delisting defaults now come from `GET/PU
 
 ## Strategy examples & per-strategy settings
 
-- There is no separate examples endpoint: `backend/data/strategies.json` ships seeded with 11 example strategies as normal `GET /api/strategy-library` entries (editable/saveable/deletable like any strategy).
+- There is no separate examples endpoint: `backend/data/strategies.json` ships seeded with 15 example strategies (including 3 ML examples and a Beta core fund) as normal `GET /api/strategy-library` entries (editable/saveable/deletable like any strategy, each with a `layer_type` of `alpha`/`beta`).
 - Strategy code may declare `STRATEGY_SETTINGS = {...}` (or uppercase top-level constants such as `MAX_GROSS_LEVERAGE = 1.5`, `MIN_CASH_PCT = 0.05`) to override Settings for that run only; global Settings are not modified. Single-strategy runs honor all allowed fields; multi-sleeve books use global book-level execution/cash settings while each sleeve may set its own rebalance frequency / warmup.
 
 ## Run artifacts, daily holdings, ledger & exports

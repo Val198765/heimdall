@@ -253,6 +253,123 @@ def test_research_api_search_symbol_index_and_notebooks(client: TestClient, monk
     assert r.status_code == 404
 
 
+def test_project_gates_oos_data_until_frozen(client: TestClient, monkeypatch, service, tmp_path):
+    import app.api.research as research_api
+    from app.core import portfolio_store, project_store, strategy_store
+
+    monkeypatch.setattr(research_api, "get_research_service", lambda: service)
+    monkeypatch.setattr(research_api, "_executor", None)
+    monkeypatch.setattr(project_store, "PROJECTS_PATH", tmp_path / "projects.json")
+    monkeypatch.setattr(strategy_store, "STRATEGIES_PATH", tmp_path / "strategies.json")
+    monkeypatch.setattr(portfolio_store, "PORTFOLIOS_PATH", tmp_path / "portfolios.json")
+
+    created = client.post(
+        "/api/projects",
+        json={
+            "name": "Research Guard Project",
+            "splits": {
+                "train": {"start": "2024-12-02", "end": "2025-01-31"},
+                "validation": {"start": "2025-02-03", "end": "2025-03-31"},
+                "oos": {"start": "2025-04-01", "end": "2025-05-16"},
+            },
+        },
+    )
+    assert created.status_code == 200, created.text
+    pid = created.json()["id"]
+
+    # Building: research explorer and notebook execution are capped at Validation end.
+    blocked_symbol = client.get(
+        "/api/research/symbols/RY.ca",
+        params={"project_id": pid, "start": "2024-12-02", "end": "2025-04-01"},
+    )
+    assert blocked_symbol.status_code == 403
+    assert "OOS data is locked" in blocked_symbol.json()["detail"]
+    blocked_index = client.get(
+        "/api/research/indices/S&P TSX 60",
+        params={"project_id": pid, "end": "2025-04-01"},
+    )
+    assert blocked_index.status_code == 403
+    blocked_cell = client.post(
+        "/api/research/execute",
+        json={
+            "code": "data.bars('RY.ca', start='2024-12-02', end='2025-04-01')",
+            "project_id": pid,
+        },
+    ).json()
+    assert blocked_cell["ok"] is False and "OOS data is locked" in blocked_cell["error"]
+    allowed_cell = client.post(
+        "/api/research/execute",
+        json={
+            "code": "data.bars('RY.ca', start='2024-12-02', end='2025-03-31')",
+            "project_id": pid,
+        },
+    ).json()
+    assert allowed_cell["ok"] is True
+
+    # Create and link the layered artifacts needed to freeze (plus a notebook to lock).
+    notebook = client.post(
+        "/api/research/notebooks",
+        json={"id": "nb-guard", "title": "Guarded notebook", "cells": []},
+    ).json()
+    alpha = client.post(
+        "/api/strategy-library",
+        json={"name": "Guard Alpha", "code": "def on_rebalance(snapshot): return {}",
+              "universe_index": "S&P TSX 60", "layer_type": "alpha"},
+    ).json()
+    beta = client.post(
+        "/api/strategy-library",
+        json={"name": "Guard Beta", "code": "def on_rebalance(snapshot): return {}",
+              "universe_index": "S&P TSX 60", "layer_type": "beta"},
+    ).json()
+    sleeve_code = "def on_rebalance(snapshot): return {}"
+    portfolio = client.post(
+        "/api/portfolio-library",
+        json={
+            "name": "Guard Portfolio",
+            "benchmark_symbol": "SPY",
+            "compare_benchmark_symbols": [],
+            "sleeves": [
+                {"name": "Guard Alpha", "code": sleeve_code, "symbols": None,
+                 "universe_index": "S&P TSX 60", "weight": 0.6, "layer_type": "alpha"},
+                {"name": "Guard Beta", "code": sleeve_code, "symbols": None,
+                 "universe_index": "S&P TSX 60", "weight": 0.4, "layer_type": "beta"},
+            ],
+        },
+    ).json()
+    linked = client.put(
+        f"/api/projects/{pid}",
+        json={
+            "notebook_ids": [notebook["id"]],
+            "strategy_ids": [alpha["id"], beta["id"]],
+            "portfolio_ids": [portfolio["id"]],
+        },
+    )
+    assert linked.status_code == 200, linked.text
+    frozen = client.post(f"/api/projects/{pid}/freeze")
+    assert frozen.status_code == 200, frozen.text
+
+    # Frozen: linked notebook is read-only, OOS data becomes accessible to guarded cells.
+    locked_save = client.post(
+        "/api/research/notebooks",
+        json={"id": "nb-guard", "title": "Changed", "cells": []},
+    )
+    assert locked_save.status_code == 409
+    assert client.delete("/api/research/notebooks/nb-guard").status_code == 409
+    oos_cell = client.post(
+        "/api/research/execute",
+        json={
+            "code": "data.bars('RY.ca', start='2024-12-02', end='2025-05-16')",
+            "project_id": pid,
+        },
+    ).json()
+    assert oos_cell["ok"] is True
+    oos_symbol = client.get(
+        "/api/research/symbols/RY.ca",
+        params={"project_id": pid, "start": "2024-12-02", "end": "2025-05-16"},
+    )
+    assert oos_symbol.status_code == 200
+
+
 def test_notebook_executor_persists_variables_per_session(service):
     ex = NotebookExecutor(service)
     assert ex.execute("x = 21", session_id="nb-1")["ok"] is True

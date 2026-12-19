@@ -2,8 +2,9 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { apiGet, apiPost } from "@/lib/api";
+import { PROJECT_STEPS, useProjects, type Project } from "./ProjectContext";
 
 const NAV_STATUS_REFRESH_MS = 20_000;
 const AUTO_REFRESH_STORAGE_KEY = "heimdall.autoRefreshConnections";
@@ -30,51 +31,41 @@ function StatusDot({ label, ok, detail }: { label: string; ok: boolean | null; d
   );
 }
 
-const SECTIONS = [
-  {
-    heading: "Research",
-    items: [
-      { href: "/", label: "Overview" },
-      { href: "/research", label: "Research Lab" },
-      { href: "/strategies", label: "Strategy Console" },
-      { href: "/portfolio", label: "Portfolio Builder" },
-      { href: "/risk", label: "Risk & Optimization" },
-    ],
-  },
-  {
-    heading: "Execution",
-    items: [
-      { href: "/live", label: "Live Trading" },
-      ...(process.env.NEXT_PUBLIC_AGENT_ENABLED === "true"
-        ? [{ href: "/assistant", label: "Assistant" }]
-        : []),
-    ],
-  },
-  {
-    heading: "System",
-    items: [{ href: "/settings", label: "Settings" }],
-  },
-];
+function stepArtifactCount(project: Project | null, stepId: string): number | null {
+  if (!project) return null;
+  if (stepId === "research") return project.notebook_ids.length;
+  if (stepId === "strategy") return project.strategy_ids.length;
+  if (stepId === "portfolio") return project.portfolio_ids.length;
+  return null;
+}
 
 export function NavShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
+  const {
+    projects,
+    activeProject,
+    loading: projectsLoading,
+    selectProject,
+    updateProject,
+    openNewProject,
+  } = useProjects();
   const [now, setNow] = useState<Date | null>(null);
   const [conn, setConn] = useState<ConnectionState>(EMPTY_STATE);
-  // Lazy initializer instead of a localStorage-read effect -- the read happens once at mount
-  // during render, so the synchronous setState-in-effect lint (react-hooks v6) is avoided.
-  // Guarded for static prerendering: client components are also rendered on the server
-  // (`next build` prerenders /_not-found and the shell), where `window` does not exist.
   const [nduStarting, setNduStarting] = useState(false);
   const [nduMessage, setNduMessage] = useState<string | null>(null);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(() => {
-    // Default OFF: the auto-refresh polls /data-status and /live/account every 20s, which is
-    // chatty for the IBKR client --
-    // opt in deliberately. A previously-stored explicit choice is honored.
-    // Guarded for static prerendering: `window` does not exist during `next build`.
     if (typeof window === "undefined") return false;
     const stored = window.localStorage.getItem(AUTO_REFRESH_STORAGE_KEY);
     return stored === null ? false : stored === "true";
   });
+
+  const orderedProjects = useMemo(
+    () =>
+      [...projects].sort((a, b) =>
+        String(b.updated_at || "").localeCompare(String(a.updated_at || ""))
+      ),
+    [projects]
+  );
 
   useEffect(() => {
     const t = setInterval(() => setNow(new Date()), 1000);
@@ -111,9 +102,6 @@ export function NavShell({ children }: { children: React.ReactNode }) {
   }, [refreshConnections]);
 
   useEffect(() => {
-    // Defer the first fetch off the effect body (set-state-in-effect lint) -- always fetch
-    // once on mount/dependency change, then poll only when autoRefresh is on, and only while
-    // the tab is visible (a hidden tab shouldn't keep hammering the API / IBKR every 20s).
     const first = setTimeout(() => {
       void refreshConnections();
     }, 0);
@@ -132,6 +120,25 @@ export function NavShell({ children }: { children: React.ReactNode }) {
     };
   }, [autoRefresh, refreshConnections]);
 
+  const pathStep = useMemo(
+    () => PROJECT_STEPS.find((step) => step.href === pathname)?.id ?? null,
+    [pathname]
+  );
+  const activeProjectId = activeProject?.id ?? null;
+  const activeProjectStep = activeProject?.current_step ?? null;
+  const activeProjectStatus = activeProject?.status ?? null;
+
+  // Keep the project's saved workflow stage aligned with the page being visited (editable
+  // projects only; frozen/deployed projects are immutable).
+  useEffect(() => {
+    if (!pathStep || !activeProjectId || activeProjectStep === pathStep) return;
+    if (activeProjectStatus !== "building") return;
+    const timer = setTimeout(() => {
+      void updateProject({ current_step: pathStep }).catch(() => {});
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [pathStep, activeProjectId, activeProjectStep, activeProjectStatus, updateProject]);
+
   const toggleAutoRefresh = () => {
     setAutoRefresh((prev) => {
       const next = !prev;
@@ -140,10 +147,16 @@ export function NavShell({ children }: { children: React.ReactNode }) {
     });
   };
 
+  const navLinkStyle = (active: boolean) => ({
+    color: active ? "var(--text-primary)" : "var(--text-secondary)",
+    background: active ? "var(--panel-raised)" : "transparent",
+    borderLeft: active ? "2px solid var(--series-1)" : "2px solid transparent",
+  });
+
   return (
     <div className="app-shell flex h-screen w-full overflow-hidden" style={{ background: "var(--plane)" }}>
       <aside
-        className="flex w-48 shrink-0 flex-col border-r"
+        className="flex w-52 shrink-0 flex-col border-r"
         style={{ borderColor: "var(--border)" }}
       >
         <div
@@ -152,32 +165,106 @@ export function NavShell({ children }: { children: React.ReactNode }) {
         >
           <span className="text-sm font-bold tracking-tight">HEIMDALL</span>
         </div>
+
+        <div className="border-b px-3 py-3" style={{ borderColor: "var(--border)" }}>
+          <div className="panel-label mb-1.5">Project</div>
+          <select
+            className="input text-[11.5px]"
+            value={activeProject?.id ?? ""}
+            disabled={projectsLoading}
+            onChange={(e) => selectProject(e.target.value || null)}
+            aria-label="Active project"
+          >
+            {orderedProjects.length === 0 && <option value="">No projects yet</option>}
+            {orderedProjects.map((project) => (
+              <option key={project.id} value={project.id}>
+                {project.name}
+              </option>
+            ))}
+          </select>
+          <button
+            onClick={openNewProject}
+            className="mt-1.5 w-full rounded px-2 py-1 text-[11px]"
+            style={{ background: "var(--panel-raised)", color: "var(--series-1)" }}
+          >
+            + New project
+          </button>
+        </div>
+
         <nav className="flex-1 overflow-y-auto py-2">
-          {SECTIONS.map((section) => (
-            <div key={section.heading} className="mb-4">
-              <div className="panel-label px-3 pb-1.5">{section.heading}</div>
-              {section.items.map((item) => {
-                const active = pathname === item.href;
-                return (
-                    <Link
-                      key={item.href}
-                      href={item.href}
-                      className="block px-3 py-1.5 text-[12.5px] transition-colors"
-                      style={{
-                        color: active ? "var(--text-primary)" : "var(--text-secondary)",
-                        background: active ? "var(--panel-raised)" : "transparent",
-                        borderLeft: active
-                          ? "2px solid var(--series-1)"
-                          : "2px solid transparent",
-                      }}
-                    >
-                      {item.label}
-                    </Link>
-                  );
-                })}
-            </div>
-          ))}
+          <div className="mb-2">
+            <Link
+              href="/"
+              className="block px-3 py-1.5 text-[12.5px] transition-colors"
+              style={navLinkStyle(pathname === "/")}
+            >
+              Project Home
+            </Link>
+          </div>
+          <div className="mb-4">
+            <div className="panel-label px-3 pb-1.5">Workflow</div>
+            {PROJECT_STEPS.map((step) => {
+              const active = pathname === step.href;
+              const count = stepArtifactCount(activeProject, step.id);
+              const complete = count !== null && count > 0;
+              return (
+                <Link
+                  key={step.id}
+                  href={step.href}
+                  className="flex items-center gap-2 px-3 py-1.5 text-[12.5px] transition-colors"
+                  style={navLinkStyle(active)}
+                  title={step.description}
+                >
+                  <span
+                    className="tabular flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[9px]"
+                    style={{
+                      background: complete ? "rgba(12, 163, 12, 0.16)" : "var(--panel-raised)",
+                      color: active
+                        ? "var(--series-1)"
+                        : complete
+                          ? "var(--status-good)"
+                          : "var(--text-muted)",
+                    }}
+                  >
+                    {complete ? "✓" : step.number}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate">{step.label}</span>
+                  {complete && count !== null && count > 1 && (
+                    <span className="tabular text-[9.5px]" style={{ color: "var(--text-muted)" }}>
+                      {count}
+                    </span>
+                  )}
+                </Link>
+              );
+            })}
+          </div>
+          <div className="mb-4">
+            <div className="panel-label px-3 pb-1.5">System</div>
+            {process.env.NEXT_PUBLIC_AGENT_ENABLED === "true" && (
+              <Link
+                href="/assistant"
+                className="block px-3 py-1.5 text-[12.5px] transition-colors"
+                style={navLinkStyle(pathname === "/assistant")}
+              >
+                Assistant
+              </Link>
+            )}
+            <Link
+              href="/settings"
+              className="block px-3 py-1.5 text-[12.5px] transition-colors"
+              style={navLinkStyle(pathname === "/settings")}
+            >
+              Settings
+            </Link>
+          </div>
         </nav>
+        {activeProject && (
+          <div className="border-t px-3 py-2.5 text-[10.5px]" style={{ borderColor: "var(--border)", color: "var(--text-muted)" }}>
+            <div className="truncate" title={activeProject.description || activeProject.name}>
+              {activeProject.description || "No project objective yet"}
+            </div>
+          </div>
+        )}
       </aside>
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
@@ -221,18 +308,25 @@ export function NavShell({ children }: { children: React.ReactNode }) {
               Auto-refresh
             </label>
           </div>
-          <div className="tabular text-[11px]" style={{ color: "var(--text-muted)" }}>
-            {now
-              ? now.toLocaleString("en-US", {
-                  weekday: "short",
-                  year: "numeric",
-                  month: "short",
-                  day: "2-digit",
-                  hour: "2-digit",
-                  minute: "2-digit",
-                  second: "2-digit",
-                })
-              : "—"}
+          <div className="flex items-center gap-3 text-[11px]" style={{ color: "var(--text-muted)" }}>
+            {activeProject && (
+              <span className="max-w-56 truncate" title={activeProject.name}>
+                Project · {activeProject.name}
+              </span>
+            )}
+            <span className="tabular">
+              {now
+                ? now.toLocaleString("en-US", {
+                    weekday: "short",
+                    year: "numeric",
+                    month: "short",
+                    day: "2-digit",
+                    hour: "2-digit",
+                    minute: "2-digit",
+                    second: "2-digit",
+                  })
+                : "—"}
+            </span>
           </div>
         </header>
         <main className="flex-1 overflow-y-auto p-6">{children}</main>

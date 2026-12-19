@@ -1395,7 +1395,7 @@ def run_accounting_optimize(
 ) -> SimulationResult:
     source = source or NorgateLiveSource(max_workers=request.max_workers)
     if request.optimize_mode == "blend":
-        request.optimize_mode = "risk_aversion"
+        request.optimize_mode = "target_te"
     result, meta = _run_sleeves_and_combine(
         request, source=source, optimize=True, progress_cb=progress_cb
     )

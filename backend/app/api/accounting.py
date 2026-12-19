@@ -23,6 +23,8 @@ from app.accounting.service import (
     run_accounting_portfolio,
 )
 from app.accounting.store import LedgerStore
+from app.core import project_store
+from app.core.date_splits import validate_stage_window
 from app.core.jobs import create_job, get_job, run_in_background
 from app.core.safe_errors import safe_error_message
 from app.core.settings_store import load_settings
@@ -42,6 +44,8 @@ class AccountingBacktestRequest(BaseModel):
     end: date
     lookback_days: int = Field(0, ge=0, le=3650)
     rebalance_frequency: str | None = None
+    project_id: str | None = None
+    split_stage: str | None = None
 
     @model_validator(mode="after")
     def _validate(self) -> "AccountingBacktestRequest":
@@ -51,6 +55,10 @@ class AccountingBacktestRequest(BaseModel):
             raise ValueError("`start` must be before `end`")
         if self.rebalance_frequency not in (None, "daily", "weekly", "monthly"):
             raise ValueError("rebalance_frequency must be daily, weekly or monthly")
+        if self.split_stage not in (None, "train", "validation", "oos"):
+            raise ValueError("split_stage must be one of train, validation or oos")
+        if self.split_stage and not self.project_id:
+            raise ValueError("split_stage requires project_id")
         return self
 
 
@@ -75,6 +83,8 @@ class PortfolioRunRequest(BaseModel):
     end: date
     lookback_days: int = Field(0, ge=0, le=3650)
     rebalance_frequency: str | None = None
+    project_id: str | None = None
+    split_stage: str | None = None
 
     @model_validator(mode="after")
     def _validate(self) -> "PortfolioRunRequest":
@@ -84,11 +94,15 @@ class PortfolioRunRequest(BaseModel):
             raise ValueError("`start` must be before `end`")
         if self.rebalance_frequency not in (None, "daily", "weekly", "monthly"):
             raise ValueError("rebalance_frequency must be daily, weekly or monthly")
+        if self.split_stage not in (None, "train", "validation", "oos"):
+            raise ValueError("split_stage must be one of train, validation or oos")
+        if self.split_stage and not self.project_id:
+            raise ValueError("split_stage requires project_id")
         return self
 
 
 class OptimizeRequest(PortfolioRunRequest):
-    optimize_mode: str = "risk_aversion"
+    optimize_mode: str = "target_te"
     risk_aversion: float = Field(5.0, gt=0)
     target_tracking_error: float = Field(0.10, gt=0, le=2.0)
     bounds: dict[str, list[float]] = Field(default_factory=dict)
@@ -311,14 +325,129 @@ def _run_name(request, default_kind: str, result=None) -> str:
     return f"{default_kind} ({start}..{end})"
 
 
+def _sleeve_signature(items) -> list[tuple]:
+    return sorted(
+        (
+            str(getattr(s, "name", "") or ""),
+            str(getattr(s, "code", "") or ""),
+            round(float(getattr(s, "weight", 0.0) or 0.0), 8),
+            tuple(getattr(s, "symbols", None) or []),
+            str(getattr(s, "universe_index", None) or ""),
+        )
+        for s in items
+    )
+
+
+def _request_matches_linked_portfolio(project, request) -> bool:
+    from app.core import portfolio_store
+
+    sleeves = getattr(request, "sleeves", None)
+    if sleeves is None:
+        return False
+    wanted = _sleeve_signature(sleeves)
+    portfolios = {p.id: p for p in portfolio_store.list_portfolios()}
+    for portfolio_id in project.portfolio_ids:
+        saved = portfolios.get(portfolio_id)
+        if saved is None:
+            continue
+        if _sleeve_signature(saved.sleeves) == wanted and any(
+            getattr(s, "layer_type", "alpha") == "beta" for s in saved.sleeves
+        ) and any(getattr(s, "layer_type", "alpha") == "alpha" for s in saved.sleeves):
+            return True
+    return False
+
+
+def _research_request_error(request, *, allow_oos: bool = False) -> str | None:
+    """Validate optional project/split-stage metadata, date immutability, freeze lifecycle and
+    the one-time OOS lock."""
+    project_id = getattr(request, "project_id", None)
+    stage = getattr(request, "split_stage", None)
+    if not project_id and not stage:
+        return None
+    if stage and not project_id:
+        return "split_stage requires project_id"
+    if not project_id:
+        return None
+    project = project_store.get_project(project_id)
+    if project is None:
+        return f"Unknown project {project_id!r}."
+    if project.splits is None:
+        return f"Project {project.name!r} has no train/validation/OOS date splits configured."
+    start = getattr(request, "start", None)
+    end = getattr(request, "end", None)
+    if stage:
+        mismatch = validate_stage_window(project.splits, stage, start, end)
+        if mismatch:
+            return mismatch
+
+    oos_start = date.fromisoformat(project.splits.oos.start)
+    if project.status == "building":
+        # OOS data is inaccessible under any circumstances while the project is still being
+        # built; even custom dates may not extend into/through the OOS window.
+        touches_oos = stage == "oos"
+        if start is not None and end is not None:
+            try:
+                touches_oos = touches_oos or date.fromisoformat(str(end)) >= oos_start
+            except (TypeError, ValueError):
+                touches_oos = True
+        if touches_oos:
+            return (
+                "OOS data is locked until the project is frozen. Use Train or Validation dates "
+                f"(end on or before {project.splits.validation.end}); freeze the fully layered "
+                "project to unlock the one-time OOS test."
+            )
+        return None
+
+    # Frozen / deployed projects are immutable and deploy-only.
+    if stage != "oos":
+        return (
+            "Project is frozen and deploy-only; only the one-time OOS test on the full layered "
+            "portfolio is available before deployment."
+        )
+    if not allow_oos:
+        return (
+            "OOS test is only available on the full layered portfolio (Portfolio Builder), not "
+            "on individual strategies or optimization."
+        )
+    if project.oos_evaluated:
+        return (
+            "Out-of-sample test has already been evaluated for this project; it is a one-time "
+            "test and the project is deploy-only."
+        )
+    if project.status != "frozen":
+        return "Project must be frozen before accessing OOS data."
+    if not _request_matches_linked_portfolio(project, request):
+        return (
+            "OOS test must run on the project's saved layered portfolio (alpha + beta sleeves). "
+            "Open the linked portfolio in Portfolio Builder and run the OOS window from there."
+        )
+    return None
+
+
+def _oos_summary_metrics(summary: dict) -> dict:
+    keys = (
+        "initial_capital", "final_nav", "total_return", "annualized_return",
+        "annualized_vol", "sharpe", "sortino", "calmar", "max_drawdown",
+        "trading_days", "fills", "rejected",
+    )
+    out: dict = {}
+    for key in keys:
+        if key in summary and summary[key] is not None:
+            out[key] = summary[key]
+    return out
+
+
 def _finalize_run(result, *, kind: str, request, request_dict: dict) -> AccountingBacktestResponse:
     payload = _serialize_result(result)
+    project_id = getattr(request, "project_id", None)
+    split_stage = getattr(request, "split_stage", None)
     if payload.ok:
+        run_name = _run_name(request, kind, result)
         try:
             payload.run_id = run_store.save_run(
                 result,
                 kind=kind,
-                name=_run_name(request, kind, result),
+                name=run_name,
                 serialized=payload.model_dump(),
                 request=request_dict,
                 settings=load_settings().model_dump(),
@@ -329,11 +458,42 @@ def _finalize_run(result, *, kind: str, request, request_dict: dict) -> Accounti
                 **payload.diagnostics,
                 "run_save_error": safe_error_message(exc, "save_run"),
             }
+        if project_id and split_stage:
+            payload.diagnostics = {
+                **payload.diagnostics,
+                "research_window": {
+                    "project_id": project_id,
+                    "split_stage": split_stage,
+                },
+            }
+        if project_id and split_stage == "oos":
+            try:
+                updated, oos_error = project_store.record_oos_evaluation(
+                    project_id,
+                    run_id=payload.run_id,
+                    kind=kind,
+                    name=run_name,
+                    summary=_oos_summary_metrics(payload.summary),
+                )
+            except Exception as exc:  # noqa: BLE001 - surface recording failures cleanly
+                updated, oos_error = None, safe_error_message(exc, "record_oos_evaluation")
+            if oos_error:
+                payload = payload.model_copy(update={"ok": False, "error": oos_error})
+            elif updated is not None:
+                payload.diagnostics = {
+                    **payload.diagnostics,
+                    "oos_evaluated": True,
+                    "oos_evaluated_at": updated.oos_evaluated_at,
+                    "oos_evaluation_run_id": updated.oos_evaluation_run_id,
+                }
     return payload
 
 
 @router.post("/backtest/run", response_model=AccountingBacktestResponse)
 def run_accounting_backtest_route(request: AccountingBacktestRequest) -> AccountingBacktestResponse:
+    stage_error = _research_request_error(request)
+    if stage_error:
+        return AccountingBacktestResponse(ok=False, error=stage_error)
     try:
         data = _build_backtest_data(request)
         result = run_accounting_backtest(data)
@@ -347,6 +507,9 @@ def run_accounting_backtest_route(request: AccountingBacktestRequest) -> Account
 @router.post("/backtest/start")
 def start_accounting_backtest_route(request: AccountingBacktestRequest) -> dict:
     def work(progress_cb):
+        stage_error = _research_request_error(request)
+        if stage_error:
+            return AccountingBacktestResponse(ok=False, error=stage_error)
         data = _build_backtest_data(request)
         result = run_accounting_backtest(data, progress_cb=progress_cb)
         return _finalize_run(
@@ -359,6 +522,9 @@ def start_accounting_backtest_route(request: AccountingBacktestRequest) -> dict:
 @router.post("/portfolio/start")
 def start_portfolio_backtest_route(request: PortfolioRunRequest) -> dict:
     def work(progress_cb):
+        stage_error = _research_request_error(request, allow_oos=True)
+        if stage_error:
+            return AccountingBacktestResponse(ok=False, error=stage_error)
         data = _build_portfolio_data(request)
         result = run_accounting_portfolio(data, progress_cb=progress_cb)
         return _finalize_run(
@@ -371,6 +537,9 @@ def start_portfolio_backtest_route(request: PortfolioRunRequest) -> dict:
 @router.post("/optimize/start")
 def start_optimize_route(request: OptimizeRequest) -> dict:
     def work(progress_cb):
+        stage_error = _research_request_error(request)
+        if stage_error:
+            return AccountingBacktestResponse(ok=False, error=stage_error)
         data = _build_portfolio_data(request, optimize=True, request_opt=request)
         result = run_accounting_optimize(data, progress_cb=progress_cb)
         return _finalize_run(
@@ -397,6 +566,9 @@ def _to_sleeves(sleeves: list[SleeveInput]) -> list[SleeveRequestData]:
 
 @router.post("/portfolio/run", response_model=AccountingBacktestResponse)
 def run_portfolio_backtest_route(request: PortfolioRunRequest) -> AccountingBacktestResponse:
+    stage_error = _research_request_error(request, allow_oos=True)
+    if stage_error:
+        return AccountingBacktestResponse(ok=False, error=stage_error)
     try:
         data = _build_portfolio_data(request)
         result = run_accounting_portfolio(data)
@@ -409,6 +581,9 @@ def run_portfolio_backtest_route(request: PortfolioRunRequest) -> AccountingBack
 
 @router.post("/optimize", response_model=AccountingBacktestResponse)
 def run_optimize_route(request: OptimizeRequest) -> AccountingBacktestResponse:
+    stage_error = _research_request_error(request)
+    if stage_error:
+        return AccountingBacktestResponse(ok=False, error=stage_error)
     try:
         data = _build_portfolio_data(request, optimize=True, request_opt=request)
         result = run_accounting_optimize(data)

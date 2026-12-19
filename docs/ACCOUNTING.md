@@ -343,7 +343,7 @@ against persisted ledger entries) is still next.
   workers" in Settings; metadata fetches for accounting skip display-only fields and universe
   data is shared across sleeves in a portfolio/optimization run.
 - Research Lab index additions/removals now include the effective session `date` for each name.
-- The saved strategy library ships seeded with 11 example strategies as *normal* library
+- The saved strategy library ships seeded with 15 example strategies (including 3 ML examples and a Beta core fund) as *normal* library
   entries (no separate examples silo/endpoint): Equal Weight, Top-N Momentum, 200-Day Trend
   Filter, Low Volatility, Long/Short Low Volatility (Dollar-Neutral), Cash Parking / Sweep Demo,
   Liquidity-Filtered Equal Weight, Short-Term Reversal, ES Futures Trend + Auto Roll (Front),

@@ -9,13 +9,18 @@ pattern and the same single-operator trust model.
 
 ## Status
 
-- **Phase 1 (read-only) — implemented.** 23 tools (17 original + 6 accounting-engine
-  tools), 3 resources, 1 prompt.
+- **Phase 1 (read-only) — implemented.** Includes project workspace reads
+  (`list_projects` / `get_project`, with lifecycle status, locked Train/Validation/OOS
+  splits, linked artifacts and OOS/deployment state) plus the accounting tools, 4 resources
+  (`heimdall://projects` included) and 1 prompt.
 - **Phase 2 (write tools) — implemented.** `save_strategy` / `update_strategy` /
-  `delete_strategy` / `update_settings`, gated behind `HEIMDALL_MCP_ENABLE_WRITE_TOOLS`
+  `delete_strategy` (with `layer_type: alpha | beta`), project lifecycle writes
+  (`create_project` / `update_project` / `freeze_project` / `deploy_project` /
+  `delete_project`) and `update_settings`, gated behind `HEIMDALL_MCP_ENABLE_WRITE_TOOLS`
   (default **off**), every accepted mutation recorded to an append-only audit log
-  (`backend/data/mcp_audit.jsonl`). `update_settings` exposes a curated subset of engine
-  settings only (see below).
+  (`backend/data/mcp_audit.jsonl`). Project dates are immutable; frozen projects reject
+  artifact/project edits; OOS locking and freeze/deploy rules apply to MCP exactly as in the
+  REST API/UI. `update_settings` exposes a curated subset of engine settings only (see below).
 - **Phase 3 (live gating) — implemented 2026-08-08.** Behind `HEIMDALL_MCP_ENABLE_LIVE_TOOLS`
   (default **off**): the live *reads* plus `preview_rebalance` / `list_pending_actions`, and
   `cancel_all_orders` (added 2026-08-08 at the operator's request — **remove-only**: it can
@@ -101,8 +106,9 @@ With no token set, only stdio is available. The token lives in `backend/.env` on
 
 | Tool | What it does |
 |---|---|
-| `list_strategies` / `get_strategy` | Saved strategy library (name, code, universe source) |
-| `list_portfolios` / `get_portfolio` | Saved portfolio library (sleeves, weights, benchmark), or one by id |
+| `list_strategies` / `get_strategy` | Saved strategy library (name, code, universe source, `layer_type` alpha/beta) |
+| `list_portfolios` / `get_portfolio` | Saved portfolio library (sleeves, weights, layer types, benchmark), or one by id |
+| `list_projects` / `get_project` | Project workspaces: immutable splits, status (`building`/`frozen`/`deployed`), linked artifacts, OOS evaluation and deployment metadata |
 | `get_settings` | Current global engine settings (cost model defaults, margin mode) |
 | `get_data_coverage` | What price/membership/classification data is cached + date range |
 | `list_universes` | Known index universes, cached or not |
@@ -113,7 +119,7 @@ With no token set, only stdio is available. The token lives in `backend/.env` on
 | `optimize_portfolio` / `get_optimize_result` | Sleeve-weight optimization (job) + poll |
 | `run_strategy` | Fast synchronous per-rebalance-day weights (small universes) |
 | `get_tear_sheet` | One-page PDF or Excel workbook, base64-encoded |
-| `run_accounting_backtest` | Authoritative ledger-backed backtest (synchronous) using current settings; persists the run as the **latest run** (replacing previous artifacts). Returns `{ok, run_id, summary, benchmark, diagnostics, fills_count, rejected_count, events_count}`; validation errors include a clean `error_code` (e.g. both/neither `symbols`/`universe_index`) |
+| `run_accounting_backtest` | Authoritative ledger-backed backtest (synchronous) using current settings; persists the run as the **latest run** (replacing previous artifacts). Optional `project_id` + `split_stage` (`train`/`validation`/`oos`) enforces project split windows and the OOS lock (OOS is blocked while building, one-time after freeze). Returns `{ok, run_id, summary, benchmark, diagnostics, fills_count, rejected_count, events_count}`; validation errors include a clean `error_code` (e.g. both/neither `symbols`/`universe_index`, or `project_workflow_blocked`) |
 | `get_latest_accounting_run` | Metadata, summary, benchmark summary and trimmed result summary for the latest stored accounting run |
 | `get_accounting_holdings` | Latest run's daily holdings, cash (operating/parked/restricted/free) and margin snapshot, optionally for a specific `date` |
 | `get_accounting_ledger` | Latest run's double-entry ledger, paginated and filterable by date range and account prefix |
@@ -130,8 +136,8 @@ To backtest a portfolio you've saved in the UI: `list_portfolios` to find its id
 `get_portfolio_backtest_result` — the sleeves come from the saved portfolio (its own benchmark
 is used unless you override `benchmark_symbol`).
 
-**Resources:** `heimdall://strategies`, `heimdall://settings`, `heimdall://data-coverage`
-(subscribe instead of poll for the same data the tools read).
+**Resources:** `heimdall://strategies`, `heimdall://projects`, `heimdall://settings`,
+`heimdall://data-coverage` (subscribe instead of poll for the same data the tools read).
 
 **Prompt:** `summarize-strategy` — ask the model to explain a strategy's code before it runs.
 
@@ -168,7 +174,12 @@ never-mutated record of what an agent changed and when.
 
 | Tool | What it does |
 |---|---|
-| `save_strategy(name, code, symbols \| universe_index)` | Add a strategy to the library — **exactly one** of `symbols` / `universe_index` required; returns the saved strategy with its new `id` |
+| `save_strategy(name, code, symbols \| universe_index, layer_type="alpha")` | Add a strategy/fund to the library — **exactly one** of `symbols` / `universe_index` required; `layer_type` is `alpha` or `beta` (single market/passive core); returns the saved strategy with its new `id` |
+| `create_project(name, start?, end?, splits?, universe_index?, benchmark_symbol?, notes?)` | Create a project workspace; Train/Validation/OOS dates are locked once created |
+| `update_project(project_id, ...)` | Partial update of a building project's brief/links (dates immutable; frozen/deployed projects reject changes) |
+| `freeze_project(project_id)` | Freeze a fully layered project (requires alpha fund(s), exactly one beta fund, and a layered portfolio); unlocks one-time OOS and locks all edits |
+| `deploy_project(project_id)` | Mark a frozen, OOS-evaluated project deployed to IBKR paper |
+| `delete_project(project_id)` | Permanently delete a project workspace |
 | `update_strategy(strategy_id, ...)` | Full replace of an existing strategy (same payload rules as save; PUT semantics) |
 | `delete_strategy(strategy_id)` | Remove a strategy from the library (never touches engine data or the cache) |
 | `update_settings(...)` | **Partial** update of global engine defaults — only the fields you pass change. Exposes a curated subset: `rebalance_frequency`, `max_gross_leverage`, `risk_free_rate`, `aum`, `commission_bps`, `slippage_bps`, `mer_annual`, `financing_spread`, `collateral_haircut`, `short_borrow_bps`, `margin_mode`, `allow_revolver`. Reg-T margin internals and tax defaults stay UI-only (compliance-sensitive) |
@@ -180,7 +191,7 @@ never-mutated record of what an agent changed and when.
 | `HEIMDALL_MCP_ENABLE` | `false` | Mount the HTTP transport on the FastAPI app |
 | `HEIMDALL_MCP_TOKEN` | *(empty)* | Bearer token for HTTP; empty = stdio-only |
 | `HEIMDALL_MCP_ENABLE_LIVE_TOOLS` | `false` | Register the live-read tools AND the Phase 3 staging tools (`preview_rebalance`, `list_pending_actions`) |
-| `HEIMDALL_MCP_ENABLE_WRITE_TOOLS` | `false` | Register the Phase 2 write tools (save/update/delete strategies, update_settings) + audit log |
+| `HEIMDALL_MCP_ENABLE_WRITE_TOOLS` | `false` | Register the Phase 2 write tools (save/update/delete strategies with `layer_type`, project create/update/freeze/deploy/delete, update_settings) + audit log |
 | `HEIMDALL_MAX_CONCURRENT_JOBS` | `2` | Global cap on concurrent background jobs |
 
 ## Design notes (from AUDIT_PLAN.md §6)

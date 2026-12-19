@@ -36,17 +36,22 @@ MCP_SERVER_NAME = "heimdall"
 def build_mcp() -> FastMCP:
     instructions = (
         "Heimdall quant portfolio terminal -- access to its local data cache, "
-        "saved strategies/portfolios, backtests, optimizations, reports, and live reads. "
+        "saved strategies/portfolios, project workspaces, backtests, optimizations, reports, "
+        "and live reads. Projects carry immutable Train/Validation/OOS splits and a lifecycle "
+        "(building -> frozen -> deployed): OOS data is locked until freeze, OOS is evaluated "
+        "once on the layered portfolio, and deployment unlocks after OOS. "
         "Use run_backtest/run_portfolio_backtest/optimize_portfolio to start heavy compute "
         "and poll with the matching *_result tool. Use run_accounting_backtest for the "
-        "authoritative ledger-backed backtest, then read the latest run with "
-        "get_latest_accounting_run/get_accounting_holdings/get_accounting_ledger/"
-        "get_accounting_events/export_accounting_fact_sheet. Reports come back base64-encoded."
+        "authoritative ledger-backed backtest (optionally project_id + split_stage), then read "
+        "the latest run with get_latest_accounting_run/get_accounting_holdings/"
+        "get_accounting_ledger/get_accounting_events/export_accounting_fact_sheet. Reports come "
+        "back base64-encoded."
     )
     if settings.mcp_enable_write_tools:
         instructions += (
-            " Write tools are enabled (save_strategy/update_strategy/delete_strategy/"
-            "update_settings) -- every accepted write is recorded to the MCP audit log."
+            " Write tools are enabled (save/update/delete_strategy with layer_type alpha|beta,"
+            " create/update/freeze/deploy/delete_project, update_settings) -- every accepted "
+            "write is recorded to the MCP audit log."
         )
     if settings.mcp_enable_live_tools:
         instructions += (
@@ -83,6 +88,9 @@ def _register_resources(mcp) -> None:
     handlers the tools use, so a client can subscribe instead of poll."""
     mcp.resource("heimdall://strategies", name="Saved strategies")(
         tools_read.list_strategies
+    )
+    mcp.resource("heimdall://projects", name="Project workspaces")(
+        tools_read.list_projects
     )
     mcp.resource("heimdall://settings", name="Engine settings")(tools_read.get_settings)
     mcp.resource("heimdall://data-coverage", name="Cached data coverage")(

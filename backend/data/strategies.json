@@ -3,57 +3,65 @@
     "id": "example_equal_weight",
     "name": "Equal Weight",
     "code": "# Equal-weight every tradable name in the current universe.\n\ndef on_rebalance(snapshot):\n    symbols = sorted(snapshot.bars.keys())\n    if not symbols:\n        return {}\n    weight = 1.0 / len(symbols)\n    return {s: weight for s in symbols}\n",
+    "symbols": null,
     "universe_index": "S&P TSX 60",
-    "symbols": null
+    "layer_type": "alpha"
   },
   {
     "id": "example_momentum_top_n",
     "name": "Top-N Momentum (3-month)",
     "code": "# Top-N cross-sectional momentum: hold the strongest TOP_N names by 3-month return.\nWARMUP_DAYS = 150\nREBALANCE_FREQUENCY = \"monthly\"\nLOOKBACK = 63\nTOP_N = 10\n\n\ndef on_rebalance(snapshot):\n    scores = {}\n    for sym in snapshot.bars.keys():\n        bars = snapshot.bars[sym]\n        if len(bars) < LOOKBACK + 1:\n            continue\n        close = bars[\"close\"].to_numpy(dtype=float)\n        if close[-LOOKBACK - 1] <= 0:\n            continue\n        scores[sym] = float(close[-1] / close[-LOOKBACK - 1] - 1.0)\n    picked = sorted(scores, key=lambda s: scores[s], reverse=True)[:TOP_N]\n    if not picked:\n        return {}\n    weight = 1.0 / len(picked)\n    return {s: weight for s in picked}\n",
+    "symbols": null,
     "universe_index": "S&P TSX 60",
-    "symbols": null
+    "layer_type": "alpha"
   },
   {
     "id": "example_trend_200d",
     "name": "200-Day Trend Filter",
     "code": "# 200-day trend filter: equal-weight names trading above their 200-day moving average.\nWARMUP_DAYS = 320\nREBALANCE_FREQUENCY = \"monthly\"\nMA_WINDOW = 200\n\n\ndef on_rebalance(snapshot):\n    picked = []\n    for sym in snapshot.bars.keys():\n        bars = snapshot.bars[sym]\n        if len(bars) < MA_WINDOW:\n            continue\n        close = bars[\"close\"].to_numpy(dtype=float)\n        window = close[-MA_WINDOW:]\n        if window[-1] > window.mean():\n            picked.append(sym)\n    if not picked:\n        return {}\n    weight = 1.0 / len(picked)\n    return {s: weight for s in picked}\n",
+    "symbols": null,
     "universe_index": "S&P TSX 60",
-    "symbols": null
+    "layer_type": "alpha"
   },
   {
     "id": "example_low_volatility",
     "name": "Low Volatility",
     "code": "# Low-volatility anomaly: hold the lowest-volatility TOP_N names (60-day realized vol).\nWARMUP_DAYS = 110\nREBALANCE_FREQUENCY = \"monthly\"\nLOOKBACK = 60\nTOP_N = 10\n\n\ndef on_rebalance(snapshot):\n    vols = {}\n    for sym in snapshot.bars.keys():\n        bars = snapshot.bars[sym]\n        if len(bars) < LOOKBACK + 1:\n            continue\n        close = bars[\"close\"].to_numpy(dtype=float)\n        window = close[-LOOKBACK - 1:]\n        prev = window[:-1]\n        if (prev <= 0).any():\n            continue\n        returns = window[1:] / prev - 1.0\n        vols[sym] = float(np.std(returns))\n    picked = sorted(vols, key=lambda s: vols[s])[:TOP_N]\n    if not picked:\n        return {}\n    weight = 1.0 / len(picked)\n    return {s: weight for s in picked}\n",
+    "symbols": null,
     "universe_index": "S&P TSX 60",
-    "symbols": null
+    "layer_type": "alpha"
   },
   {
     "id": "example_long_short_low_vol",
     "name": "Long/Short Low Volatility (Dollar-Neutral)",
     "code": "# Dollar-neutral long/short low-volatility: long lowest-vol names, short highest-vol names.\n# Exercises short selling, 102% restricted-collateral accounting, borrow fees and short dividends.\nWARMUP_DAYS = 110\nREBALANCE_FREQUENCY = \"monthly\"\nLOOKBACK = 60\nLEG_SIZE = 0.5\n\n\ndef on_rebalance(snapshot):\n    vols = {}\n    for sym in snapshot.bars.keys():\n        bars = snapshot.bars[sym]\n        if len(bars) < LOOKBACK + 1:\n            continue\n        close = bars[\"close\"].to_numpy(dtype=float)\n        window = close[-LOOKBACK - 1:]\n        prev = window[:-1]\n        if (prev <= 0).any():\n            continue\n        returns = window[1:] / prev - 1.0\n        vols[sym] = float(np.std(returns))\n    ordered = sorted(vols, key=lambda s: vols[s])\n    if len(ordered) < 4:\n        return {}\n    n = max(1, min(10, len(ordered) // 4))\n    longs = ordered[:n]\n    shorts = ordered[-n:]\n    out = {s: LEG_SIZE / n for s in longs}\n    for s in shorts:\n        out[s] = -LEG_SIZE / n\n    return out\n",
+    "symbols": null,
     "universe_index": "S&P TSX 60",
-    "symbols": null
+    "layer_type": "alpha"
   },
   {
     "id": "example_cash_parking",
     "name": "Cash Parking / Sweep Demo",
     "code": "# Cash-parking demo: hold no securities so the ledger sweeps idle cash into parked cash\n# earning the policy rate minus the parking spread (SOFR/CORRA proxy from Settings).\nREBALANCE_FREQUENCY = \"daily\"\n\n\ndef on_rebalance(snapshot):\n    return {}\n",
     "symbols": null,
-    "universe_index": "S&P TSX 60"
+    "universe_index": "S&P TSX 60",
+    "layer_type": "alpha"
   },
   {
     "id": "example_liquidity_filtered",
     "name": "Liquidity-Filtered Equal Weight",
     "code": "# Liquidity-filtered equal weight: skip penny/low-ADV/nanocap names explicitly in code\n# (in addition to the Settings-level min price / min ADV / ADV participation cap filters).\nWARMUP_DAYS = 45\nREBALANCE_FREQUENCY = \"monthly\"\nMIN_PRICE = 2.0\nMIN_ADV_DOLLARS = 2_000_000.0\n\n\ndef on_rebalance(snapshot):\n    picked = []\n    for sym in snapshot.bars.keys():\n        bars = snapshot.bars[sym]\n        if len(bars) < 30:\n            continue\n        close = bars[\"close\"].to_numpy(dtype=float)\n        volume = bars[\"volume\"].to_numpy(dtype=float)\n        if close[-1] < MIN_PRICE:\n            continue\n        adv = float(np.mean(close[-30:] * volume[-30:]))\n        if adv < MIN_ADV_DOLLARS:\n            continue\n        picked.append(sym)\n    if not picked:\n        return {}\n    weight = 1.0 / len(picked)\n    return {s: weight for s in picked}\n",
+    "symbols": null,
     "universe_index": "S&P TSX 60",
-    "symbols": null
+    "layer_type": "alpha"
   },
   {
     "id": "example_short_term_reversal",
     "name": "Short-Term Reversal (Weekly)",
     "code": "# Short-term reversal: buy the worst recent 5-day performers, equal-weight the top N.\nWARMUP_DAYS = 30\nREBALANCE_FREQUENCY = \"weekly\"\nLOOKBACK = 5\nTOP_N = 10\n\n\ndef on_rebalance(snapshot):\n    scores = {}\n    for sym in snapshot.bars.keys():\n        bars = snapshot.bars[sym]\n        if len(bars) < LOOKBACK + 1:\n            continue\n        close = bars[\"close\"].to_numpy(dtype=float)\n        if close[-LOOKBACK - 1] <= 0:\n            continue\n        scores[sym] = float(close[-1] / close[-LOOKBACK - 1] - 1.0)\n    picked = sorted(scores, key=lambda s: scores[s])[:TOP_N]\n    if not picked:\n        return {}\n    weight = 1.0 / len(picked)\n    return {s: weight for s in picked}\n",
+    "symbols": null,
     "universe_index": "S&P TSX 60",
-    "symbols": null
+    "layer_type": "alpha"
   },
   {
     "id": "example_futures_trend_roll",
@@ -62,7 +70,8 @@
     "symbols": [
       "&ES"
     ],
-    "universe_index": null
+    "universe_index": null,
+    "layer_type": "alpha"
   },
   {
     "id": "example_longer_dated_futures",
@@ -71,13 +80,47 @@
     "symbols": [
       "&ES"
     ],
-    "universe_index": null
+    "universe_index": null,
+    "layer_type": "alpha"
   },
   {
     "id": "example_per_strategy_settings",
     "name": "Per-Strategy Settings Override Demo",
     "code": "# Shows per-strategy code overrides: these apply only to this strategy's run and do not\n# modify the global Settings page.\nSTRATEGY_SETTINGS = {\n    \"max_gross_leverage\": 1.25,\n    \"min_cash_pct\": 0.05,\n    \"rebalance_frequency\": \"weekly\",\n    \"slippage_bps\": 10,\n}\n\n\ndef on_rebalance(snapshot):\n    symbols = sorted(snapshot.bars.keys())\n    if not symbols:\n        return {}\n    weight = 1.0 / len(symbols)\n    return {s: weight for s in symbols}\n",
+    "symbols": null,
     "universe_index": "S&P TSX 60",
-    "symbols": null
+    "layer_type": "alpha"
+  },
+  {
+    "id": "example_ml_ridge_cross_sectional",
+    "name": "ML Ridge Cross-Sectional (Long Top-N)",
+    "code": "# AI/ML example: cross-sectional Ridge regression predicts 21-day forward returns from\n# momentum, volatility, moving-average gap and volume-trend features built strictly from\n# data available up to each rebalance date (via `ml.build_panel`). Monthly refit, long top-N.\nWARMUP_DAYS = 560\nREBALANCE_FREQUENCY = \"monthly\"\nMAX_HISTORY = 360\nLABEL_HORIZON = 21\nTOP_N = 10\nMIN_ROWS = 220\n\n\ndef _panel(snapshot):\n    bars = {}\n    for sym in snapshot.bars.keys():\n        df = snapshot.bars[sym]\n        if df is None or len(df) < 130:\n            continue\n        cols = [\"close\", \"volume\"] if \"volume\" in df.columns else [\"close\"]\n        bars[sym] = df[cols].iloc[-MAX_HISTORY:]\n    if len(bars) < 6:\n        return None\n    return ml.build_panel(bars, feature_windows=(5, 21, 63), label_horizon=LABEL_HORIZON)\n\n\ndef on_rebalance(snapshot):\n    panel = _panel(snapshot)\n    if panel is None or len(panel) < MIN_ROWS:\n        return {}\n    model = ml.CrossSectionalModel(ml.RidgeRegressor(alpha=50.0))\n    try:\n        model.fit(panel)\n    except Exception:\n        return {}\n    return model.weights(panel, top_n=TOP_N, gross=1.0)\n",
+    "symbols": null,
+    "universe_index": "S&P TSX 60",
+    "layer_type": "alpha"
+  },
+  {
+    "id": "example_ml_logistic_classifier",
+    "name": "ML Logistic Direction Classifier",
+    "code": "# AI/ML example: logistic classifier predicts whether each name's next 21-day return is\n# positive using cross-sectional momentum/volatility/volume features; long the highest\n# predicted probabilities. Features are built only from history up to snapshot.as_of.\nWARMUP_DAYS = 560\nREBALANCE_FREQUENCY = \"monthly\"\nMAX_HISTORY = 360\nLABEL_HORIZON = 21\nTOP_N = 10\nMIN_ROWS = 220\n\n\ndef _panel(snapshot):\n    bars = {}\n    for sym in snapshot.bars.keys():\n        df = snapshot.bars[sym]\n        if df is None or len(df) < 130:\n            continue\n        cols = [\"close\", \"volume\"] if \"volume\" in df.columns else [\"close\"]\n        bars[sym] = df[cols].iloc[-MAX_HISTORY:]\n    if len(bars) < 6:\n        return None\n    panel = ml.build_panel(bars, feature_windows=(5, 21, 63), label_horizon=LABEL_HORIZON)\n    if panel.empty:\n        return panel\n    panel = panel.copy()\n    panel[\"direction\"] = (panel[\"forward_return\"] > 0).astype(float)\n    panel.loc[panel[\"forward_return\"].isna(), \"direction\"] = np.nan\n    return panel\n\n\ndef on_rebalance(snapshot):\n    panel = _panel(snapshot)\n    if panel is None or len(panel) < MIN_ROWS:\n        return {}\n    model = ml.CrossSectionalModel(\n        ml.LogisticClassifier(l2=1.0, learning_rate=0.25, epochs=220),\n        label_column=\"direction\",\n    )\n    try:\n        model.fit(panel)\n    except Exception:\n        return {}\n    return model.weights(panel, top_n=TOP_N, gross=1.0)\n",
+    "symbols": null,
+    "universe_index": "S&P TSX 60",
+    "layer_type": "alpha"
+  },
+  {
+    "id": "example_ml_ridge_long_short",
+    "name": "ML Ridge Long/Short (Dollar-Neutral)",
+    "code": "# AI/ML long/short example: cross-sectional Ridge forecast; long top 5 predicted names and\n# short bottom 5 names (dollar-neutral, 50% gross per leg). Exercises short collateral and\n# borrow accounting inside the same ML pipeline.\nWARMUP_DAYS = 560\nREBALANCE_FREQUENCY = \"monthly\"\nMAX_HISTORY = 360\nLABEL_HORIZON = 21\nTOP_N = 5\nMIN_ROWS = 220\nRECOMMENDED_MARGIN_MODE = \"reg_t\"\n\n\ndef _panel(snapshot):\n    bars = {}\n    for sym in snapshot.bars.keys():\n        df = snapshot.bars[sym]\n        if df is None or len(df) < 130:\n            continue\n        cols = [\"close\", \"volume\"] if \"volume\" in df.columns else [\"close\"]\n        bars[sym] = df[cols].iloc[-MAX_HISTORY:]\n    if len(bars) < 10:\n        return None\n    return ml.build_panel(bars, feature_windows=(5, 21, 63), label_horizon=LABEL_HORIZON)\n\n\ndef on_rebalance(snapshot):\n    panel = _panel(snapshot)\n    if panel is None or len(panel) < MIN_ROWS:\n        return {}\n    model = ml.CrossSectionalModel(ml.RidgeRegressor(alpha=50.0))\n    try:\n        model.fit(panel)\n    except Exception:\n        return {}\n    return model.weights(panel, top_n=TOP_N, long_short=True, dollar_neutral=True, gross=1.0)\n",
+    "symbols": null,
+    "universe_index": "S&P TSX 60",
+    "layer_type": "alpha"
+  },
+  {
+    "id": "example_beta_core",
+    "name": "Beta Core \u2014 Index Equal Weight",
+    "code": "# Beta fund example: the single market/passive core of a layered project.\n# Equal-weight the whole point-in-time index universe and mark the strategy as the beta fund.\nREBALANCE_FREQUENCY = \"monthly\"\nSTRATEGY_SETTINGS = {\"max_gross_leverage\": 1.0}\n\n\ndef on_rebalance(snapshot):\n    symbols = sorted(snapshot.bars.keys())\n    if not symbols:\n        return {}\n    weight = 1.0 / len(symbols)\n    return {s: weight for s in symbols}\n",
+    "symbols": null,
+    "universe_index": "S&P TSX 60",
+    "layer_type": "beta"
   }
 ]

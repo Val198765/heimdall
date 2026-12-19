@@ -44,7 +44,8 @@ def mcp() -> FastMCP:
 def test_registers_read_tools_only(mcp: FastMCP):
     names = {t.name for t in asyncio.run(mcp.list_tools())}
     expected = {
-        "list_strategies", "get_strategy", "list_portfolios", "get_portfolio", "get_settings",
+        "list_strategies", "get_strategy", "list_portfolios", "get_portfolio",
+        "list_projects", "get_project", "get_settings",
         "get_data_coverage", "list_universes", "search_symbols",
         "run_backtest", "get_backtest_result",
         "run_portfolio_backtest", "run_saved_portfolio_backtest",
@@ -64,7 +65,10 @@ def test_registers_read_tools_only(mcp: FastMCP):
 
 def test_registers_resources_and_prompt(mcp: FastMCP):
     uris = {str(r.uri) for r in asyncio.run(mcp.list_resources())}
-    assert {"heimdall://strategies", "heimdall://settings", "heimdall://data-coverage"} <= uris
+    assert {
+        "heimdall://strategies", "heimdall://projects",
+        "heimdall://settings", "heimdall://data-coverage",
+    } <= uris
     prompts = {p.name for p in asyncio.run(mcp.list_prompts())}
     assert "summarize-strategy" in prompts
 
@@ -264,7 +268,67 @@ def _enable_write_tools(monkeypatch) -> FastMCP:
 def test_write_tools_registered_when_flag_on(monkeypatch):
     mcp = _enable_write_tools(monkeypatch)
     names = {t.name for t in asyncio.run(mcp.list_tools())}
-    assert {"save_strategy", "update_strategy", "delete_strategy", "update_settings"} <= names
+    assert {
+        "save_strategy", "update_strategy", "delete_strategy", "update_settings",
+        "create_project", "update_project", "freeze_project",
+        "deploy_project", "delete_project",
+    } <= names
+
+
+def test_mcp_project_read_write_helpers_work(tmp_path, monkeypatch):
+    from app.core import project_store
+
+    monkeypatch.setattr(project_store, "PROJECTS_PATH", tmp_path / "projects.json")
+    monkeypatch.setattr(strategy_store, "STRATEGIES_PATH", tmp_path / "strategies.json")
+    mcp = _enable_write_tools(monkeypatch)
+
+    created = _call(mcp, "create_project", {
+        "name": "MCP Project",
+        "start": "2025-06-02",
+        "end": "2026-12-15",
+        "universe_index": "S&P TSX 60",
+    })
+    assert "error" not in created, created
+    pid = created["id"]
+    assert created["status"] == "building"
+    listed = _call(mcp, "list_projects", {})
+    assert [p["id"] for p in listed["projects"]] == [pid]
+    got = _call(mcp, "get_project", {"project_id": pid})
+    assert got["name"] == "MCP Project"
+    assert "error" in _call(mcp, "get_project", {"project_id": "missing"})
+
+    # OOS data remains hidden in MCP accounting runs while the project is building.
+    oos = created["splits"]["oos"]
+    blocked = _call(mcp, "run_accounting_backtest", {
+        "code": EQUAL_WEIGHT_CODE,
+        "symbols": ["RY.ca"],
+        "start": oos["start"],
+        "end": oos["end"],
+        "project_id": pid,
+        "split_stage": "oos",
+    })
+    assert blocked["ok"] is False
+    assert blocked["error_code"] == "project_workflow_blocked"
+    assert "OOS data is locked" in blocked["error"]
+
+    # Dates immutable & delete works.
+    locked_dates = _call(mcp, "update_project", {"project_id": pid, "name": "Renamed", "strategy_ids": []})
+    assert locked_dates["name"] == "Renamed"
+    deleted = _call(mcp, "delete_project", {"project_id": pid})
+    assert deleted == {"ok": True}
+    assert "error" in _call(mcp, "delete_project", {"project_id": pid})
+
+    # Strategy write tool supports alpha/beta fund role.
+    beta = _call(mcp, "save_strategy", {
+        "name": "Beta Fund", "code": EQUAL_WEIGHT_CODE,
+        "universe_index": "S&P TSX 60", "layer_type": "beta",
+    })
+    assert beta["layer_type"] == "beta"
+    alpha = _call(mcp, "save_strategy", {
+        "name": "Alpha Fund", "code": EQUAL_WEIGHT_CODE,
+        "universe_index": "S&P TSX 60", "layer_type": "alpha",
+    })
+    assert alpha["layer_type"] == "alpha"
 
 
 def test_write_tools_stay_out_when_flag_off(mcp: FastMCP):

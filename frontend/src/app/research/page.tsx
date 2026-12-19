@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { apiDelete, apiGet, apiPost } from "@/lib/api";
 import { CodeEditor } from "../components/CodeEditor";
 import { MultiSeriesChart, type NamedSeries } from "../components/MultiSeriesChart";
+import { useProjects } from "../components/ProjectContext";
 
 /* ---------------------------------------------------------------------------------------------
  * Types
@@ -113,6 +114,82 @@ const CHART_COLORS = ["var(--series-1)", "var(--series-2)", "var(--series-3)", "
 
 const newId = () => Math.random().toString(36).slice(2, 10);
 
+function buildMlNotebook(project: { universe_index?: string | null; splits?: { train: { start: string; end: string }; validation: { start: string; end: string }; oos: { start: string; end: string } } } | null): Notebook {
+  const splits = project?.splits ?? {
+    train: { start: "2025-06-02", end: "2026-03-04" },
+    validation: { start: "2026-03-05", end: "2026-07-21" },
+    oos: { start: "2026-07-22", end: "2026-12-15" },
+  };
+  const universe = (project?.universe_index || "S&P TSX 60").replaceAll('"', '\\"');
+  return {
+    title: "AI / ML Research Template",
+    cells: [
+      {
+        id: newId(),
+        cell_type: "markdown",
+        source:
+          "## AI / ML research template\n"
+          + "Follow the project's **Train → Validation → OOS** date splits. Fit models only on Train, "
+          + "compare variants on Validation, and run the OOS evaluation only once after freezing the approach.\n\n"
+          + `Current window: Train ${splits.train.start}..${splits.train.end} · Validation ${splits.validation.start}..${splits.validation.end} · OOS ${splits.oos.start}..${splits.oos.end}.\n\n`
+          + "`ml` helpers: `ml.build_panel(...)`, `ml.CrossSectionalModel(...)`, `ml.RidgeRegressor(...)`, "
+          + "`ml.LogisticClassifier(...)`, `ml.weights_from_scores(...)`. The same `ml` helper is available inside Strategy Console code.",
+      },
+      {
+        id: newId(),
+        cell_type: "code",
+        source:
+          `UNIVERSE = "${universe}"\n`
+          + `TRAIN_START, TRAIN_END = "${splits.train.start}", "${splits.train.end}"\n`
+          + `VAL_START, VAL_END = "${splits.validation.start}", "${splits.validation.end}"\n`
+          + `OOS_START, OOS_END = "${splits.oos.start}", "${splits.oos.end}"\n`
+          + `members = data.index_members(UNIVERSE)\n`
+          + `symbols = list(members["symbol"])[:20]\n`
+          + `bars = {s: data.bars(s, start=TRAIN_START, end=VAL_END, adjusted=True) for s in symbols}\n`
+          + `print(f"Loaded {len(bars)} symbols; Train {TRAIN_START}..{TRAIN_END} / Val {VAL_START}..{VAL_END}; OOS data is hidden until project freeze.")`,
+      },
+      {
+        id: newId(),
+        cell_type: "code",
+        source:
+          "panel = ml.build_panel(bars, feature_windows=(5, 21, 63), label_horizon=21)\n"
+          + "print(panel.shape, 'features:', ml.feature_columns(panel))\n"
+          + "panel.tail()",
+      },
+      {
+        id: newId(),
+        cell_type: "code",
+        source:
+          "model = ml.CrossSectionalModel(ml.RidgeRegressor(alpha=50.0))\n"
+          + "model.fit(panel, train_start=TRAIN_START, train_end=TRAIN_END)\n"
+          + "train_metrics = model.evaluate(panel, start=TRAIN_START, end=TRAIN_END)\n"
+          + "val_metrics = model.evaluate(panel, start=VAL_START, end=VAL_END)\n"
+          + "print('Train:', train_metrics)\n"
+          + "print('Validation:', val_metrics)",
+      },
+      {
+        id: newId(),
+        cell_type: "markdown",
+        source:
+          "### One-time OOS cell (after freeze)\n"
+          + "This cell requests data through the OOS window, so it raises PermissionError while the project is still **building**. "
+          + "Freeze the fully layered project first; then run this cell once. OOS is one-time only and cannot be reset.",
+      },
+      {
+        id: newId(),
+        cell_type: "code",
+        source:
+          "# ONE-TIME OOS EVALUATION — only works after the project is frozen; freezes the model plan.\n"
+          + "oos_bars = {s: data.bars(s, start=TRAIN_START, end=OOS_END, adjusted=True) for s in symbols}\n"
+          + "oos_panel = ml.build_panel(oos_bars, feature_windows=(5, 21, 63), label_horizon=21)\n"
+          + "oos_metrics = model.evaluate(oos_panel, start=OOS_START, end=OOS_END)\n"
+          + "print('OOS (one-time):', oos_metrics)\n"
+          + "model.weights(panel, as_of=VAL_END, top_n=10, gross=1.0)",
+      },
+    ],
+  };
+}
+
 const DEFAULT_NOTEBOOK: Notebook = {
   title: "Research Notebook",
   cells: [
@@ -120,7 +197,7 @@ const DEFAULT_NOTEBOOK: Notebook = {
       id: newId(),
       cell_type: "markdown",
       source:
-        "## Research notebook\nUse Python cells with live Norgate data (nothing is cached to disk).\n\nHelpers: `data.bars(symbol, start=, end=, adjusted=)`, `data.search(q)`, `data.instrument(symbol)`, `data.indices()`, `data.index_members(index, as_of=)`, `data.index_details(...)`, `plot(series, title=)`. `pd` and `np` are available. Use `start=` / `end=` date strings.",
+        "## Research notebook\nUse Python cells with live Norgate data (nothing is cached to disk).\n\nHelpers: `data.bars(symbol, start=, end=, adjusted=)`, `data.search(q)`, `data.instrument(symbol)`, `data.indices()`, `data.index_members(index, as_of=)`, `data.index_details(...)`, `plot(series, title=)`, and `ml` for AI/ML model training (`ml.build_panel`, `ml.CrossSectionalModel`, `ml.RidgeRegressor`, `ml.LogisticClassifier`). `pd` and `np` are available. Use `start=` / `end=` date strings.",
     },
     {
       id: newId(),
@@ -257,6 +334,7 @@ function CellOutput({ output }: { output: ExecuteResponse | null | undefined }) 
  * Page
  * ------------------------------------------------------------------------------------------- */
 export default function ResearchPage() {
+  const { activeProject, loading: projectsLoading, linkArtifact, unlinkArtifact } = useProjects();
   /* Search + explorer */
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<SearchResponse | null>(null);
@@ -280,17 +358,52 @@ export default function ResearchPage() {
     apiGet<NotebookSummary[]>("/research/notebooks").then(setNotebooks).catch(() => setNotebooks([]));
   };
 
+  const projectId = activeProject?.id ?? null;
+
   useEffect(() => {
+    if (projectsLoading) return;
+    const timer = setTimeout(() => {
+      if (activeProject?.splits) {
+        setIndexStart(activeProject.splits.train.start);
+        // While building, keep the explorer on or before validation end so OOS data stays hidden.
+        setIndexEnd(
+          activeProject.status === "building"
+            ? activeProject.splits.validation.end
+            : activeProject.splits.oos.end
+        );
+      } else {
+        if (activeProject?.start) setIndexStart(activeProject.start);
+        if (activeProject?.end) setIndexEnd(activeProject.end);
+      }
+    }, 0);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectsLoading, projectId, activeProject?.status]);
+
+  useEffect(() => {
+    if (projectsLoading) return;
+    let cancelled = false;
     apiGet<NotebookSummary[]>("/research/notebooks")
       .then((list) => {
+        if (cancelled) return null;
         setNotebooks(list);
-        if (list.length > 0) {
-          return apiGet<Notebook>(`/research/notebooks/${list[0].id}`).then((nb) => setNotebook(nb));
-        }
-        return null;
+        if (list.length === 0) return null;
+        const linkedId = activeProject?.notebook_ids?.find((id) =>
+          list.some((nb) => nb.id === id)
+        );
+        const targetId = linkedId ?? list[0].id;
+        return apiGet<Notebook>(`/research/notebooks/${targetId}`).then((nb) => {
+          if (!cancelled) setNotebook(nb);
+        });
       })
-      .catch(() => setNotebooks([]));
-  }, []);
+      .catch(() => {
+        if (!cancelled) setNotebooks([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectsLoading, projectId]);
 
   /* Debounced search */
   useEffect(() => {
@@ -323,7 +436,8 @@ export default function ResearchPage() {
     setQuery("");
     setResults(null);
     try {
-      const snap = await apiGet<SymbolSnapshot>(`/research/symbols/${encodeURIComponent(symbol)}?limit=500`);
+      const projectParam = activeProject?.id ? `&project_id=${encodeURIComponent(activeProject.id)}` : "";
+      const snap = await apiGet<SymbolSnapshot>(`/research/symbols/${encodeURIComponent(symbol)}?limit=500${projectParam}`);
       setSymbolData(snap);
     } catch (e) {
       setSymbolData(null);
@@ -342,6 +456,7 @@ export default function ResearchPage() {
     try {
       const params = new URLSearchParams({ include_changes: start && end ? "true" : "false" });
       if (asOf) params.set("as_of", asOf);
+      if (activeProject?.id) params.set("project_id", activeProject.id);
       if (start && end) {
         params.set("start", start);
         params.set("end", end);
@@ -384,7 +499,11 @@ export default function ResearchPage() {
     if (!cell || cell.cell_type !== "code") return;
     setRunningCell(cellId);
     try {
-      const res = await apiPost<ExecuteResponse>("/research/execute", { code: cell.source, session_id: sessionId });
+      const res = await apiPost<ExecuteResponse>("/research/execute", {
+        code: cell.source,
+        session_id: sessionId,
+        project_id: activeProject?.id ?? null,
+      });
       setNotebook((nb) => ({
         ...nb,
         cells: nb.cells.map((c) => (c.id === cellId ? { ...c, outputs: res } : c)),
@@ -409,7 +528,11 @@ export default function ResearchPage() {
       if (cell.cell_type !== "code") continue;
       setRunningCell(cell.id);
       try {
-        const res = await apiPost<ExecuteResponse>("/research/execute", { code: cell.source, session_id: sessionId });
+        const res = await apiPost<ExecuteResponse>("/research/execute", {
+          code: cell.source,
+          session_id: sessionId,
+          project_id: activeProject?.id ?? null,
+        });
         current = {
           ...current,
           cells: current.cells.map((c) => (c.id === cell.id ? { ...c, outputs: res } : c)),
@@ -439,6 +562,13 @@ export default function ResearchPage() {
       });
       setNotebook(stored);
       setSaveStatus("saved");
+      if (activeProject && stored.id) {
+        try {
+          await linkArtifact("notebook_ids", stored.id);
+        } catch {
+          // Linking to the active project is best-effort; the notebook itself is saved.
+        }
+      }
       refreshNotebooks();
     } catch {
       setSaveStatus("error");
@@ -459,6 +589,13 @@ export default function ResearchPage() {
   const deleteNotebook = async (id: string) => {
     try {
       await apiDelete(`/research/notebooks/${id}`);
+      if (activeProject?.notebook_ids.includes(id)) {
+        try {
+          await unlinkArtifact("notebook_ids", id);
+        } catch {
+          // Keep deletion successful even if project link cleanup fails.
+        }
+      }
       refreshNotebooks();
       if (notebook.id === id) {
         setNotebook({ ...DEFAULT_NOTEBOOK, id: undefined });
@@ -812,6 +949,18 @@ export default function ResearchPage() {
             </select>
             <button className="rounded px-2 py-1 text-[11px]" style={{ background: "var(--panel-raised)" }} onClick={() => { setNotebook({ ...DEFAULT_NOTEBOOK, cells: DEFAULT_NOTEBOOK.cells.map((c) => ({ ...c, id: newId() })) }); setSessionId(newId()); setSaveStatus("idle"); }}>
               New
+            </button>
+            <button
+              className="rounded px-2 py-1 text-[11px]"
+              style={{ background: "var(--panel-raised)", color: "var(--series-1)" }}
+              title="Create a Train / Validation / OOS ML research notebook using the active project's date splits"
+              onClick={() => {
+                setNotebook(buildMlNotebook(activeProject));
+                setSessionId(newId());
+                setSaveStatus("idle");
+              }}
+            >
+              ML template
             </button>
             <button className="btn-primary" onClick={() => void saveNotebook()} disabled={saveStatus === "saving"}>
               {saveStatus === "saving" ? "Saving…" : saveStatus === "saved" ? "Saved" : saveStatus === "error" ? "Save failed" : "Save"}

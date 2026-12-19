@@ -36,7 +36,7 @@ from app.mcp._broker_thread import run_broker_call
 from app.api.portfolio import BlendRequest
 from app.api.risk import OptimizeRequest
 from app.api.strategies import RunStrategyRequest
-from app.core import portfolio_store, settings_store, strategy_store
+from app.core import portfolio_store, project_store, settings_store, strategy_store
 from app.core.jobs import create_job, get_job, run_in_background
 from app.core.safe_errors import safe_error_message
 from app.reporting.tear_sheet import render_excel, render_pdf
@@ -79,6 +79,20 @@ def get_portfolio(portfolio_id: str) -> dict:
         if p.id == portfolio_id:
             return _dump(p)
     return {"error": f"Portfolio {portfolio_id!r} not found."}
+
+
+def list_projects() -> dict:
+    """Every saved project workspace (lifecycle status, locked Train/Validation/OOS splits,
+    linked notebooks/strategies/portfolios, OOS/deployment state), as `{"projects": [...]}`."""
+    return {"projects": [_dump(p) for p in project_store.list_projects()]}
+
+
+def get_project(project_id: str) -> dict:
+    """One project by id; `{"error": ...}` if not found."""
+    project = project_store.get_project(project_id)
+    if project is None:
+        return {"error": f"Project {project_id!r} not found."}
+    return _dump(project)
 
 
 def run_saved_portfolio_backtest(
@@ -470,12 +484,16 @@ def run_accounting_backtest(
     lookback_days: int = 0,
     rebalance_frequency: str | None = None,
     name: str | None = None,
+    project_id: str | None = None,
+    split_stage: str | None = None,
 ) -> dict:
     """Run the authoritative ledger-backed accounting backtest synchronously and persist it
     as the latest run (replacing any previous run artifacts). `start`/`end` are ISO dates.
-    Provide exactly one of `symbols` or `universe_index`. Returns `{ok, run_id, summary,
-    benchmark, diagnostics, fills_count, rejected_count, events_count}` (plus `error` /
-    `error_code` on failure). No orders are placed."""
+    Provide exactly one of `symbols` or `universe_index`. Optional `project_id` +
+    `split_stage` (`train`/`validation`/`oos`) validates the project split window and enforces
+    OOS locking (OOS data is blocked while building and OOS runs are one-time only). Returns
+    `{ok, run_id, summary, benchmark, diagnostics, fills_count, rejected_count, events_count}`
+    (plus `error` / `error_code` on failure). No orders are placed."""
     try:
         start_date = date.fromisoformat(start)
         end_date = date.fromisoformat(end)
@@ -518,7 +536,12 @@ def run_accounting_backtest(
             end=end_date,
             lookback_days=lookback_days,
             rebalance_frequency=rebalance_frequency,
+            project_id=project_id,
+            split_stage=split_stage,
         )
+        stage_error = accounting_api._research_request_error(request)
+        if stage_error:
+            return _accounting_tool_error("project_workflow_blocked", stage_error)
         data = AccountingBacktestRequestData.from_settings(
             settings_store.load_settings(),
             code=request.code,
@@ -722,6 +745,8 @@ READ_TOOLS: dict[str, Any] = {
     "get_strategy": get_strategy,
     "list_portfolios": list_portfolios,
     "get_portfolio": get_portfolio,
+    "list_projects": list_projects,
+    "get_project": get_project,
     "get_settings": get_settings,
     "get_data_coverage": get_data_coverage,
     "list_universes": list_universes,

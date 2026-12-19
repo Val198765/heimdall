@@ -247,6 +247,138 @@ def on_rebalance(snapshot):
     return {s: weight for s in symbols}
 """
 
+ML_RIDGE = """# AI/ML example: cross-sectional Ridge regression predicts 21-day forward returns from
+# momentum, volatility, moving-average gap and volume-trend features built strictly from
+# data available up to each rebalance date (via `ml.build_panel`). Monthly refit, long top-N.
+WARMUP_DAYS = 560
+REBALANCE_FREQUENCY = "monthly"
+MAX_HISTORY = 360
+LABEL_HORIZON = 21
+TOP_N = 10
+MIN_ROWS = 220
+
+
+def _panel(snapshot):
+    bars = {}
+    for sym in snapshot.bars.keys():
+        df = snapshot.bars[sym]
+        if df is None or len(df) < 130:
+            continue
+        cols = ["close", "volume"] if "volume" in df.columns else ["close"]
+        bars[sym] = df[cols].iloc[-MAX_HISTORY:]
+    if len(bars) < 6:
+        return None
+    return ml.build_panel(bars, feature_windows=(5, 21, 63), label_horizon=LABEL_HORIZON)
+
+
+def on_rebalance(snapshot):
+    panel = _panel(snapshot)
+    if panel is None or len(panel) < MIN_ROWS:
+        return {}
+    model = ml.CrossSectionalModel(ml.RidgeRegressor(alpha=50.0))
+    try:
+        model.fit(panel)
+    except Exception:
+        return {}
+    return model.weights(panel, top_n=TOP_N, gross=1.0)
+"""
+
+ML_LOGISTIC = """# AI/ML example: logistic classifier predicts whether each name's next 21-day return is
+# positive using cross-sectional momentum/volatility/volume features; long the highest
+# predicted probabilities. Features are built only from history up to snapshot.as_of.
+WARMUP_DAYS = 560
+REBALANCE_FREQUENCY = "monthly"
+MAX_HISTORY = 360
+LABEL_HORIZON = 21
+TOP_N = 10
+MIN_ROWS = 220
+
+
+def _panel(snapshot):
+    bars = {}
+    for sym in snapshot.bars.keys():
+        df = snapshot.bars[sym]
+        if df is None or len(df) < 130:
+            continue
+        cols = ["close", "volume"] if "volume" in df.columns else ["close"]
+        bars[sym] = df[cols].iloc[-MAX_HISTORY:]
+    if len(bars) < 6:
+        return None
+    panel = ml.build_panel(bars, feature_windows=(5, 21, 63), label_horizon=LABEL_HORIZON)
+    if panel.empty:
+        return panel
+    panel = panel.copy()
+    panel["direction"] = (panel["forward_return"] > 0).astype(float)
+    panel.loc[panel["forward_return"].isna(), "direction"] = np.nan
+    return panel
+
+
+def on_rebalance(snapshot):
+    panel = _panel(snapshot)
+    if panel is None or len(panel) < MIN_ROWS:
+        return {}
+    model = ml.CrossSectionalModel(
+        ml.LogisticClassifier(l2=1.0, learning_rate=0.25, epochs=220),
+        label_column="direction",
+    )
+    try:
+        model.fit(panel)
+    except Exception:
+        return {}
+    return model.weights(panel, top_n=TOP_N, gross=1.0)
+"""
+
+ML_RIDGE_LONG_SHORT = """# AI/ML long/short example: cross-sectional Ridge forecast; long top 5 predicted names and
+# short bottom 5 names (dollar-neutral, 50% gross per leg). Exercises short collateral and
+# borrow accounting inside the same ML pipeline.
+WARMUP_DAYS = 560
+REBALANCE_FREQUENCY = "monthly"
+MAX_HISTORY = 360
+LABEL_HORIZON = 21
+TOP_N = 5
+MIN_ROWS = 220
+RECOMMENDED_MARGIN_MODE = "reg_t"
+
+
+def _panel(snapshot):
+    bars = {}
+    for sym in snapshot.bars.keys():
+        df = snapshot.bars[sym]
+        if df is None or len(df) < 130:
+            continue
+        cols = ["close", "volume"] if "volume" in df.columns else ["close"]
+        bars[sym] = df[cols].iloc[-MAX_HISTORY:]
+    if len(bars) < 10:
+        return None
+    return ml.build_panel(bars, feature_windows=(5, 21, 63), label_horizon=LABEL_HORIZON)
+
+
+def on_rebalance(snapshot):
+    panel = _panel(snapshot)
+    if panel is None or len(panel) < MIN_ROWS:
+        return {}
+    model = ml.CrossSectionalModel(ml.RidgeRegressor(alpha=50.0))
+    try:
+        model.fit(panel)
+    except Exception:
+        return {}
+    return model.weights(panel, top_n=TOP_N, long_short=True, dollar_neutral=True, gross=1.0)
+"""
+
+BETA_CORE = """# Beta fund example: the single market/passive core of a layered project.
+# Equal-weight the whole point-in-time index universe and mark the strategy as the beta fund.
+REBALANCE_FREQUENCY = "monthly"
+STRATEGY_SETTINGS = {"max_gross_leverage": 1.0}
+
+
+def on_rebalance(snapshot):
+    symbols = sorted(snapshot.bars.keys())
+    if not symbols:
+        return {}
+    weight = 1.0 / len(symbols)
+    return {s: weight for s in symbols}
+"""
+
 STRATEGY_EXAMPLES: list[dict[str, Any]] = [
     {
         "id": "example_equal_weight",
@@ -325,8 +457,76 @@ STRATEGY_EXAMPLES: list[dict[str, Any]] = [
         "code": PER_STRATEGY_SETTINGS,
         "universe_index": "S&P TSX 60",
     },
+    {
+        "id": "example_ml_ridge_cross_sectional",
+        "name": "ML Ridge Cross-Sectional (Long Top-N)",
+        "description": "Cross-sectional Ridge forecast of 21-day returns from momentum/vol/volume features; monthly long top 10.",
+        "code": ML_RIDGE,
+        "universe_index": "S&P TSX 60",
+    },
+    {
+        "id": "example_ml_logistic_classifier",
+        "name": "ML Logistic Direction Classifier",
+        "description": "Logistic classifier predicts positive 21-day returns from cross-sectional features; long top 10 probabilities.",
+        "code": ML_LOGISTIC,
+        "universe_index": "S&P TSX 60",
+    },
+    {
+        "id": "example_ml_ridge_long_short",
+        "name": "ML Ridge Long/Short (Dollar-Neutral)",
+        "description": "Ridge forecast long top 5 / short bottom 5 predicted names; exercises short collateral with ML signals.",
+        "code": ML_RIDGE_LONG_SHORT,
+        "universe_index": "S&P TSX 60",
+    },
+    {
+        "id": "example_beta_core",
+        "name": "Beta Core — Index Equal Weight",
+        "description": "Passive market/beta fund: equal-weight the point-in-time index universe as the project's single beta layer.",
+        "code": BETA_CORE,
+        "universe_index": "S&P TSX 60",
+        "layer_type": "beta",
+    },
 ]
+
+EXAMPLES_VERSION = 3
 
 
 def list_examples() -> list[dict[str, Any]]:
     return [dict(ex) for ex in STRATEGY_EXAMPLES]
+
+
+def sync_example_library() -> dict[str, Any]:
+    """Seed/update the Strategy Library with missing example entries once per catalogue version.
+
+    Existing user strategies are never overwritten.  A small version marker under the app data
+    directory prevents deleted examples from reappearing on every restart.
+    """
+    from datetime import datetime, timezone
+    import json
+
+    from app.core import strategy_store
+    from app.core.atomic_store import write_text_atomic
+
+    marker_path = strategy_store.STRATEGIES_PATH.parent / "strategy_examples_version.json"
+    try:
+        if marker_path.exists():
+            current = int(json.loads(marker_path.read_text()).get("version", 0))
+            if current >= EXAMPLES_VERSION:
+                return {"version": current, "added": []}
+    except Exception:
+        pass
+    added = strategy_store.add_examples_if_missing(STRATEGY_EXAMPLES)
+    try:
+        write_text_atomic(
+            marker_path,
+            json.dumps(
+                {
+                    "version": EXAMPLES_VERSION,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                },
+                indent=2,
+            ),
+        )
+    except Exception:
+        pass
+    return {"version": EXAMPLES_VERSION, "added": [s.model_dump() for s in added]}

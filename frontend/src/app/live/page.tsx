@@ -1,7 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { API_BASE, apiGet, apiPost } from "@/lib/api";
+import { useProjects } from "../components/ProjectContext";
 import { StatTile } from "../components/StatTile";
 import { WaterfallChart, type WaterfallItem } from "../components/WaterfallChart";
 import { PendingActionsPanel } from "../components/PendingActionsPanel";
@@ -318,6 +319,8 @@ function isPastCancelCutoff(): boolean {
 }
 
 export default function LiveTradingPage() {
+  const { activeProject, loading: projectsLoading } = useProjects();
+  const loadedProjectRef = useRef<string | null>(null);
   const [account, setAccount] = useState<AccountResponse | null>(null);
   const [accountLoading, setAccountLoading] = useState(true);
   const [orders, setOrders] = useState<OrderOut[]>([]);
@@ -448,6 +451,24 @@ export default function LiveTradingPage() {
       clearInterval(clockTimer);
     };
   }, [refreshAccount, refreshOrders, refreshPerformance, refreshBlotter, refreshPnlDrivers]);
+
+  // Default the paper-trading portfolio to the active project's linked portfolio (once per
+  // project) so the workflow carries through to the live step.
+  useEffect(() => {
+    if (projectsLoading || portfolios.length === 0) return;
+    const project = activeProject;
+    const linked = project?.portfolio_ids.find((id) => portfolios.some((p) => p.id === id)) ?? "";
+    const timer = setTimeout(() => {
+      if (!project || loadedProjectRef.current === project.id) return;
+      loadedProjectRef.current = project.id;
+      if (linked) {
+        setSelectedPortfolioId(linked);
+        loadRisk(linked);
+      }
+      if (project.benchmark_symbol) setPerformanceBenchmark(project.benchmark_symbol);
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [projectsLoading, activeProject, portfolios, loadRisk]);
 
   const selectedPortfolio = portfolios.find((p) => p.id === selectedPortfolioId) ?? null;
 
@@ -948,7 +969,9 @@ export default function LiveTradingPage() {
             >
               <option value="">Select a saved portfolio…</option>
               {portfolios.map((p) => (
-                <option key={p.id} value={p.id}>{p.name}</option>
+                <option key={p.id} value={p.id}>
+                  {p.name}{activeProject?.portfolio_ids.includes(p.id) ? " · project" : ""}
+                </option>
               ))}
             </select>
           </label>

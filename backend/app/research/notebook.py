@@ -26,6 +26,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from app.research.ml_framework import SAFE_ML_API
 from app.research.service import ResearchService, get_research_service
 
 _EXEC_LOCK = threading.Lock()
@@ -80,8 +81,23 @@ def _to_json_value(value: Any) -> Any:
 class DataAPI:
     """Notebook-facing data accessor over the live in-memory Norgate research service."""
 
-    def __init__(self, service: ResearchService | None = None):
+    def __init__(self, service: ResearchService | None = None, max_date: date | None = None):
         self._service = service or get_research_service()
+        self._max_date = max_date
+
+    def set_max_date(self, max_date: date | None) -> None:
+        self._max_date = max_date
+
+    def _parse_limit(self, value: Any, label: str) -> date | None:
+        if value is None:
+            return None
+        parsed = value if isinstance(value, date) else pd.Timestamp(value).date()
+        if self._max_date is not None and parsed > self._max_date:
+            raise PermissionError(
+                f"{label} {parsed.isoformat()} is beyond the current project data limit "
+                f"{self._max_date.isoformat()}: OOS data is locked until the project is frozen."
+            )
+        return parsed
 
     def search(self, query: str, limit: int = 20) -> dict[str, Any]:
         """Search Norgate symbols and indices by ticker/name."""
@@ -101,18 +117,21 @@ class DataAPI:
         start: str | date | None = None, end: str | date | None = None,
     ) -> dict[str, Any]:
         """Current/as-of constituents and optional additions/removals for an index."""
-        def parse(v):
-            if v is None or isinstance(v, date):
-                return v
-            return pd.Timestamp(v).date()
+        def parse(v, label="date"):
+            if v is None:
+                return None
+            return self._parse_limit(v, label)
 
         return self._service.index_details(
-            index_name, as_of=parse(as_of), start=parse(start), end=parse(end)
+            index_name,
+            as_of=parse(as_of, "as_of"),
+            start=parse(start, "start"),
+            end=parse(end, "end"),
         )
 
     def index_members(self, index_name: str, as_of: str | date | None = None) -> pd.DataFrame:
         """Constituents of an index as a DataFrame [symbol, name] (point-in-time if as_of given)."""
-        as_of_date = None if as_of is None else pd.Timestamp(as_of).date()
+        as_of_date = None if as_of is None else self._parse_limit(as_of, "as_of")
         details = self._service.index_details(
             index_name, as_of=as_of_date, include_changes=False
         )
@@ -131,12 +150,18 @@ class DataAPI:
         split_factor.  With `adjusted=True`, open/high/low/close are replaced by the
         CAPITAL-adjusted series (split-continuous) while raw close stays as `close_raw`.
         """
-        end_d = pd.Timestamp(end).date() if end is not None else date.today()
-        start_d = (
-            pd.Timestamp(start).date()
-            if start is not None
-            else end_d - timedelta(days=760)
-        )
+        if end is not None:
+            end_d = self._parse_limit(end, "end")
+        else:
+            end_d = date.today()
+            if self._max_date is not None and end_d > self._max_date:
+                end_d = self._max_date
+        start_d = pd.Timestamp(start).date() if start is not None else end_d - timedelta(days=760)
+        if self._max_date is not None and start_d > self._max_date:
+            raise PermissionError(
+                f"start {start_d.isoformat()} is beyond the current project data limit "
+                f"{self._max_date.isoformat()}: OOS data is locked until the project is frozen."
+            )
         df = self._service.source.fetch_bars(symbol, start_d, end_d)
         if df is None or df.empty:
             raise KeyError(f"No Norgate data for {symbol!r} in {start_d}..{end_d}")
@@ -233,6 +258,7 @@ class NotebookExecutor:
             "__name__": "__research_notebook__",
             "pd": pd,
             "np": np,
+            "ml": SAFE_ML_API,
             "data": DataAPI(self._service),
             "plot": plot,
         }
@@ -255,12 +281,36 @@ class NotebookExecutor:
         with self._sessions_lock:
             self._sessions.pop(session_id, None)
 
-    def execute(self, code: str, session_id: str | None = None) -> dict[str, Any]:
+    def execute(
+        self,
+        code: str,
+        session_id: str | None = None,
+        *,
+        project_id: str | None = None,
+    ) -> dict[str, Any]:
         code = code or ""
         if not code.strip():
             return {"ok": True, "stdout": "", "error": None, "result_type": "none", "result": None}
         buf = io.StringIO()
         env = self._get_env(session_id)
+        max_date: date | None = None
+        if project_id:
+            from app.core.project_store import data_access_limit
+
+            limit_iso, limit_error = data_access_limit(project_id)
+            if limit_error:
+                return {
+                    "ok": False,
+                    "stdout": "",
+                    "error": f"PermissionError: {limit_error}",
+                    "result_type": "none",
+                    "result": None,
+                }
+            if limit_iso:
+                max_date = date.fromisoformat(limit_iso)
+        data_api = env.get("data")
+        if isinstance(data_api, DataAPI):
+            data_api.set_max_date(max_date)
         try:
             with _EXEC_LOCK:
                 env.pop("result", None)

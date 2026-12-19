@@ -29,6 +29,7 @@ from app.engine.strategy import (
     precompute_members_by_day,
     precompute_slice_positions,
 )
+from app.research.ml_framework import SAFE_ML_API
 
 
 @dataclass
@@ -163,7 +164,12 @@ def compile_on_rebalance(
     # of which pays fixed per-call overhead regardless of how little data it operates on --
     # measured at a 15-45x runtime difference for otherwise-equivalent per-day scoring logic on
     # a real full-universe backtest (see ENGINE_ISSUES.md).
-    namespace: dict[str, Any] = {"__builtins__": _SAFE_BUILTINS, "pd": pd, "np": np}
+    namespace: dict[str, Any] = {
+        "__builtins__": _SAFE_BUILTINS,
+        "pd": pd,
+        "np": np,
+        "ml": SAFE_ML_API,
+    }
     try:
         exec(compile(code, "<strategy>", "exec"), namespace)
     except SyntaxError as exc:

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import calendar
 import inspect
+import math
 import re
 from bisect import bisect_right
 from dataclasses import dataclass, field
@@ -29,7 +30,17 @@ from app.accounting.simulator import (
     SimulationResult,
 )
 from app.analytics.ex_ante import shrinkage_covariance
-from app.analytics.optimizer import mean_variance_weights, risk_budgeted_weights
+from app.analytics.fundamental_law import (
+    breadth,
+    effective_breadth,
+    fundamental_law_ir,
+    information_coefficient,
+)
+from app.analytics.optimizer import (
+    active_tracking_error_annualized,
+    mean_variance_weights,
+    risk_budgeted_weights,
+)
 from app.core.settings_store import (
     EngineSettings,
     default_simulation_config,
@@ -63,6 +74,11 @@ class InMemorySignalFeed:
         membership_frame: pd.DataFrame | None = None,
     ):
         self._bars = dict(bars_by_symbol)
+        self._indices = {
+            sym: pd.to_datetime(frame.index)
+            for sym, frame in self._bars.items()
+            if frame is not None and not frame.empty
+        }
         self._roster = list(roster)
         self._index_name = index_name
         self._membership = membership_frame
@@ -71,9 +87,16 @@ class InMemorySignalFeed:
         bars = self._bars.get(symbol)
         if bars is None or bars.empty:
             return pd.DataFrame()
-        idx = pd.to_datetime(bars.index)
-        mask = (idx >= pd.Timestamp(start)) & (idx <= pd.Timestamp(end))
-        return bars.loc[mask]
+        idx = self._indices.get(symbol)
+        if idx is None:
+            return pd.DataFrame()
+        start_ts = pd.Timestamp(start)
+        end_ts = pd.Timestamp(end)
+        lo = int(idx.searchsorted(start_ts, side="left"))
+        hi = int(idx.searchsorted(end_ts, side="right"))
+        if hi <= lo:
+            return bars.iloc[0:0]
+        return bars.iloc[lo:hi]
 
     def get_eod_bars_bulk(
         self, symbols: list[str], start: date, end: date
@@ -168,6 +191,43 @@ def _attach_index_benchmark(
             )
     except Exception as exc:  # noqa: BLE001 - benchmark is additive, never fail the run
         result.diagnostics["benchmark_error"] = f"{type(exc).__name__}: {exc}"
+
+
+def _index_benchmark_returns(
+    source,
+    universe_index: str | None,
+    start: date,
+    end: date,
+    index: pd.Index,
+) -> tuple[pd.Series | None, dict[str, str] | None]:
+    """Fetch an index total-return benchmark's daily returns aligned to `index` for ex-ante
+    tracking-error estimation. Purely additive: returns (None, None) when unavailable."""
+    if not universe_index or not hasattr(source, "index_benchmark"):
+        return None, None
+    try:
+        meta = source.index_benchmark(universe_index)
+        if not meta:
+            return None, None
+        bars = source.fetch_bars(meta["symbol"], start, end)
+        if bars is None or bars.empty or "close" not in bars.columns:
+            return None, None
+        closes = pd.to_numeric(bars["close"], errors="coerce").dropna().astype(float)
+        if closes.empty:
+            return None, None
+        closes.index = pd.to_datetime(closes.index).normalize()
+        closes = closes[~closes.index.duplicated(keep="last")].sort_index()
+        target_index = pd.DatetimeIndex(pd.to_datetime(index)).normalize()
+        aligned = closes.reindex(closes.index.union(target_index)).ffill().reindex(target_index)
+        if not aligned.notna().any():
+            return None, None
+        # Only causal forward-fill; leading gaps stay NaN and map to 0 return (never backfill
+        # from a future benchmark price).
+        returns = aligned.pct_change().fillna(0.0)
+        returns.index = target_index
+        returns.name = str(meta.get("symbol") or universe_index)
+        return returns, meta
+    except Exception:  # noqa: BLE001 - optimization falls back to total-vol budget
+        return None, None
 
 
 def _scale_weights(
@@ -638,12 +698,29 @@ def _strategy_weights(
         end=end,
         universe_index=universe_index,
         lookback_days=lookback_days,
-        enforce_membership_eligibility=True,
+        # Index-universe runs expose only current point-in-time constituents to the strategy;
+        # a name that leaves the index disappears from snapshot.bars, so the strategy stops
+        # targeting it and the simulator sells the residual holding at the next T+1 close
+        # (execution still permits exits from non-members). Keeping departed names visible here
+        # made equal-weight strategies keep allocating to them and generated repeated
+        # blocked-buy rejections on every rebalance after a reconstitution.
+        enforce_membership_eligibility=False,
         progress_cb=progress_cb,
+        rebalance_frequency=rebalance_freq,
     )
     if not records:
         raise ValueError("Strategy produced no rebalance records")
-    trading_days = sorted(pd.Timestamp(r["date"]) for r in records)
+    # The simulator needs the full trading-day calendar (for T+1 execution and daily NAV),
+    # even though weekly/monthly strategies only produce signal records on decision days.
+    start_ts = pd.Timestamp(start).normalize()
+    end_ts = pd.Timestamp(end).normalize()
+    all_days: set[pd.Timestamp] = set()
+    for df in prepared.signal_bars.values():
+        if df is None or df.empty:
+            continue
+        idx = pd.DatetimeIndex(pd.to_datetime(df.index).normalize())
+        all_days.update(idx[(idx >= start_ts) & (idx <= end_ts)])
+    trading_days = sorted(all_days) if all_days else sorted(pd.Timestamp(r["date"]) for r in records)
     weights_by_signal = _filter_rebalance_days(records, rebalance_freq)
     return weights_by_signal, trading_days, run_diag
 
@@ -951,6 +1028,7 @@ class MultiSleeveRequestData:
     risk_aversion: float = 5.0
     target_tracking_error: float = 0.10
     bounds: dict[str, tuple[float, float]] = field(default_factory=dict)
+    allocation_rebalance_frequency: str = "monthly"
     applied_sleeve_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     @classmethod
@@ -967,6 +1045,7 @@ class MultiSleeveRequestData:
         risk_aversion: float = 5.0,
         target_tracking_error: float = 0.10,
         bounds: dict[str, tuple[float, float]] | None = None,
+        allocation_rebalance_frequency: str = "monthly",
     ) -> "MultiSleeveRequestData":
         # Parse per-sleeve overrides.  For a single-sleeve book the strategy's full settings
         # overrides apply to that run (without touching global Settings).  For multi-sleeve
@@ -1030,6 +1109,7 @@ class MultiSleeveRequestData:
             risk_aversion=risk_aversion,
             target_tracking_error=target_tracking_error,
             bounds=dict(bounds or {}),
+            allocation_rebalance_frequency=allocation_rebalance_frequency,
             applied_sleeve_overrides=applied,
         )
 
@@ -1057,8 +1137,18 @@ def _carry_weights_series(
 def _combine_sleeves(
     sleeve_weights: list[dict[pd.Timestamp, dict[str, float]]],
     allocations: list[float],
+    trading_days: list[pd.Timestamp] | None = None,
 ) -> tuple[dict[pd.Timestamp, dict[str, float]], list[pd.Timestamp]]:
-    days = sorted({d for w in sleeve_weights for d in w})
+    """Combine sleeve signal weights onto the full trading-day axis.
+
+    `trading_days` must be the union of every sleeve's full trading-day calendar (not just its
+    periodic rebalance signal dates), so the simulator's T+1 execution mapping is always the
+    next trading day -- even for a portfolio whose sleeves all rebalance monthly/weekly. When
+    omitted, falls back to the union of signal dates for backwards-compatible callers."""
+    if trading_days is not None:
+        days = sorted({pd.Timestamp(d).normalize() for d in trading_days})
+    else:
+        days = sorted({pd.Timestamp(d).normalize() for w in sleeve_weights for d in w})
     if not days:
         raise ValueError("No rebalance days produced by any sleeve")
     filled = _carry_weights_series(sleeve_weights, days)
@@ -1073,6 +1163,116 @@ def _combine_sleeves(
                 weights[sym] = weights.get(sym, 0.0) + alloc * float(w)
         combined[day] = weights
     return combined, days
+
+
+def _combine_sleeves_schedule(
+    sleeve_weights: list[dict[pd.Timestamp, dict[str, float]]],
+    allocations_by_day: Mapping[pd.Timestamp, list[float]],
+    trading_days: list[pd.Timestamp],
+) -> tuple[dict[pd.Timestamp, dict[str, float]], list[pd.Timestamp]]:
+    """Combine sleeve signal weights using a time-varying per-day allocation vector.
+
+    Each sleeve's target weights are carried forward onto the full union trading-day calendar,
+    then multiplied by that day's ex-ante sleeve allocation schedule. The simulator maps signal
+    day T to the next trading day's close (T+1), so allocations solved from returns through T
+    execute at T+1 close with no lookahead.
+    """
+    days = sorted({pd.Timestamp(d).normalize() for d in trading_days})
+    if not days:
+        raise ValueError("No rebalance days produced by any sleeve")
+    filled = _carry_weights_series(sleeve_weights, days)
+    combined: dict[pd.Timestamp, dict[str, float]] = {}
+    for day in days:
+        allocs = allocations_by_day.get(day) or []
+        weights: dict[str, float] = {}
+        for sleeve_i, sleeve_map in enumerate(filled):
+            alloc = float(allocs[sleeve_i]) if sleeve_i < len(allocs) else 0.0
+            if alloc == 0:
+                continue
+            for sym, w in sleeve_map[day].items():
+                weights[sym] = weights.get(sym, 0.0) + alloc * float(w)
+        combined[day] = weights
+    return combined, days
+
+
+def _initial_optimizer_weights(
+    request: "MultiSleeveRequestData",
+    bounds: Mapping[str, tuple[float, float]],
+    max_gross_leverage: float,
+) -> dict[str, float]:
+    """Seed/fallback allocation from the saved sleeve weights, clipped to bounds and gross cap."""
+    names = [s.name for s in request.sleeves]
+    raw: dict[str, float] = {}
+    for sleeve in request.sleeves:
+        lo, hi = bounds.get(sleeve.name, (0.0, 1.0))
+        raw[sleeve.name] = max(float(lo), min(float(hi), float(sleeve.weight)))
+    gross = sum(abs(v) for v in raw.values())
+    if gross <= 1e-12:
+        # No usable input weights: use equal positive midpoints inside bounds, scaled to cap.
+        for name in names:
+            lo, hi = bounds.get(name, (0.0, 1.0))
+            raw[name] = max(float(lo), min(float(hi), (float(lo) + float(hi)) / 2.0))
+        gross = sum(abs(v) for v in raw.values())
+    if gross > max_gross_leverage > 0:
+        scale = max_gross_leverage / gross
+        raw = {name: value * scale for name, value in raw.items()}
+    return {name: float(raw.get(name, 0.0)) for name in names}
+
+
+def _sleeve_fundamental_law_stats(
+    prepared: "_PreparedUniverse",
+    weights_by_signal: Mapping[pd.Timestamp, Mapping[str, float]],
+) -> dict[str, float | None]:
+    """Approximate IC / breadth / implied IR for one sleeve from its signal weights and
+    CAPITAL-adjusted signal close history. Accounting timing: signal day T -> T+1 close
+    execution, so the forward close-to-close return is T+1 -> T+2 (pct_change shift -2)."""
+    out: dict[str, float | None] = {
+        "information_coefficient": None,
+        "breadth": None,
+        "effective_breadth": None,
+        "implied_information_ratio": None,
+    }
+    if not weights_by_signal:
+        return out
+    try:
+        rows = {
+            pd.Timestamp(d).normalize(): pd.Series(
+                {str(k): float(v) for k, v in w.items()}, dtype=float
+            )
+            for d, w in weights_by_signal.items()
+        }
+        weights_history = pd.DataFrame(rows).T.fillna(0.0).sort_index()
+        if weights_history.empty:
+            return out
+        syms = list(weights_history.columns)
+        closes = {}
+        for sym in syms:
+            df = prepared.signal_bars.get(sym)
+            if df is None or df.empty or "close" not in df.columns:
+                continue
+            c = pd.to_numeric(df["close"], errors="coerce").dropna().astype(float)
+            if c.empty:
+                continue
+            c.index = pd.to_datetime(c.index).normalize()
+            closes[sym] = c[~c.index.duplicated(keep="last")].sort_index()
+        if closes:
+            close_df = pd.DataFrame(closes).sort_index()
+            forward = close_df.pct_change(fill_method=None).shift(-2)
+            forward = forward.reindex(weights_history.index)
+            ic = information_coefficient(weights_history, forward)
+        else:
+            ic = None
+        br = breadth(weights_history)
+        eff_br = effective_breadth(weights_history)
+        out = {
+            "information_coefficient": float(ic) if ic is not None else None,
+            "breadth": float(br) if br is not None else None,
+            "effective_breadth": float(eff_br) if eff_br is not None else None,
+            "implied_information_ratio": fundamental_law_ir(ic, br, tc=1.0),
+        }
+    except Exception:  # noqa: BLE001 - diagnostics are additive, never fail optimization
+        pass
+    return out
 
 
 def _run_sleeves_and_combine(
@@ -1166,6 +1366,7 @@ def _run_sleeves_and_combine(
         )
 
     # Pass 2: evaluate each sleeve with the shared effective start.
+    sleeve_trading_days: list[list[pd.Timestamp]] = []
     for idx, (sleeve, _warmup, code_freq, sleeve_ov) in enumerate(compiled):
         prepared = prepared_by_sleeve[idx]
 
@@ -1190,6 +1391,7 @@ def _run_sleeves_and_combine(
             progress_cb=sleeve_progress,
         )
         sleeve_weights.append(w)
+        sleeve_trading_days.append(list(days))
         sleeve_diags.append(
             {
                 "name": sleeve.name,
@@ -1225,7 +1427,8 @@ def _run_sleeves_and_combine(
     )
     # Resolve continuous futures aliases for the final blended weights (and note per-sleeve
     # expansion happens before each standalone sleeve simulation in optimization).
-    combined_preview, days_preview = _combine_sleeves(sleeve_weights, allocations)
+    all_trading_days = sorted({pd.Timestamp(d) for sleeve_days in sleeve_trading_days for d in sleeve_days})
+    combined_preview, days_preview = _combine_sleeves(sleeve_weights, allocations, all_trading_days)
     _, all_raw_bars, all_instruments, final_roll_events, final_roll_summary = _expand_continuous_weights(
         source, combined_preview, days_preview, all_raw_bars, all_instruments,
         contract_offset=request.futures_contract_offset,
@@ -1243,13 +1446,16 @@ def _run_sleeves_and_combine(
         progress_cb=progress_cb,
     )
 
+    allocation_schedule: dict[pd.Timestamp, list[float]] | None = None
     if optimize and request.optimize_mode in ("risk_aversion", "target_te"):
         # Run each sleeve standalone through the ledger engine to produce its return stream.
         sleeve_returns: dict[str, pd.Series] = {}
         sleeve_results: dict[str, SimulationResult] = {}
         for i, sleeve in enumerate(request.sleeves):
             prep_i = prepared_by_sleeve[i]
-            combined_one, days = _combine_sleeves([sleeve_weights[i]], [1.0])
+            combined_one, days = _combine_sleeves(
+                [sleeve_weights[i]], [1.0], sleeve_trading_days[i]
+            )
             if request.max_gross_leverage is not None:
                 combined_one = {
                     d: _scale_weights(w, request.max_gross_leverage, request.min_cash_pct)
@@ -1274,42 +1480,290 @@ def _run_sleeves_and_combine(
             )
             sleeve_results[sleeve.name] = res
             sleeve_returns[sleeve.name] = res.returns.dropna()
-        returns_df = pd.DataFrame(sleeve_returns).dropna(how="all").fillna(0.0)
         names = [s.name for s in request.sleeves]
-        mu = returns_df[names].mean() * 252.0
-        cov = shrinkage_covariance(returns_df[names]) * 252.0
+        returns_df = pd.DataFrame(sleeve_returns).dropna(how="all").fillna(0.0)
+        aligned_returns = returns_df.reindex(all_trading_days).fillna(0.0)
+        if names:
+            aligned_returns = aligned_returns[names]
         bounds = {
             s.name: request.bounds.get(s.name, (0.0, 1.0)) for s in request.sleeves
         }
         max_gross = request.max_gross_leverage if request.max_gross_leverage is not None else 1.0
-        _emit(progress_cb, 0, 1, "Optimizing sleeve allocations")
-        if request.optimize_mode == "target_te":
-            solved = risk_budgeted_weights(
-                mu, cov, bounds, max_gross, float(request.target_tracking_error)
+        target_te = float(request.target_tracking_error)
+        alloc_freq = getattr(request, "allocation_rebalance_frequency", "monthly") or "monthly"
+        benchmark_index = (
+            membership_index_used
+            if membership_for_execution is not None and all_universes_same_index
+            else None
+        )
+        bench_returns = None
+        bench_meta = None
+        if benchmark_index:
+            bench_returns, bench_meta = _index_benchmark_returns(
+                source, benchmark_index, effective_start, request.end, aligned_returns.index
             )
+        initial = _initial_optimizer_weights(request, bounds, max_gross)
+        previous_weights = dict(initial)
+        decision_set = _rebalance_signal_days(all_trading_days, alloc_freq)
+        decision_days = [d for d in all_trading_days if d in decision_set]
+        if not decision_days and all_trading_days:
+            decision_days = [all_trading_days[0]]
+        total_decisions = max(len(decision_days), 1)
+        _emit(progress_cb, 0, total_decisions, "Optimizing sleeve allocations (walk-forward)")
+        weight_history: list[dict[str, Any]] = []
+        decision_weights_map: dict[pd.Timestamp, list[float]] = {}
+        min_history_obs = 5
+        last_basis = "portfolio_volatility"
+        last_bench_symbol = bench_meta.get("symbol") if bench_meta else None
+
+        for di, decision_day in enumerate(decision_days):
+            # Ex-ante decision uses EX-POST sleeve returns strictly before decision_day; the
+            # target weights are then applied on signal day T and execute at T+1 close (no
+            # lookahead). The first decision has no history and seeds from the saved weights.
+            hist = aligned_returns.loc[aligned_returns.index < decision_day]
+            if names:
+                hist = hist[names]
+            hist_obs = int(len(hist))
+            hist_start = hist.index[0].date().isoformat() if hist_obs else None
+            hist_end = hist.index[-1].date().isoformat() if hist_obs else None
+            decision_weights = pd.Series(previous_weights, index=names, dtype=float)
+            reason = "initial_weights"
+            ex_ante_te_val: float | None = None
+            expected_ret_val: float | None = None
+            expected_vol_val: float | None = None
+            basis = last_basis
+            record_bench_symbol = last_bench_symbol
+            solved = None
+            if hist_obs >= min_history_obs:
+                try:
+                    mu_hist = hist.mean() * 252.0
+                    daily_cov = shrinkage_covariance(hist)
+                    cov_ann = daily_cov * 252.0
+                    if request.optimize_mode == "target_te":
+                        te_basis = "portfolio_volatility"
+                        ex_ante_candidate: float | None = None
+                        if bench_returns is not None:
+                            bench_hist = bench_returns.reindex(hist.index)
+                            joint = pd.concat(
+                                [hist, bench_hist.rename("__benchmark__")], axis=1
+                            ).dropna()
+                            if len(joint) >= min_history_obs:
+                                try:
+                                    joint_cov = shrinkage_covariance(joint)
+                                    solved = risk_budgeted_weights(
+                                        mu_hist,
+                                        joint_cov,
+                                        bounds,
+                                        max_gross,
+                                        target_te,
+                                        benchmark_name="__benchmark__",
+                                    )
+                                    ex_ante_candidate = active_tracking_error_annualized(
+                                        solved, joint_cov, benchmark_name="__benchmark__"
+                                    )
+                                    te_basis = "benchmark_tracking_error"
+                                except Exception:  # noqa: BLE001 - fall back to vol budget
+                                    solved = None
+                        if solved is None:
+                            solved = risk_budgeted_weights(
+                                mu_hist, daily_cov, bounds, max_gross, target_te
+                            )
+                            ex_ante_candidate = active_tracking_error_annualized(
+                                solved, daily_cov
+                            )
+                            te_basis = "portfolio_volatility"
+                        if solved is not None:
+                            decision_weights = pd.Series(
+                                {n: float(solved.get(n, 0.0)) for n in names},
+                                index=names, dtype=float,
+                            )
+                            ex_ante_te_val = (
+                                float(ex_ante_candidate)
+                                if ex_ante_candidate is not None else None
+                            )
+                            basis = te_basis
+                            record_bench_symbol = (
+                                bench_meta.get("symbol")
+                                if te_basis == "benchmark_tracking_error" and bench_meta
+                                else None
+                            )
+                            reason = "solved"
+                    else:
+                        solved = mean_variance_weights(
+                            mu_hist, cov_ann, bounds, max_gross, float(request.risk_aversion)
+                        )
+                        decision_weights = pd.Series(
+                            {n: float(solved.get(n, 0.0)) for n in names},
+                            index=names, dtype=float,
+                        )
+                        basis = "portfolio_volatility"
+                        record_bench_symbol = None
+                        reason = "solved"
+                    if solved is not None:
+                        w_arr = decision_weights.reindex(names).fillna(0.0).to_numpy(dtype=float)
+                        cov_arr = daily_cov.reindex(index=names, columns=names).to_numpy(dtype=float)
+                        expected_ret_val = float(
+                            (mu_hist.reindex(names).fillna(0.0).to_numpy(dtype=float) * w_arr).sum()
+                        )
+                        expected_vol_val = float(
+                            math.sqrt(max(float(w_arr @ cov_arr @ w_arr), 0.0))
+                            * math.sqrt(252.0)
+                        )
+                        if request.optimize_mode == "target_te" and ex_ante_te_val is None:
+                            ex_ante_te_val = expected_vol_val
+                except Exception:  # noqa: BLE001 - keep prior feasible allocation
+                    solved = None
+                    reason = "fallback_previous_weights"
+            clean_weights = {n: float(decision_weights.get(n, 0.0)) for n in names}
+            decision_weights = pd.Series(clean_weights, index=names, dtype=float)
+            weight_changes = {
+                n: float(clean_weights[n] - float(previous_weights.get(n, 0.0)))
+                for n in names
+            }
+            # The next trading day in the union calendar is where this target executes.
+            next_day = None
+            try:
+                pos = all_trading_days.index(pd.Timestamp(decision_day).normalize())
+                if pos + 1 < len(all_trading_days):
+                    next_day = all_trading_days[pos + 1]
+            except ValueError:
+                pass
+            weight_history.append(
+                {
+                    "decision_date": pd.Timestamp(decision_day).date().isoformat(),
+                    "execution_date": next_day.date().isoformat() if next_day is not None else None,
+                    "weights": clean_weights,
+                    "weight_changes": weight_changes,
+                    "ex_ante_tracking_error": ex_ante_te_val,
+                    "target_tracking_error": target_te if request.optimize_mode == "target_te" else None,
+                    "te_basis": basis,
+                    "expected_return_annualized": expected_ret_val,
+                    "expected_volatility_annualized": expected_vol_val,
+                    "estimation_start": hist_start,
+                    "estimation_end": hist_end,
+                    "estimation_observations": hist_obs,
+                    "benchmark_symbol": record_bench_symbol,
+                    "reason": reason,
+                }
+            )
+            decision_weights_map[pd.Timestamp(decision_day).normalize()] = [
+                clean_weights[n] for n in names
+            ]
+            previous_weights = dict(clean_weights)
+            last_basis = basis
+            if record_bench_symbol:
+                last_bench_symbol = record_bench_symbol
+            _emit(progress_cb, di + 1, total_decisions, "Optimizing sleeve allocations (walk-forward)")
+
+        ordered_decisions = sorted(decision_weights_map)
+        alloc_by_day: dict[pd.Timestamp, list[float]] = {}
+        current_alloc = [float(initial.get(n, 0.0)) for n in names]
+        j = 0
+        for day in all_trading_days:
+            while j < len(ordered_decisions) and ordered_decisions[j] <= day:
+                current_alloc = decision_weights_map[ordered_decisions[j]]
+                j += 1
+            alloc_by_day[day] = list(current_alloc)
+        allocation_schedule = alloc_by_day
+        final_weights = {n: float(previous_weights.get(n, 0.0)) for n in names}
+        if weight_history:
+            average_weights = {
+                n: float(
+                    sum(float(rec["weights"].get(n, 0.0)) for rec in weight_history)
+                    / len(weight_history)
+                )
+                for n in names
+            }
+            ex_antes = [
+                float(rec["ex_ante_tracking_error"])
+                for rec in weight_history
+                if rec.get("ex_ante_tracking_error") is not None
+            ]
         else:
-            solved = mean_variance_weights(
-                mu, cov, bounds, max_gross, float(request.risk_aversion)
+            average_weights = dict(final_weights)
+            ex_antes = []
+        ex_ante_latest = ex_antes[-1] if ex_antes else None
+        full_rets = returns_df[names] if names else returns_df
+        mu = full_rets.mean() * 252.0
+        if len(full_rets) >= 2:
+            full_daily_cov = shrinkage_covariance(full_rets)
+        else:
+            full_daily_cov = pd.DataFrame(0.0, index=full_rets.columns, columns=full_rets.columns)
+        cov = full_daily_cov * 252.0
+        sleeve_metrics: dict[str, dict[str, Any]] = {}
+        for i, s in enumerate(request.sleeves):
+            res = sleeve_results[s.name]
+            ann_ret = float(mu.get(s.name, 0.0))
+            ann_vol = (
+                float((cov.loc[s.name, s.name]) ** 0.5)
+                if s.name in cov.index and s.name in cov.columns else 0.0
             )
-        allocations = [float(solved.get(s.name, 0.0)) for s in request.sleeves]
-        _emit(progress_cb, 1, 1, "Optimizing sleeve allocations")
+            sharpe = float(ann_ret / ann_vol) if ann_vol > 1e-12 else None
+            active_ret = None
+            active_te = None
+            ir = None
+            if bench_returns is not None:
+                try:
+                    sleeve_daily = res.returns.dropna().reindex(bench_returns.index)
+                    bench_daily = bench_returns.reindex(sleeve_daily.index)
+                    active = (sleeve_daily - bench_daily).dropna()
+                    if len(active) >= 2:
+                        active_ret = float(active.mean() * 252.0)
+                        active_te = float(active.std() * math.sqrt(252.0))
+                        ir = float(active_ret / active_te) if active_te > 1e-12 else None
+                except Exception:  # noqa: BLE001
+                    pass
+            fl_stats = _sleeve_fundamental_law_stats(prepared_by_sleeve[i], sleeve_weights[i])
+            w_series = [float(rec["weights"].get(s.name, 0.0)) for rec in weight_history]
+            sleeve_metrics[s.name] = {
+                "final_nav": float(res.nav.iloc[-1]),
+                "total_return": float(res.nav.iloc[-1] / res.nav.iloc[0] - 1),
+                "annualized_return": ann_ret,
+                "annualized_vol": ann_vol,
+                "sharpe": sharpe,
+                "information_ratio": ir,
+                "active_return_annualized": active_ret,
+                "active_risk_annualized": active_te,
+                "weight_latest": float(final_weights.get(s.name, 0.0)),
+                "weight_average": float(average_weights.get(s.name, 0.0)),
+                "weight_min": float(min(w_series)) if w_series else float(final_weights.get(s.name, 0.0)),
+                "weight_max": float(max(w_series)) if w_series else float(final_weights.get(s.name, 0.0)),
+                **fl_stats,
+            }
+        te_meta: dict[str, Any] = {
+            "target_tracking_error": target_te if request.optimize_mode == "target_te" else None,
+            "ex_ante_tracking_error": ex_ante_latest,
+            "ex_ante_tracking_error_avg": (
+                float(sum(ex_antes) / len(ex_antes)) if ex_antes else None
+            ),
+            "ex_ante_tracking_error_max": float(max(ex_antes)) if ex_antes else None,
+            "te_basis": last_basis,
+            "benchmark_symbol": last_bench_symbol,
+            "estimation_end": request.end.isoformat(),
+            "estimation_start": effective_start.isoformat(),
+            "allocation_rebalance_frequency": alloc_freq,
+            "dynamic_allocation": bool(weight_history),
+            "weight_history": weight_history,
+            "initial_sleeve_weights": {n: float(initial.get(n, 0.0)) for n in names},
+            "final_sleeve_weights": final_weights,
+            "average_sleeve_weights": average_weights,
+            "rebalance_count": len(weight_history),
+        }
+        allocations = [float(final_weights.get(s.name, 0.0)) for s in request.sleeves]
         optimization_meta = {
             "optimize_mode": request.optimize_mode,
-            "solved_sleeve_weights": {n: float(v) for n, v in solved.items()},
-            "sleeve_metrics": {
-                s.name: {
-                    "final_nav": float(sleeve_results[s.name].nav.iloc[-1]),
-                    "total_return": float(
-                        sleeve_results[s.name].nav.iloc[-1] / sleeve_results[s.name].nav.iloc[0] - 1
-                    ),
-                    "annualized_return": float(mu.get(s.name, 0.0)),
-                    "annualized_vol": float((cov.loc[s.name, s.name]) ** 0.5) if s.name in cov else 0.0,
-                }
-                for s in request.sleeves
-            },
+            "solved_sleeve_weights": {n: float(final_weights.get(n, 0.0)) for n in names},
+            "execution_timing": "signal day T close -> T+1 close",
+            "sleeve_metrics": sleeve_metrics,
+            **te_meta,
         }
 
-    combined, days = _combine_sleeves(sleeve_weights, allocations)
+    if allocation_schedule is not None:
+        combined, days = _combine_sleeves_schedule(
+            sleeve_weights, allocation_schedule, all_trading_days
+        )
+    else:
+        combined, days = _combine_sleeves(sleeve_weights, allocations, all_trading_days)
     if request.max_gross_leverage is not None:
         combined = {
             day: _scale_weights(w, request.max_gross_leverage, request.min_cash_pct)
@@ -1370,6 +1824,10 @@ def _run_sleeves_and_combine(
         _attach_index_benchmark(
             result, source, membership_index_used, effective_start, request.end
         )
+    if optimize and request.optimize_mode == "target_te":
+        comparison = (result.benchmark or {}).get("comparison") or {}
+        meta["ex_post_tracking_error"] = comparison.get("tracking_error")
+        meta["ex_post_benchmark_symbol"] = (result.benchmark or {}).get("symbol")
     _attach_execution_capacity_diagnostics(result)
     return result, meta
 

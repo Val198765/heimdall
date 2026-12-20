@@ -11,6 +11,8 @@ import {
   type ReactNode,
 } from "react";
 import { apiDelete, apiGet, apiPost, apiPut } from "@/lib/api";
+import { BenchmarkPicker } from "./BenchmarkPicker";
+import { UniversePicker } from "./UniversePicker";
 import {
   DEFAULT_PROJECT_END,
   DEFAULT_PROJECT_START,
@@ -50,6 +52,14 @@ export type Project = {
   oos_evaluation_kind: string | null;
   oos_evaluation_name: string | null;
   oos_evaluation_summary: Record<string, number>;
+  oos_framework: string | null;
+  validation_optimization_run_id: string | null;
+  validation_optimization_at: string | null;
+  validation_optimization_name: string | null;
+  validation_optimization_summary: Record<string, number>;
+  validation_optimization_mode: string | null;
+  validation_optimization_target_tracking_error: number | null;
+  validation_optimization_allocation_rebalance_frequency: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -266,21 +276,11 @@ function ProjectCreateDialog({
           <div className="grid grid-cols-2 gap-3">
             <label className="block">
               <span className="panel-label mb-1 block">Index universe</span>
-              <input
-                className="input"
-                placeholder="e.g. S&P TSX 60"
-                value={universeIndex}
-                onChange={(e) => setUniverseIndex(e.target.value)}
-              />
+              <UniversePicker value={universeIndex} onChange={setUniverseIndex} />
             </label>
             <label className="block">
               <span className="panel-label mb-1 block">Benchmark symbol</span>
-              <input
-                className="input"
-                placeholder="SPY or $SPTSX60TR.ca"
-                value={benchmark}
-                onChange={(e) => setBenchmark(e.target.value)}
-              />
+              <BenchmarkPicker value={benchmark} onChange={setBenchmark} />
             </label>
             <div className="md:col-span-2 flex items-center justify-between gap-2 pt-1">
               <span className="panel-label">Dates — beginning, 2 gates, OOS end (locked after creation)</span>

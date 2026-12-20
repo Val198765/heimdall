@@ -60,7 +60,7 @@ def _guard_project_date(value: date | None, max_date: date | None, label: str) -
             status_code=403,
             detail=(
                 f"{label} {value.isoformat()} is beyond the current project data limit "
-                f"{max_date.isoformat()}: OOS data is locked until the project is frozen."
+                f"{max_date.isoformat()}: OOS data is locked until the project's one-time OOS test is recorded."
             ),
         )
 
@@ -82,14 +82,13 @@ def research_index(
         _guard_project_date(as_of_d, max_date, "as_of")
         _guard_project_date(start_d, max_date, "start")
         _guard_project_date(end_d, max_date, "end")
-        if max_date is not None and as_of_d is None and end_d is None:
-            as_of_d = max_date
         return get_research_service().index_details(
             index_name,
             as_of=as_of_d,
             start=start_d,
             end=end_d,
             include_changes=include_changes,
+            as_of_limit=max_date,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

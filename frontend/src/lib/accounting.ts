@@ -24,11 +24,65 @@ export type AccountingReject = {
   target_weight: number;
 };
 
+export type WeightHistoryPoint = {
+  decision_date: string;
+  execution_date: string | null;
+  weights: Record<string, number>;
+  weight_changes?: Record<string, number>;
+  ex_ante_tracking_error: number | null;
+  target_tracking_error?: number | null;
+  te_basis?: string | null;
+  expected_return_annualized: number | null;
+  expected_volatility_annualized: number | null;
+  estimation_start: string | null;
+  estimation_end: string | null;
+  estimation_observations: number;
+  benchmark_symbol?: string | null;
+  reason?: string;
+};
+
+export type SleeveMetric = {
+  final_nav: number;
+  total_return: number;
+  annualized_return: number;
+  annualized_vol: number;
+  sharpe?: number | null;
+  information_ratio?: number | null;
+  active_return_annualized?: number | null;
+  active_risk_annualized?: number | null;
+  weight_latest?: number;
+  weight_average?: number;
+  weight_min?: number;
+  weight_max?: number;
+  information_coefficient?: number | null;
+  breadth?: number | null;
+  effective_breadth?: number | null;
+  implied_information_ratio?: number | null;
+};
+
 export type PortfolioMeta = {
   sleeves?: { name: string; weight: number; rebalance_days: number; trading_days: number; empty_weight_days: number }[];
   optimize_mode?: string;
   solved_sleeve_weights?: Record<string, number>;
-  sleeve_metrics?: Record<string, { final_nav: number; total_return: number; annualized_return: number; annualized_vol: number }>;
+  initial_sleeve_weights?: Record<string, number>;
+  final_sleeve_weights?: Record<string, number>;
+  average_sleeve_weights?: Record<string, number>;
+  sleeve_metrics?: Record<string, SleeveMetric>;
+  target_tracking_error?: number | null;
+  ex_ante_tracking_error?: number | null;
+  ex_ante_tracking_error_avg?: number | null;
+  ex_ante_tracking_error_max?: number | null;
+  ex_post_tracking_error?: number | null;
+  te_basis?: string;
+  benchmark_symbol?: string | null;
+  ex_post_benchmark_symbol?: string | null;
+  estimation_start?: string;
+  estimation_end?: string;
+  allocation_rebalance_frequency?: string;
+  dynamic_allocation?: boolean;
+  rebalance_count?: number;
+  weight_history?: WeightHistoryPoint[];
+  execution_timing?: string;
 };
 
 export type PnlAttributionComponent = {

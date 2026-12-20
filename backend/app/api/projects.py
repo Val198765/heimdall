@@ -74,7 +74,10 @@ def post_deploy(project_id: str) -> SavedProject:
 
 @router.delete("/{project_id}")
 def delete_project_route(project_id: str) -> dict[str, bool]:
-    deleted = delete_project(project_id)
+    try:
+        deleted = delete_project(project_id)
+    except ProjectLockedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if not deleted:
         raise HTTPException(status_code=404, detail="Project not found")
     return {"ok": True}

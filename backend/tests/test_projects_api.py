@@ -138,7 +138,10 @@ def test_freeze_oos_deploy_lifecycle_locks_dates_artifacts_and_oos(
 
     from app.api.accounting import _research_request_error
     from app.core import portfolio_store, strategy_store
-    from app.core.project_store import record_oos_evaluation
+    from app.core.project_store import (
+        record_oos_evaluation,
+        record_validation_optimization,
+    )
 
     monkeypatch.setattr(project_store, "PROJECTS_PATH", tmp_path / "projects.json")
     monkeypatch.setattr(strategy_store, "STRATEGIES_PATH", tmp_path / "strategies.json")
@@ -216,6 +219,22 @@ def test_freeze_oos_deploy_lifecycle_locks_dates_artifacts_and_oos(
     mismatch = _research_request_error(wrong)
     assert mismatch and "do not match project train window" in mismatch
 
+    # Validation optimization is recorded while building and unlocks the risk-optimization OOS
+    # path after freeze (not the fixed-layer OOS path, which needs no validation optimization).
+    val_updated, val_err = record_validation_optimization(
+        pid,
+        run_id="val-opt-1",
+        name="Validation opt",
+        summary={"total_return": 0.1},
+        mode="target_te",
+        target_tracking_error=0.10,
+        allocation_rebalance_frequency="monthly",
+    )
+    assert val_err is None and val_updated is not None
+    assert val_updated.validation_optimization_run_id == "val-opt-1"
+    assert val_updated.validation_optimization_target_tracking_error == 0.10
+    assert val_updated.validation_optimization_allocation_rebalance_frequency == "monthly"
+
     frozen = client.post(f"/api/projects/{pid}/freeze")
     assert frozen.status_code == 200, frozen.text
     assert frozen.json()["status"] == "frozen" and frozen.json()["frozen_at"]
@@ -251,6 +270,24 @@ def test_freeze_oos_deploy_lifecycle_locks_dates_artifacts_and_oos(
         start=date.fromisoformat(oos["start"]), end=date.fromisoformat(oos["end"]),
     )
     assert _research_request_error(matching, allow_oos=True) is None
+    assert _research_request_error(matching, allow_oos=True, oos_kind="optimize") is None
+    wrong_te = req_cls(
+        **vars(matching), optimize_mode="target_te", target_tracking_error=0.20,
+        allocation_rebalance_frequency="monthly",
+    )
+    te_err = _research_request_error(wrong_te, allow_oos=True, oos_kind="optimize")
+    assert te_err and "target_tracking_error" in te_err
+    wrong_freq = req_cls(
+        **vars(matching), optimize_mode="target_te", target_tracking_error=0.10,
+        allocation_rebalance_frequency="weekly",
+    )
+    freq_err = _research_request_error(wrong_freq, allow_oos=True, oos_kind="optimize")
+    assert freq_err and "allocation_rebalance_frequency" in freq_err
+    matching_opt = req_cls(
+        **vars(matching), optimize_mode="target_te", target_tracking_error=0.10,
+        allocation_rebalance_frequency="monthly",
+    )
+    assert _research_request_error(matching_opt, allow_oos=True, oos_kind="optimize") is None
     tampered = req_cls(
         project_id=pid, split_stage="oos",
         sleeves=[req_cls(name="Alpha Fund", code="def on_rebalance(s): return {}", weight=0.9,
@@ -265,12 +302,17 @@ def test_freeze_oos_deploy_lifecycle_locks_dates_artifacts_and_oos(
 
     updated, err = record_oos_evaluation(
         pid, run_id="run-1", kind="portfolio", name="OOS run",
-        summary={"total_return": 0.12, "sharpe": 1.1},
+        summary={"total_return": 0.12, "sharpe": 1.1}, framework="fixed_layers",
     )
     assert err is None and updated is not None
     assert updated.oos_evaluated is True
     assert updated.oos_evaluation_run_id == "run-1"
+    assert updated.oos_framework == "fixed_layers"
     assert updated.oos_evaluation_summary["total_return"] == 0.12
+    # Optimize OOS is also blocked after the one-time OOS was consumed by the fixed layer path.
+    assert "already been evaluated" in (
+        _research_request_error(matching, allow_oos=True, oos_kind="optimize") or ""
+    )
 
     # One-time only: same run id idempotent; another OOS attempt rejected; reset endpoint gone.
     same, same_err = record_oos_evaluation(
@@ -294,6 +336,60 @@ def test_freeze_oos_deploy_lifecycle_locks_dates_artifacts_and_oos(
     assert client.post(f"/api/projects/{pid}/deploy").status_code == 400
     assert client.post(f"/api/projects/{pid}/freeze").status_code == 400
 
-    # Projects can be deleted even after deployment.
-    deleted = client.delete(f"/api/projects/{pid}")
-    assert deleted.status_code == 200 and client.get(f"/api/projects/{pid}").status_code == 404
+    # Second project frozen WITHOUT a validation optimization run: fixed-weights OOS works
+    # (risk optimization treated as ignored), while the optimized OOS path is blocked.
+    created2 = client.post(
+        "/api/projects",
+        json={"name": "Fixed Only Project", "start": "2025-06-02", "end": "2026-12-15"},
+    ).json()
+    pid2 = created2["id"]
+    splits2 = created2["splits"]
+    linked2 = client.put(
+        f"/api/projects/{pid2}",
+        json={"strategy_ids": [alpha["id"], beta["id"]], "portfolio_ids": [portfolio["id"]]},
+    )
+    assert linked2.status_code == 200, linked2.text
+    frozen2 = client.post(f"/api/projects/{pid2}/freeze")
+    assert frozen2.status_code == 200, frozen2.text
+    matching2 = req_cls(
+        project_id=pid2, split_stage="oos",
+        sleeves=[
+            req_cls(name="Alpha Fund", code="def on_rebalance(s): return {}", weight=0.7,
+                    symbols=None, universe_index="S&P TSX 60"),
+            req_cls(name="Beta Fund", code="def on_rebalance(s): return {}", weight=0.3,
+                    symbols=None, universe_index="S&P TSX 60"),
+        ],
+        start=date.fromisoformat(splits2["oos"]["start"]),
+        end=date.fromisoformat(splits2["oos"]["end"]),
+    )
+    assert _research_request_error(matching2, allow_oos=True) is None
+    opt_err = _research_request_error(matching2, allow_oos=True, oos_kind="optimize")
+    assert opt_err and "Validation optimization" in opt_err
+    updated2, err2 = record_oos_evaluation(
+        pid2, run_id="run-fixed-1", kind="portfolio", name="Fixed OOS", summary={}
+    )
+    assert err2 is None and updated2 is not None
+    assert updated2.oos_framework == "fixed_layers"
+    # Optimize path cannot run first or second after fixed-layer OOS has recorded.
+    assert "already been evaluated" in (
+        _research_request_error(matching2, allow_oos=True, oos_kind="optimize") or ""
+    )
+
+    # Frozen/deployed projects are locked forever and cannot be deleted; only building projects
+    # can be deleted.
+    locked_delete = client.delete(f"/api/projects/{pid}")
+    assert locked_delete.status_code == 409 and "locked forever" in locked_delete.json()["detail"]
+    assert client.get(f"/api/projects/{pid}").status_code == 200
+
+    # Live/IBKR paths are blocked for a frozen, undeployed project's portfolio (live deployment
+    # under construction); no preview/rebalance can reach the paper account.
+    from app.api import live as live_api
+
+    blocked_risk = live_api.get_ex_ante_risk(portfolio["id"])
+    assert blocked_risk.ok is False and "under construction" in (blocked_risk.error or "")
+    blocked_preview = live_api.preview_rebalance(portfolio["id"])
+    assert blocked_preview.ok is False and "under construction" in (blocked_preview.error or "")
+
+    disposable = client.post("/api/projects", json={"name": "Disposable"}).json()
+    deleted = client.delete(f"/api/projects/{disposable['id']}")
+    assert deleted.status_code == 200 and client.get(f"/api/projects/{disposable['id']}").status_code == 404

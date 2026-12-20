@@ -348,7 +348,20 @@ class ResearchService:
         start: date | None = None,
         end: date | None = None,
         include_changes: bool = True,
+        as_of_limit: date | None = None,
     ) -> dict[str, Any]:
+        # Project data cap (building / frozen before OOS): clamp/default every point-in-time
+        # lookup so the explorer/notebook can never observe future/current constituents or
+        # membership changes beyond the project's Validation-end data limit.
+        if as_of_limit is not None:
+            if as_of is None:
+                as_of = end if (end is not None and end <= as_of_limit) else as_of_limit
+            elif as_of > as_of_limit:
+                as_of = as_of_limit
+            if start is not None and start > as_of_limit:
+                start = as_of_limit
+            if end is not None and end > as_of_limit:
+                end = as_of_limit
         index_name = index_name.strip()
         valid = self.list_indices()
         if index_name not in valid:
@@ -452,13 +465,16 @@ class ResearchService:
                     "added_count": len(added_set),
                     "removed_count": len(removed_set),
                 }
+        # Under a project data cap, never expose today's live watchlist/current constituents
+        # (that would leak index additions/removals after the cap date).
+        exposed_current = current_rows if as_of_limit is None else members
         return {
             "name": index_name,
-            "as_of": actual_as_of or date.today().isoformat(),
+            "as_of": actual_as_of or (as_of.isoformat() if as_of is not None else date.today().isoformat()),
             "members": members,
             "member_count": len(members),
-            "current_members": current_rows,
-            "current_member_count": len(current_rows),
+            "current_members": exposed_current,
+            "current_member_count": len(exposed_current),
             "changes": changes,
             "roster_count": len(roster),
         }

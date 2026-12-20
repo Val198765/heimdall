@@ -26,6 +26,7 @@ const newKey = () => Math.random().toString(36).slice(2, 10);
 export default function PortfolioPage() {
   const {
     activeProject,
+    projects,
     loading: projectsLoading,
     linkArtifact,
     unlinkArtifact,
@@ -40,6 +41,18 @@ export default function PortfolioPage() {
   const [benchmark, setBenchmark] = useState("SPY");
   const [sleeves, setSleeves] = useState<Sleeve[]>([]);
   const projectLocked = Boolean(activeProject && activeProject.status !== "building");
+  const frozenPortfolioIds = new Set(
+    projects
+      .filter((p) => p.status !== "building")
+      .flatMap((p) => p.portfolio_ids ?? [])
+  );
+  const artifactLocked = Boolean(portfolioId && frozenPortfolioIds.has(portfolioId));
+  const editLocked = projectLocked || artifactLocked;
+  const editLockTitle = projectLocked
+    ? "Not allowed: project is frozen — portfolio is read-only"
+    : artifactLocked
+      ? "Not allowed: this portfolio belongs to a frozen project — read-only"
+      : undefined;
   const [start, setStart] = useState(DEFAULT_PROJECT_START);
   const [end, setEnd] = useState(DEFAULT_PROJECT_END);
   const [running, setRunning] = useState(false);
@@ -86,6 +99,7 @@ export default function PortfolioPage() {
   };
 
   const addSleeve = (strategyId: string) => {
+    if (editLocked) return;
     const s = library.find((x) => x.id === strategyId);
     if (!s) return;
     setSleeves((prev) => [
@@ -144,6 +158,7 @@ export default function PortfolioPage() {
   const runDisabled =
     running ||
     sleeves.length === 0 ||
+    editLocked ||
     (projectLocked ? !oosAvailable : stage === "oos");
 
   const run = async () => {
@@ -153,8 +168,9 @@ export default function PortfolioPage() {
       activeProject &&
       typeof window !== "undefined" &&
       !window.confirm(
-        `Run the one-time out-of-sample test for frozen project "${activeProject.name}" (${start} → ${end})? ` +
-        "A successful run records the result permanently and unlocks deployment."
+        `Run the one-time out-of-sample Portfolio test for frozen project "${activeProject.name}" (${start} → ${end})? ` +
+        "Uses the saved fixed layer weights (Risk & Optimization is ignored/skipped for this OOS route). " +
+        "A successful run records the result permanently, locks the project forever, and no further OOS or optimization run is allowed."
       )
     ) {
       return;
@@ -191,7 +207,7 @@ export default function PortfolioPage() {
   };
 
   const save = async () => {
-    if (projectLocked) return;
+    if (editLocked) return;
     if (!portfolioName.trim()) {
       setSaveStatus("error");
       return;
@@ -230,7 +246,7 @@ export default function PortfolioPage() {
   };
 
   const deletePortfolio = async () => {
-    if (!portfolioId || projectLocked) return;
+    if (!portfolioId || editLocked) return;
     try {
       await apiDelete(`/portfolio-library/${portfolioId}`);
       if (activeProject?.portfolio_ids.includes(portfolioId)) {
@@ -252,7 +268,7 @@ export default function PortfolioPage() {
     : [];
 
   const addProjectStrategies = () => {
-    if (!activeProject || projectLocked) return;
+    if (!activeProject || editLocked) return;
     const missing = projectStrategies.filter(
       (s) => !sleeves.some((x) => x.name === s.name && x.code === s.code)
     );
@@ -297,21 +313,40 @@ export default function PortfolioPage() {
                 <option key={p.id} value={p.id}>{p.name}</option>
               ))}
             </select>
-            <button className="rounded px-2 py-1 text-[11px]" style={{ background: "var(--panel-raised)" }} onClick={newPortfolio} disabled={projectLocked}>
+            <button
+              className="rounded px-2 py-1 text-[11px]"
+              style={{ background: "var(--panel-raised)" }}
+              onClick={newPortfolio}
+              disabled={projectLocked}
+              title={projectLocked ? "Not allowed: project is frozen — portfolio is read-only" : undefined}
+            >
               New
             </button>
             <input
               className="input w-44"
               placeholder="Portfolio name"
               value={portfolioName}
-              disabled={projectLocked}
+              disabled={editLocked}
+              title={editLockTitle}
               onChange={(e) => { setPortfolioName(e.target.value); setSaveStatus("idle"); }}
             />
-            <button className="rounded px-2 py-1 text-[11px]" style={{ background: "var(--panel-raised)" }} onClick={() => void save()} disabled={projectLocked}>
+            <button
+              className="rounded px-2 py-1 text-[11px]"
+              style={{ background: "var(--panel-raised)" }}
+              onClick={() => void save()}
+              disabled={editLocked}
+              title={editLockTitle}
+            >
               {saveStatus === "saving" ? "Saving…" : saveStatus === "saved" ? "Saved" : saveStatus === "error" ? "Save failed" : "Save"}
             </button>
             {portfolioId && (
-              <button className="rounded px-2 py-1 text-[11px]" style={{ background: "var(--panel-raised)", color: "var(--status-critical)" }} onClick={() => void deletePortfolio()} disabled={projectLocked}>
+              <button
+                className="rounded px-2 py-1 text-[11px]"
+                style={{ background: "var(--panel-raised)", color: "var(--status-critical)" }}
+                onClick={() => void deletePortfolio()}
+                disabled={editLocked}
+                title={editLockTitle}
+              >
                 Delete
               </button>
             )}
@@ -328,7 +363,8 @@ export default function PortfolioPage() {
                 className="rounded px-2 py-1 text-[11px]"
                 style={{ background: "var(--panel-raised)", color: "var(--series-1)" }}
                 onClick={addProjectStrategies}
-                title={`Add strategies linked to ${activeProject?.name ?? "the active project"}`}
+                disabled={editLocked}
+                title={editLocked ? editLockTitle : `Add strategies linked to ${activeProject?.name ?? "the active project"}`}
               >
                 + Add project strategies ({projectStrategies.length})
               </button>
@@ -336,7 +372,8 @@ export default function PortfolioPage() {
             <select
               className="input w-64"
               value=""
-              disabled={projectLocked}
+              disabled={editLocked}
+              title={editLockTitle}
               onChange={(e) => { if (e.target.value) addSleeve(e.target.value); }}
             >
               <option value="">+ Add fund from library…</option>
@@ -380,8 +417,10 @@ export default function PortfolioPage() {
                     max={2}
                     step={0.05}
                     value={s.weight}
-                    disabled={projectLocked}
+                    disabled={editLocked}
+                    title={editLockTitle}
                     onChange={(e) => {
+                      if (editLocked) return;
                       const w = Number(e.target.value);
                       setSleeves((prev) => prev.map((x, i) => (i === idx ? { ...x, weight: w } : x)));
                       setSaveStatus("idle");
@@ -392,8 +431,10 @@ export default function PortfolioPage() {
                     type="number"
                     step="0.05"
                     value={s.weight}
-                    disabled={projectLocked}
+                    disabled={editLocked}
+                    title={editLockTitle}
                     onChange={(e) => {
+                      if (editLocked) return;
                       const w = Number(e.target.value) || 0;
                       setSleeves((prev) => prev.map((x, i) => (i === idx ? { ...x, weight: w } : x)));
                       setSaveStatus("idle");
@@ -403,7 +444,8 @@ export default function PortfolioPage() {
                 <button
                   className="text-[11px]"
                   style={{ color: "var(--status-critical)" }}
-                  disabled={projectLocked}
+                  disabled={editLocked}
+                  title={editLockTitle}
                   onClick={() => setSleeves((prev) => prev.filter((_, i) => i !== idx))}
                 >
                   Remove
@@ -413,14 +455,17 @@ export default function PortfolioPage() {
           </div>
         )}
 
-        {projectLocked && (
+        {editLocked && (
           <div className="mt-3 rounded border px-3 py-2 text-[11.5px]" style={{ borderColor: "var(--status-warning, #c98500)", color: "var(--text-secondary)" }}>
-            <b style={{ color: "var(--status-warning, #c98500)" }}>Project {activeProject?.status}</b> — layered portfolio is locked.
-            {activeProject?.status === "frozen" && !activeProject?.oos_evaluated
-              ? " Run the one-time OOS window below to unlock deployment."
-              : activeProject?.status === "frozen"
-                ? " OOS test already evaluated once — deploy from Project Home."
-                : " Deployed and immutable — manage the portfolio in Live Paper."}
+            <b style={{ color: "var(--status-warning, #c98500)" }}>{projectLocked ? `Project ${activeProject?.status}` : "Frozen project artifact"}</b> — layered portfolio is locked.
+            {!projectLocked
+              ? " This portfolio belongs to a frozen project and is read-only."
+              : activeProject?.status === "frozen" && !activeProject?.oos_evaluated
+                ? " Run the one-time OOS window below with the saved fixed layer weights (risk optimization is ignored for this route). " +
+                  "If a Validation optimization was recorded, the walk-forward OOS Optimization is also available in Risk & Optimization — whichever one-time OOS route runs first locks the project forever."
+                : activeProject?.status === "frozen"
+                  ? " OOS test already evaluated once — the project is frozen forever. Live deployment is under construction."
+                  : " Deployed and immutable — live deployment is under construction; manage in Live Paper."}
           </div>
         )}
 
@@ -429,7 +474,7 @@ export default function PortfolioPage() {
             stage={stage}
             onStageChange={setStage}
             onApply={(s, e) => { setStart(s); setEnd(e); }}
-            disabled={running || projectLocked}
+            disabled={running || editLocked}
           />
           <div className="flex flex-wrap items-end gap-3">
             <label className="block">
@@ -456,6 +501,13 @@ export default function PortfolioPage() {
               className="btn-primary"
               onClick={() => void run()}
               disabled={runDisabled}
+              title={
+                editLocked
+                  ? editLockTitle
+                  : stage === "oos" && !projectLocked
+                    ? "Not allowed: OOS is unlocked only after the project is frozen"
+                    : undefined
+              }
             >
               {running
                 ? "Running ledger portfolio…"
@@ -469,7 +521,7 @@ export default function PortfolioPage() {
           {!projectLocked && (
             <p className="text-[10.5px]" style={{ color: "var(--text-muted)" }}>
               Train/Validation only while building. After layering the full portfolio, freeze the project in Project Home;
-              then this page runs the one-time OOS test.
+              then this page can run the one-time fixed-weights OOS test (skipping risk optimization). OOS data stays locked everywhere until that one-time OOS run completes.
             </p>
           )}
         </div>

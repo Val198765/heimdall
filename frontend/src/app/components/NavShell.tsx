@@ -250,6 +250,20 @@ export function NavShell({ children }: { children: React.ReactNode }) {
               </Link>
             )}
             <Link
+              href="/guides"
+              className="block px-3 py-1.5 text-[12.5px] transition-colors"
+              style={navLinkStyle(pathname === "/guides")}
+            >
+              Guides
+            </Link>
+            <Link
+              href="/guides/examples"
+              className="block px-3 py-1.5 text-[12.5px] transition-colors"
+              style={navLinkStyle(pathname === "/guides/examples")}
+            >
+              Functions &amp; Examples
+            </Link>
+            <Link
               href="/settings"
               className="block px-3 py-1.5 text-[12.5px] transition-colors"
               style={navLinkStyle(pathname === "/settings")}

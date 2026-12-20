@@ -112,7 +112,12 @@ exposing a local HTTP API on `localhost:38889/api/v1/`.
   apply to opening/increasing orders. Exits/reductions remain allowed for any tradable name
   (so a name that loses eligibility is not trapped), still subject to the volume cap. Every
   rejection is recorded with a reason (`not_index_member`, `below_min_price`,
-  `below_min_adv_dollars`, `no_volume`, `no_bar_on_date`, ...).
+  `below_min_adv_dollars`, `no_volume`, `no_bar_on_date`, ...). For accounting backtests, a
+  constituent that leaves the index between the day-T signal and the T+1 execution close is
+  removed from the strategy's point-in-time snapshot on the next signal day; the residual
+  holding is sold at the next T+1 close (logged as an `index_removal_exit` event) and
+  blocked increases for PIT-departed names are skipped rather than repeating
+  `not_index_member` rejections every session.
 - **Liquidity cap**: max participation (default 3%) of trailing ADV shares/contracts per day.
   Excess clips into a residual order carried forward (expiry configurable) or is dropped if
   carry is disabled; a fresh rebalance signal supersedes residuals because the new target
@@ -158,8 +163,12 @@ Day loop over trading days, every cash/position fact posted to the ledger:
    Margin/revolver interest accrues daily at `policy_rate + margin_spread` and is capitalised;
    auto-repayment from free cash respects the cash-buffer floor.
 8. Maintain the free-cash floor (`min_cash_pct`, default **2%** of NAV) across operating +
-   parked cash; shortfalls draw the revolver/margin facility (`cash_buffer_topup`) when
-   `allow_margin` and `allow_revolver` are enabled, otherwise emit `cash_buffer_shortfall`.
+   parked cash; shortfalls draw the revolver/margin facility (recorded as a `cash_buffer_topup`
+   reason inside the day's consolidated `margin_borrow` event) when `allow_margin` and
+   `allow_revolver` are enabled, otherwise emit `cash_buffer_shortfall`. All revolver draws in
+   a day are summarized into one `margin_borrow` event (reason breakdown, draw count, starting
+   and ending loan balance, annualized revolver rate); auto-repayments appear in that summary or
+   as one `margin_repayment` event on days with repayment only.
 9. Revalue equity securities and monetary balances: equities to `qty * local_close * fx`
    (unrealised gain/loss); foreign cash, parked cash, per-short collateral and per-contract
    margin subaccounts through FX valuation/translation with offset to FX gain/loss.
@@ -219,6 +228,23 @@ switch alongside `allow_margin`.
   `cash_subaccounts` rows in daily holdings.
 - Empty strategy weights (`{}` every day) are valid: the run holds 100% cash, sweeps into parked
   cash and earns policy-rate interest (used by the Cash Parking demo).
+- **Walk-forward sleeve optimization (`POST /api/accounting/optimize`, Risk & Optimization)**:
+  standalone sleeve results run on the full union trading-day calendar through the ledger engine,
+  then sleeve allocations are re-estimated **ex-ante at each allocation rebalance** (monthly by
+  default; `allocation_rebalance_frequency` daily/weekly/monthly) from ex-post sleeve returns
+  strictly before that decision date only (expanding window; initial decision seeds from the saved
+  sleeve weights). Targets apply at T+1 close, so there is no lookahead. In `target_te` mode each
+  decision uses daily Ledoit-Wolf shrinkage covariance of prior sleeve + common index benchmark
+  returns (falling back to a total-volatility budget if unavailable) to constrain expected
+  ex-ante active TE. `diagnostics.optimization` reports `weight_history` (decision/execution
+  dates, prior estimation window, per-decision weights/changes, ex-ante TE, expected return/vol,
+  basis, reason), initial/average/final weights, latest/average/max ex-ante TE, realized ex-post
+  TE vs benchmark, and per-sleeve diagnostics (annualized return/vol/Sharpe, active return/risk,
+  realized IR, approximate IC/breadth/effective breadth/implied IR). The first Validation
+  optimize run while building records validation metadata on the project; a frozen project with
+  that record can run the one-time OOS optimization, while plain Portfolio OOS uses fixed layer
+  weights and ignores risk optimization. Whichever one-time OOS route runs first locks the project
+  forever (`oos_framework` = `fixed_layers` | `risk_optimization`).
 - `GET /api/accounting/books`, `GET /api/accounting/books/{book_id}/trial-balance` — inspect
   persisted ledger books.
 
@@ -324,7 +350,11 @@ against persisted ledger entries) is still next.
   update, and emit a `futures_roll` event. Missing bars cause a `futures_roll_skipped` event.
 - **Events log** covers dividends (long and short), splits, short sales/covers, short borrow
   accruals, futures rolls/skips, delistings and index-removal forced exits
-  (`index_removal_exit`) based on point-in-time index membership.
+  (`index_removal_exit`) based on point-in-time index membership. Revolver/margin draws are
+  consolidated into **one `margin_borrow` event per day** with total amount, draw count,
+  starting/ending loan balance, annualized rate and reason breakdown (trade settlement,
+  cash-buffer top-up, FX, collateral, margin, fees); auto-repayments appear as `repaid` in
+  that event or as one `margin_repayment` event on repayment-only days.
 - **Short/cash/roll settings** (`short_collateral_ratio`, `short_borrow_bps`,
   `cash_sweep_enabled`, `futures_contract_offset`, `futures_roll_days_before_expiry`,
   `max_gross_leverage`, `min_cash_pct` default **2%**, `allow_margin`, `allow_revolver`) are

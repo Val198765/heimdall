@@ -325,6 +325,28 @@ class _PreparedRebalance:
     signal_date: str = ""
 
 
+def _live_project_block_error(portfolio_id: str) -> str | None:
+    """Block live preview/rebalance for portfolios linked to a project that is not deployed.
+
+    Live deployment is under construction and frozen (or building) projects are not eligible
+    for live/IBKR actions: only an explicitly deployed project may reach the paper account.
+    """
+    from app.core import project_store
+
+    try:
+        projects = project_store.list_projects()
+    except Exception:  # noqa: BLE001 - defensive; don't break live for unreadable project store
+        return None
+    for project in projects:
+        if portfolio_id in (project.portfolio_ids or []) and project.status != "deployed":
+            return (
+                "Live deployment is under construction and this portfolio is linked to project "
+                f"{project.name!r} ({project.status}); only deployed projects can use Live Paper. "
+                "No orders were submitted."
+            )
+    return None
+
+
 def _prepare_rebalance(
     portfolio_id: str, min_cash_pct: float | None, max_gross_leverage: float | None
 ) -> _PreparedRebalance | RebalanceResponse:
@@ -334,6 +356,9 @@ def _prepare_rebalance(
     portfolio = next((p for p in list_portfolios() if p.id == portfolio_id), None)
     if portfolio is None:
         return RebalanceResponse(ok=False, error=f"No saved portfolio with id {portfolio_id!r}.")
+    blocked = _live_project_block_error(portfolio_id)
+    if blocked:
+        return RebalanceResponse(ok=False, error=blocked)
 
     settings = load_settings()
     as_of = date.today()
@@ -416,6 +441,9 @@ def get_ex_ante_risk(portfolio_id: str) -> RiskResponse:
     portfolio = next((p for p in list_portfolios() if p.id == portfolio_id), None)
     if portfolio is None:
         return RiskResponse(ok=False, error=f"No saved portfolio with id {portfolio_id!r}.")
+    blocked = _live_project_block_error(portfolio_id)
+    if blocked:
+        return RiskResponse(ok=False, error=blocked)
 
     settings = load_settings()
     as_of = date.today()

@@ -178,7 +178,11 @@ def save_run(
                         for r in cash_hist.to_dict("records")
                     ],
                 )
-            events = serialized.get("events", []) or []
+            # Persist the full event timeline (the inline HTTP response may be capped for size);
+            # events such as later index_removal_exit annotations and daily financing summaries
+            # must remain available through /runs/{id}/events, exports and MCP reads.
+            full_events = getattr(result, "events", None)
+            events = full_events if isinstance(full_events, list) else (serialized.get("events", []) or [])
             conn.executemany(
                 "INSERT INTO events VALUES (?,?,?,?,?,?)",
                 [

@@ -261,6 +261,8 @@ npx tsc --noEmit                             # typecheck
 
 ## Roadmap
 
+For hands-on help see [docs/USER_GUIDE.md](docs/USER_GUIDE.md), [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md), and the in-app `/guides` + `/guides/examples` pages; the searchable function reference and worked code examples live in [docs/FUNCTIONS_EXAMPLES.md](docs/FUNCTIONS_EXAMPLES.md).
+
 See [docs/PLAN.md](docs/PLAN.md) for the **living status, startup checklist and current work
 queue** (updated every session), [docs/ROADMAP.md](docs/ROADMAP.md) for the full history of
 what's shipped, and [docs/ENGINE_ISSUES.md](docs/ENGINE_ISSUES.md) /

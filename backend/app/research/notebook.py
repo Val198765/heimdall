@@ -26,7 +26,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from app.research.ml_framework import SAFE_ML_API
+from app.research.ml_framework import SAFE_ML_API, STRATEGY_ML_API
 from app.research.service import ResearchService, get_research_service
 
 _EXEC_LOCK = threading.Lock()
@@ -95,7 +95,7 @@ class DataAPI:
         if self._max_date is not None and parsed > self._max_date:
             raise PermissionError(
                 f"{label} {parsed.isoformat()} is beyond the current project data limit "
-                f"{self._max_date.isoformat()}: OOS data is locked until the project is frozen."
+                f"{self._max_date.isoformat()}: OOS data is locked until the project's one-time OOS test is recorded."
             )
         return parsed
 
@@ -127,13 +127,15 @@ class DataAPI:
             as_of=parse(as_of, "as_of"),
             start=parse(start, "start"),
             end=parse(end, "end"),
+            as_of_limit=self._max_date,
         )
 
     def index_members(self, index_name: str, as_of: str | date | None = None) -> pd.DataFrame:
-        """Constituents of an index as a DataFrame [symbol, name] (point-in-time if as_of given)."""
-        as_of_date = None if as_of is None else self._parse_limit(as_of, "as_of")
+        """Constituents of an index as a DataFrame [symbol, name] (point-in-time if as_of given;
+        when a project data cap is active, defaults to the cap date instead of today)."""
+        as_of_date = self._parse_limit(as_of, "as_of") if as_of is not None else None
         details = self._service.index_details(
-            index_name, as_of=as_of_date, include_changes=False
+            index_name, as_of=as_of_date, include_changes=False, as_of_limit=self._max_date
         )
         return pd.DataFrame(details["members"], columns=["symbol", "name"])
 
@@ -160,7 +162,7 @@ class DataAPI:
         if self._max_date is not None and start_d > self._max_date:
             raise PermissionError(
                 f"start {start_d.isoformat()} is beyond the current project data limit "
-                f"{self._max_date.isoformat()}: OOS data is locked until the project is frozen."
+                f"{self._max_date.isoformat()}: OOS data is locked until the project's one-time OOS test is recorded."
             )
         df = self._service.source.fetch_bars(symbol, start_d, end_d)
         if df is None or df.empty:
@@ -294,8 +296,9 @@ class NotebookExecutor:
         buf = io.StringIO()
         env = self._get_env(session_id)
         max_date: date | None = None
+        env["ml"] = SAFE_ML_API
         if project_id:
-            from app.core.project_store import data_access_limit
+            from app.core.project_store import data_access_limit, get_project
 
             limit_iso, limit_error = data_access_limit(project_id)
             if limit_error:
@@ -308,6 +311,11 @@ class NotebookExecutor:
                 }
             if limit_iso:
                 max_date = date.fromisoformat(limit_iso)
+            project = get_project(project_id)
+            if project is not None and project.status != "building":
+                # Frozen/deployed projects are immutable: notebooks may still read/analyse data
+                # within the OOS data cap, but they cannot save/overwrite ML model artifacts.
+                env["ml"] = STRATEGY_ML_API
         data_api = env.get("data")
         if isinstance(data_api, DataAPI):
             data_api.set_max_date(max_date)

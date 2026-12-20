@@ -8,6 +8,7 @@ Investment Committee pack) and ``fact_sheet`` (one-page dense Investor / LP fact
 from __future__ import annotations
 
 import io
+import json
 import zipfile
 
 import numpy as np
@@ -66,6 +67,10 @@ def export_excel(run_id: str) -> bytes:
                     elif isinstance(v, (np.integer, np.floating, np.bool_)):
                         item = v.item()
                         values.append(None if isinstance(item, float) and np.isnan(item) else item)
+                    elif isinstance(v, (dict, list, tuple, set)):
+                        # Event payloads can carry nested structures (e.g. margin borrow
+                        # reason breakdowns); xlsxwriter only accepts scalar cell values.
+                        values.append(json.dumps(v, default=str))
                     else:
                         values.append(v)
                 ws.write_row(r_idx, 0, values)

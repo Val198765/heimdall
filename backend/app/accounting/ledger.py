@@ -167,7 +167,9 @@ class Ledger:
             raise ValueError("base_currency must be a 3-letter code")
         self.entries: list[JournalEntry] = []
         self._local: dict[tuple[str, str], Decimal] = {}
+        self._local_by_account: dict[str, dict[str, Decimal]] = {}
         self._base: dict[str, Decimal] = {}
+        self._net_assets_cached: Decimal = _D
         self._next_id = 1
         for entry in entries or []:
             self._append(entry)
@@ -210,7 +212,11 @@ class Ledger:
         for p in entry.postings:
             key = (p.account, p.currency)
             self._local[key] = self._local.get(key, _D) + p.amount
+            by_ccy = self._local_by_account.setdefault(p.account, {})
+            by_ccy[p.currency] = by_ccy.get(p.currency, _D) + p.amount
             self._base[p.account] = self._base.get(p.account, _D) + p.base_amount
+            if account_type(p.account) in ("asset", "liability"):
+                self._net_assets_cached += p.base_amount
 
     # -- queries ---------------------------------------------------------------------------
     def _entries_until(self, as_of: date | None) -> Iterable[JournalEntry]:
@@ -251,8 +257,8 @@ class Ledger:
         return out
 
     def account_local_balances(self, account: str) -> dict[str, Decimal]:
-        """O(accounts) local balances for one account, from the running cache."""
-        return {ccy: bal for (acct, ccy), bal in self._local.items() if acct == account}
+        """O(currencies-on-account) local balances for one account, from the running cache."""
+        return dict(self._local_by_account.get(account, {}))
 
     def base_balances(self, as_of: date | None = None) -> dict[str, Decimal]:
         if as_of is None:
@@ -293,7 +299,9 @@ class Ledger:
     def net_assets(self, as_of: date | None = None) -> Decimal:
         """Assets minus liabilities in base currency.  Liabilities are credit balances (negative
         under debit-positive convention), so signed asset + signed liability balances already
-        equal net assets."""
+        equal net assets. O(1) for the current (unfiltered) ledger state."""
+        if as_of is None:
+            return self._net_assets_cached
         balances = self.base_balances(as_of)
         return sum(
             (bal for acct, bal in balances.items() if account_type(acct) in ("asset", "liability")),

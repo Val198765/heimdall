@@ -18,18 +18,97 @@ function fmtPct(v: number | null | undefined, digits = 2): string {
   if (v === null || v === undefined || Number.isNaN(v)) return "—";
   return `${(v * 100).toFixed(digits)}%`;
 }
-function eventDetail(e: Record<string, unknown>): string {
-  const keys = ["symbol", "from", "to", "index", "quantity", "side", "amount_per_share", "cash_local", "factor", "contracts", "old_close", "new_close", "reason", "liquidation_price"];
+function eventDetail(e: Record<string, unknown>, currency = ""): string {
+  const event = String(e.event ?? "");
+  const num = (key: string): number | null => {
+    const v = e[key];
+    return typeof v === "number" && Number.isFinite(v) ? v : null;
+  };
+  const reasonLabel = (key: string) => key.replaceAll("_", " ");
+  if (event === "margin_borrow") {
+    const amount = num("amount");
+    const ending = num("ending_balance");
+    const starting = num("starting_balance");
+    const repaid = num("repaid");
+    const rate = num("rate_annualized");
+    const count = typeof e.draw_count === "number" ? e.draw_count : null;
+    const reasons = e.reasons && typeof e.reasons === "object"
+      ? Object.entries(e.reasons as Record<string, unknown>)
+          .map(([k, v]) => `${reasonLabel(k)} ${fmtNum(Number(v), 2)}`)
+          .join(", ")
+      : "";
+    const parts = [
+      amount !== null ? `Borrowed ${fmtNum(amount, 2)}${currency ? ` ${currency}` : ""}` : "",
+      count !== null ? `across ${fmtNum(count, 0)} revolver draw${count === 1 ? "" : "s"}` : "",
+      starting !== null && ending !== null
+        ? `loan balance ${fmtNum(starting, 2)} → ${fmtNum(ending, 2)}`
+        : ending !== null ? `ending margin loan ${fmtNum(ending, 2)}` : "",
+      rate !== null ? `rate ${fmtPct(rate, 2)} ann.` : "",
+      repaid !== null && repaid > 0 ? `repaid ${fmtNum(repaid, 2)} same day` : "",
+      reasons ? `for ${reasons}` : "",
+    ].filter(Boolean);
+    return parts.join(" · ");
+  }
+  if (event === "margin_repayment") {
+    const amount = num("amount");
+    const starting = num("starting_balance");
+    const ending = num("ending_balance");
+    return [
+      amount !== null ? `Repaid ${fmtNum(amount, 2)}${currency ? ` ${currency}` : ""} of margin loan` : "",
+      starting !== null && ending !== null ? `loan balance ${fmtNum(starting, 2)} → ${fmtNum(ending, 2)}` : "",
+    ].filter(Boolean).join(" · ");
+  }
+  if (event === "cash_buffer_shortfall") {
+    const shortfall = num("amount_base");
+    const target = num("target_base");
+    const available = num("available_base");
+    return `Cash-buffer floor shortfall ${fmtNum(shortfall, 2)} (target ${fmtNum(target, 2)}, available ${fmtNum(available, 2)}); borrowing unavailable.`;
+  }
+  if (event === "index_removal_exit") {
+    const price = num("price");
+    const qty = num("quantity");
+    return [
+      `Sold ${fmtNum(qty, 0)} ${String(e.symbol ?? "")}${price !== null ? ` @ ${fmtNum(price, 2)}` : ""}`,
+      `after leaving ${String(e.index ?? "the index")} (forced exit at T+1 close)`,
+    ].join(" ");
+  }
+  const keys = [
+    "symbol", "from", "to", "index", "quantity", "side", "price", "amount_per_share",
+    "cash_local", "currency", "factor", "contracts", "old_close", "new_close", "old_fill",
+    "new_fill", "amount_local", "required_local", "amount_base", "target_base",
+    "available_base", "reason", "liquidation_price", "haircut_bps", "sessions_missing",
+  ];
   return keys
     .filter((k) => e[k] !== undefined && e[k] !== null && e[k] !== "")
     .map((k) => `${k}: ${typeof e[k] === "number" ? fmtNum(e[k] as number, 4) : String(e[k])}`)
     .join(" · ");
 }
 
+function eventLabel(event: string): string {
+  const labels: Record<string, string> = {
+    margin_borrow: "Margin borrow — daily total",
+    margin_repayment: "Margin repayment — daily total",
+    index_removal_exit: "Index-removal exit",
+    cash_buffer_shortfall: "Cash-buffer shortfall",
+    short_collateral_pledge: "Short collateral pledged",
+    short_collateral_release: "Short collateral released",
+    futures_margin_vm_draw: "Futures margin used for VM",
+    futures_margin_posting: "Futures margin posted",
+    futures_margin_release: "Futures margin released",
+    futures_margin_transfer: "Futures margin transferred",
+    futures_roll: "Futures roll",
+    futures_roll_skipped: "Futures roll skipped",
+    short_sale: "Short sale",
+    short_cover: "Short cover",
+    short_borrow_accrual: "Short borrow accrual",
+  };
+  return labels[event] ?? event.replaceAll("_", " ");
+}
+
 const REJECTION_INFO: Record<string, { label: string; description: string }> = {
   not_index_member: {
     label: "Not in PIT index at execution",
-    description: "Symbol was not a point-in-time index constituent on the execution date.",
+    description: "The signal on day T included this name while it was a point-in-time index constituent, but it was no longer a member at the T+1 execution close (typically an index add/remove effective that session). New buys/increases in non-members are skipped; exits from held names remain allowed and are logged as index-removal exits.",
   },
   below_min_price: {
     label: "Below minimum price",
@@ -248,6 +327,44 @@ export function AccountingResultPanel({ result }: { result: AccountingResult | n
 
   const meta = result.diagnostics.optimization ?? result.diagnostics.portfolio;
   const sleeves = meta?.sleeves ?? [];
+  const weightHistory = meta?.weight_history ?? [];
+  const sleeveMetrics = meta?.sleeve_metrics ?? {};
+  const weightChartColors = [
+    "var(--series-1)", "var(--series-2)", "var(--series-3)",
+    "var(--series-4)", "var(--series-5)", "var(--series-6)",
+  ];
+  const weightChartSeries: NamedSeries[] = weightHistory.length > 1
+    ? sleeves.map((s, idx) => ({
+        name: s.name,
+        color: weightChartColors[idx % weightChartColors.length],
+        points: weightHistory.map((p) => ({
+          date: p.decision_date,
+          value: Number(p.weights?.[s.name] ?? 0),
+        })),
+      }))
+    : [];
+  const baseCurrency = result.trial_balance?.base_currency ?? result.pnl_attribution?.base_currency ?? "";
+  const marginEventList = (events ?? []).filter(
+    (e) => e.event === "margin_borrow" || e.event === "margin_repayment",
+  );
+  const totalBorrowed = (events ?? [])
+    .filter((e) => e.event === "margin_borrow")
+    .reduce((sum, e) => sum + Number(e.amount ?? 0), 0);
+  const totalRepaid = (events ?? []).reduce((sum, e) => {
+    if (e.event === "margin_repayment") return sum + Number(e.amount ?? 0);
+    if (e.event === "margin_borrow") return sum + Number(e.repaid ?? 0);
+    return sum;
+  }, 0);
+  const peakMarginLoan = (result.exposure ?? []).reduce(
+    (peak, row) => Math.max(peak, Number(row.margin_loan ?? 0)),
+    0,
+  );
+  const endingMarginLoan = (result.exposure ?? []).length > 0
+    ? Number(result.exposure[result.exposure.length - 1].margin_loan ?? 0)
+    : 0;
+  const marginInterestExpense = Number(result.cost_totals?.interest_expense ?? 0);
+  const hasMarginActivity =
+    totalBorrowed > 0 || totalRepaid > 0 || peakMarginLoan > 0 || marginInterestExpense > 0;
   const rawDiag = result.diagnostics as Record<string, unknown>;
   const warmupDiag = rawDiag.warmup as
     | { requested_start?: string; effective_start?: string; warmup_days?: number; data_coverage_start?: string | null; start_adjusted?: boolean }
@@ -419,27 +536,174 @@ export function AccountingResultPanel({ result }: { result: AccountingResult | n
 
           {sleeves.length > 0 && (
             <section className="panel p-3">
-              <div className="panel-label mb-2">
-                {result.diagnostics.optimization ? "Optimized Sleeve Allocation" : "Sleeve Allocation"}
+              <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+                <span className="panel-label">
+                  {result.diagnostics.optimization ? "Optimized Sleeve Allocation — walk-forward" : "Sleeve Allocation"}
+                </span>
+                {meta?.dynamic_allocation && (
+                  <span className="text-[10.5px]" style={{ color: "var(--text-muted)" }}>
+                    {meta.allocation_rebalance_frequency ?? "monthly"} ex-ante rebalance · {meta.rebalance_count ?? weightHistory.length} decision{weightHistory.length === 1 ? "" : "s"} · latest weights shown
+                  </span>
+                )}
               </div>
-              <table className="tabular w-full text-[11.5px]">
-                <thead>
-                  <tr style={{ color: "var(--text-muted)" }}>
-                    <th className="text-left">Sleeve</th><th className="text-right">Weight</th>
-                    <th className="text-right">Rebalance days</th><th className="text-right">Trading days</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {sleeves.map((s) => (
-                    <tr key={s.name} style={{ borderTop: "1px solid var(--border)" }}>
-                      <td className="py-1">{s.name}</td>
-                      <td className="py-1 text-right">{fmtPct(s.weight)}</td>
-                      <td className="py-1 text-right">{s.rebalance_days}</td>
-                      <td className="py-1 text-right">{s.trading_days}</td>
+              <div className="overflow-x-auto">
+                <table className="tabular w-full text-[11.5px]">
+                  <thead>
+                    <tr style={{ color: "var(--text-muted)" }}>
+                      <th className="text-left">Sleeve</th>
+                      <th className="text-right">Latest weight</th>
+                      {meta?.dynamic_allocation && <th className="text-right">Average</th>}
+                      {meta?.dynamic_allocation && <th className="text-right">Min–max</th>}
+                      <th className="text-right">Ann. return</th>
+                      <th className="text-right">Ann. vol</th>
+                      <th className="text-right">Realized IR</th>
+                      <th className="text-right">Active risk</th>
+                      <th className="text-right">Rebalance / trading days</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {sleeves.map((s) => {
+                      const sm = sleeveMetrics[s.name];
+                      return (
+                        <tr key={s.name} style={{ borderTop: "1px solid var(--border)" }}>
+                          <td className="py-1 pr-2">{s.name}</td>
+                          <td className="py-1 text-right">{fmtPct(s.weight)}</td>
+                          {meta?.dynamic_allocation && <td className="py-1 text-right">{fmtPct(sm?.weight_average ?? s.weight)}</td>}
+                          {meta?.dynamic_allocation && (
+                            <td className="py-1 text-right">
+                              {fmtPct(sm?.weight_min ?? s.weight)}–{fmtPct(sm?.weight_max ?? s.weight)}
+                            </td>
+                          )}
+                          <td className="py-1 text-right">{fmtPct(sm?.annualized_return)}</td>
+                          <td className="py-1 text-right">{fmtPct(sm?.annualized_vol)}</td>
+                          <td className="py-1 text-right">{fmtNum(sm?.information_ratio)}</td>
+                          <td className="py-1 text-right">{fmtPct(sm?.active_risk_annualized)}</td>
+                          <td className="py-1 text-right">{s.rebalance_days} / {s.trading_days}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              {meta?.optimize_mode === "target_te" && (
+                <div className="mt-3 rounded border px-3 py-2 text-[11.5px]" style={{ borderColor: "var(--border)", background: "var(--panel-raised)" }}>
+                  <div className="flex flex-wrap gap-x-4 gap-y-1">
+                    <span>Target TE: <b>{fmtPct(meta.target_tracking_error, 2)}</b></span>
+                    <span>
+                      Expected ex-ante TE (latest rebalance{meta.estimation_end ? `; data through ${meta.estimation_end}` : ""}):{" "}
+                      <b>{fmtPct(meta.ex_ante_tracking_error, 2)}</b>
+                    </span>
+                    <span>Avg / max ex-ante TE: <b>{fmtPct(meta.ex_ante_tracking_error_avg, 2)} / {fmtPct(meta.ex_ante_tracking_error_max, 2)}</b></span>
+                    <span>
+                      Ex-post realized TE{meta.ex_post_benchmark_symbol ? ` vs ${meta.ex_post_benchmark_symbol}` : ""}:{" "}
+                      <b>{fmtPct(meta.ex_post_tracking_error, 2)}</b>
+                    </span>
+                  </div>
+                  <p className="mt-1 text-[10.5px] leading-snug" style={{ color: "var(--text-muted)" }}>
+                    Each allocation decision constrains expected ex-ante {meta.te_basis === "benchmark_tracking_error" ? "tracking error versus the benchmark" : "portfolio volatility (benchmark-relative covariance was unavailable)"} using only return data strictly before that decision date (no lookahead); targets execute at T+1 close. The blended result is then simulated ex-post, so realized TE can differ from the target.
+                  </p>
+                </div>
+              )}
+            </section>
+          )}
+
+          {weightHistory.length > 0 && (
+            <section className="panel p-3">
+              <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+                <span className="panel-label">Sleeve Weight History — ex-ante walk-forward allocation</span>
+                <span className="text-[10.5px]" style={{ color: "var(--text-muted)" }}>
+                  Allocation re-estimated every {meta?.allocation_rebalance_frequency ?? "monthly"} rebalance using prior ex-post returns only
+                </span>
+              </div>
+              {weightChartSeries.length > 0 && (
+                <div className="mb-3">
+                  <MultiSeriesChart series={weightChartSeries} height={240} valueFormat="number" />
+                </div>
+              )}
+              <div className="max-h-96 overflow-auto rounded border" style={{ borderColor: "var(--border)" }}>
+                <table className="tabular w-full text-[11px]">
+                  <thead style={{ position: "sticky", top: 0, background: "var(--panel)" }}>
+                    <tr style={{ color: "var(--text-muted)" }}>
+                      <th className="whitespace-nowrap px-2 py-1 text-left">Decision (T)</th>
+                      <th className="whitespace-nowrap px-2 py-1 text-left">Exec (T+1 close)</th>
+                      <th className="whitespace-nowrap px-2 py-1 text-left">Estimation window (prior ex-post)</th>
+                      {sleeves.map((s) => (
+                        <th key={s.name} className="whitespace-nowrap px-2 py-1 text-right">{s.name}</th>
+                      ))}
+                      <th className="whitespace-nowrap px-2 py-1 text-right">Ex-ante TE</th>
+                      <th className="whitespace-nowrap px-2 py-1 text-right">Exp. return</th>
+                      <th className="whitespace-nowrap px-2 py-1 text-right">Exp. vol</th>
+                      <th className="whitespace-nowrap px-2 py-1 text-left">Basis / reason</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {weightHistory.map((p, idx) => (
+                      <tr key={`${p.decision_date}-${idx}`} style={{ borderTop: "1px solid var(--border)" }}>
+                        <td className="whitespace-nowrap px-2 py-1">{p.decision_date}</td>
+                        <td className="whitespace-nowrap px-2 py-1">{p.execution_date ?? "—"}</td>
+                        <td className="whitespace-nowrap px-2 py-1">
+                          {p.estimation_start && p.estimation_end
+                            ? `${p.estimation_start} → ${p.estimation_end} (${p.estimation_observations} obs)`
+                            : "— (initial seed weights)"}
+                        </td>
+                        {sleeves.map((s) => (
+                          <td key={s.name} className="whitespace-nowrap px-2 py-1 text-right">
+                            {fmtPct(p.weights?.[s.name] ?? 0)}
+                          </td>
+                        ))}
+                        <td className="whitespace-nowrap px-2 py-1 text-right">{fmtPct(p.ex_ante_tracking_error)}</td>
+                        <td className="whitespace-nowrap px-2 py-1 text-right">{fmtPct(p.expected_return_annualized)}</td>
+                        <td className="whitespace-nowrap px-2 py-1 text-right">{fmtPct(p.expected_volatility_annualized)}</td>
+                        <td className="whitespace-nowrap px-2 py-1">
+                          {p.te_basis ? p.te_basis.replaceAll("_", " ") : "—"}
+                          {p.reason ? ` · ${p.reason.replaceAll("_", " ")}` : ""}
+                          {p.benchmark_symbol ? ` · ${p.benchmark_symbol}` : ""}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <div className="mt-3 overflow-x-auto">
+                <div className="panel-label mb-1">Sleeve signal / risk diagnostics (expected drivers of separate weights)</div>
+                <table className="tabular w-full text-[11.5px]">
+                  <thead>
+                    <tr style={{ color: "var(--text-muted)" }}>
+                      <th className="text-left">Sleeve</th>
+                      <th className="text-right">Ann. return</th>
+                      <th className="text-right">Ann. vol</th>
+                      <th className="text-right">Sharpe</th>
+                      <th className="text-right">Active return</th>
+                      <th className="text-right">Active risk (TE)</th>
+                      <th className="text-right">Info ratio</th>
+                      <th className="text-right">IC</th>
+                      <th className="text-right">Breadth (BR)</th>
+                      <th className="text-right">Effective BR</th>
+                      <th className="text-right">Implied IR</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {sleeves.map((s) => {
+                      const sm = sleeveMetrics[s.name];
+                      return (
+                        <tr key={s.name} style={{ borderTop: "1px solid var(--border)" }}>
+                          <td className="py-1 pr-2">{s.name}</td>
+                          <td className="py-1 text-right">{fmtPct(sm?.annualized_return)}</td>
+                          <td className="py-1 text-right">{fmtPct(sm?.annualized_vol)}</td>
+                          <td className="py-1 text-right">{fmtNum(sm?.sharpe)}</td>
+                          <td className="py-1 text-right">{fmtPct(sm?.active_return_annualized)}</td>
+                          <td className="py-1 text-right">{fmtPct(sm?.active_risk_annualized)}</td>
+                          <td className="py-1 text-right">{fmtNum(sm?.information_ratio)}</td>
+                          <td className="py-1 text-right">{fmtNum(sm?.information_coefficient)}</td>
+                          <td className="py-1 text-right">{fmtNum(sm?.breadth, 0)}</td>
+                          <td className="py-1 text-right">{fmtNum(sm?.effective_breadth, 0)}</td>
+                          <td className="py-1 text-right">{fmtNum(sm?.implied_information_ratio)}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
             </section>
           )}
 
@@ -819,32 +1083,66 @@ export function AccountingResultPanel({ result }: { result: AccountingResult | n
           ) : panelLoading ? (
             <div className="text-[12px]" style={{ color: "var(--text-muted)" }}>Loading events…</div>
           ) : (
-            <div className="max-h-[28rem] overflow-auto">
-              <table className="tabular w-full text-[11.5px]">
-                <thead style={{ position: "sticky", top: 0, background: "var(--panel)" }}>
-                  <tr style={{ color: "var(--text-muted)" }}>
-                    <th className="px-2 py-1 text-left">Date</th><th className="px-2 py-1 text-left">Event</th>
-                    <th className="px-2 py-1 text-left">Details</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(events ?? []).map((e, i) => (
-                    <tr key={i} style={{ borderTop: "1px solid var(--border)" }}>
-                      <td className="whitespace-nowrap px-2 py-0.5">{String(e.date ?? "")}</td>
-                      <td className="whitespace-nowrap px-2 py-0.5" style={{
-                        color: String(e.event).includes("removal") || String(e.event).includes("liquidat") ? "var(--status-serious)" : undefined,
-                      }}>
-                        {String(e.event ?? "")}
-                      </td>
-                      <td className="px-2 py-0.5">{eventDetail(e)}</td>
+            <>
+              {hasMarginActivity && (
+                <div className="mb-3 rounded border p-2.5" style={{ borderColor: "var(--border)", background: "var(--panel-raised)" }}>
+                  <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+                    <span className="panel-label">Margin borrowing summary</span>
+                    <span className="text-[10.5px]" style={{ color: "var(--text-muted)" }}>
+                      Revolver / margin-loan activity; one consolidated borrow event per day
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 md:grid-cols-5 text-[11.5px]">
+                    {[
+                      ["Total borrowed", fmtNum(totalBorrowed, 2)],
+                      ["Total repaid", fmtNum(totalRepaid, 2)],
+                      ["Peak margin loan", fmtNum(peakMarginLoan, 2)],
+                      ["Ending margin loan", fmtNum(endingMarginLoan, 2)],
+                      ["Margin interest expense", fmtNum(marginInterestExpense, 2)],
+                    ].map(([label, value]) => (
+                      <div key={label} className="rounded border px-2.5 py-2" style={{ borderColor: "var(--border)", background: "var(--panel)" }}>
+                        <div className="panel-label">{label}</div>
+                        <div className="tabular mt-0.5 text-[13px]">
+                          {value}{baseCurrency ? ` ${baseCurrency}` : ""}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                  <p className="mt-2 text-[10.5px] leading-snug" style={{ color: "var(--text-muted)" }}>
+                    Intraday revolver draws used to settle buys, collateral, fees or the free-cash floor are
+                    summed into one <code>margin_borrow</code> row per day, showing the amount, the number of
+                    underlying draws, the loan balance before/after, the annualized revolver rate and the
+                    reason breakdown ({marginEventList.length} daily borrow/repayment row{marginEventList.length === 1 ? "" : "s"}).
+                  </p>
+                </div>
+              )}
+              <div className="max-h-[28rem] overflow-auto">
+                <table className="tabular w-full text-[11.5px]">
+                  <thead style={{ position: "sticky", top: 0, background: "var(--panel)" }}>
+                    <tr style={{ color: "var(--text-muted)" }}>
+                      <th className="px-2 py-1 text-left">Date</th><th className="px-2 py-1 text-left">Event</th>
+                      <th className="px-2 py-1 text-left">Details</th>
                     </tr>
-                  ))}
-                  {(events ?? []).length === 0 && (
-                    <tr><td colSpan={3} className="px-2 py-3" style={{ color: "var(--text-muted)" }}>No events recorded.</td></tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody>
+                    {(events ?? []).map((e, i) => (
+                      <tr key={i} style={{ borderTop: "1px solid var(--border)" }}>
+                        <td className="whitespace-nowrap px-2 py-0.5">{String(e.date ?? "")}</td>
+                        <td className="whitespace-nowrap px-2 py-0.5" style={{
+                          color: String(e.event).includes("removal") || String(e.event).includes("liquidat") ? "var(--status-serious)" : undefined,
+                        }} title={String(e.event ?? "")}>
+                          {eventLabel(String(e.event ?? ""))}
+                        </td>
+                        <td className="px-2 py-0.5">{eventDetail(e, baseCurrency)}</td>
+                      </tr>
+                    ))}
+                    {(events ?? []).length === 0 && (
+                      <tr><td colSpan={3} className="px-2 py-3" style={{ color: "var(--text-muted)" }}>No events recorded.</td></tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </>
           )}
         </section>
       )}

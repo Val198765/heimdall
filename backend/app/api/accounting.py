@@ -106,11 +106,18 @@ class OptimizeRequest(PortfolioRunRequest):
     risk_aversion: float = Field(5.0, gt=0)
     target_tracking_error: float = Field(0.10, gt=0, le=2.0)
     bounds: dict[str, list[float]] = Field(default_factory=dict)
+    # Sleeve allocation weights are re-estimated ex-ante using only sleeve return history
+    # available at each rebalance date (walk-forward, no lookahead). Monthly by default.
+    allocation_rebalance_frequency: str = "monthly"
 
     @model_validator(mode="after")
     def _validate_mode(self) -> "OptimizeRequest":
         if self.optimize_mode not in ("risk_aversion", "target_te"):
             raise ValueError("optimize_mode must be risk_aversion or target_te")
+        if self.allocation_rebalance_frequency not in ("daily", "weekly", "monthly"):
+            raise ValueError(
+                "allocation_rebalance_frequency must be daily, weekly or monthly"
+            )
         return self
 
 
@@ -274,6 +281,9 @@ def _build_portfolio_data(request: PortfolioRunRequest, *, optimize: bool = Fals
         risk_aversion=request_opt.risk_aversion if request_opt is not None else 5.0,
         target_tracking_error=request_opt.target_tracking_error if request_opt is not None else 0.10,
         bounds=bounds,
+        allocation_rebalance_frequency=(
+            request_opt.allocation_rebalance_frequency if request_opt is not None else "monthly"
+        ),
     )
 
 
@@ -357,9 +367,17 @@ def _request_matches_linked_portfolio(project, request) -> bool:
     return False
 
 
-def _research_request_error(request, *, allow_oos: bool = False) -> str | None:
+def _research_request_error(
+    request, *, allow_oos: bool = False, oos_kind: str | None = None
+) -> str | None:
     """Validate optional project/split-stage metadata, date immutability, freeze lifecycle and
-    the one-time OOS lock."""
+    the one-time OOS lock.
+
+    `allow_oos=True` permits the frozen one-time OOS stage on the saved layered portfolio.
+    `oos_kind="optimize"` further requires a completed Validation optimization run on the
+    project (the Risk & Optimization OOS path); plain portfolio OOS treats risk optimization as
+    skipped/ignored and needs no validation-optimization record.
+    """
     project_id = getattr(request, "project_id", None)
     stage = getattr(request, "split_stage", None)
     if not project_id and not stage:
@@ -421,6 +439,37 @@ def _research_request_error(request, *, allow_oos: bool = False) -> str | None:
             "OOS test must run on the project's saved layered portfolio (alpha + beta sleeves). "
             "Open the linked portfolio in Portfolio & Layers and run the OOS window from there."
         )
+    if oos_kind == "optimize":
+        if not project.validation_optimization_run_id:
+            return (
+                "Run a Validation optimization for this project while it is building first, or skip "
+                "optimization and run the fixed-weights one-time OOS test in Portfolio & Layers."
+            )
+        recorded_mode = project.validation_optimization_mode
+        req_mode = getattr(request, "optimize_mode", None)
+        if recorded_mode and req_mode and str(req_mode) != str(recorded_mode):
+            return (
+                f"OOS optimization must use the recorded Validation optimize_mode "
+                f"{recorded_mode!r}, not {req_mode!r}."
+            )
+        recorded_te = project.validation_optimization_target_tracking_error
+        req_te = getattr(request, "target_tracking_error", None)
+        if recorded_te is not None and req_te is not None:
+            try:
+                if abs(float(req_te) - float(recorded_te)) > 1e-9:
+                    return (
+                        "OOS optimization must use the recorded Validation target_tracking_error "
+                        f"{float(recorded_te)!r}, not {float(req_te)!r}."
+                    )
+            except (TypeError, ValueError):
+                return "target_tracking_error must match the recorded Validation optimization."
+        recorded_freq = project.validation_optimization_allocation_rebalance_frequency
+        req_freq = getattr(request, "allocation_rebalance_frequency", None)
+        if recorded_freq and req_freq and str(req_freq) != str(recorded_freq):
+            return (
+                "OOS optimization must use the recorded Validation "
+                f"allocation_rebalance_frequency {recorded_freq!r}, not {req_freq!r}."
+            )
     return None
 
 
@@ -466,6 +515,27 @@ def _finalize_run(result, *, kind: str, request, request_dict: dict) -> Accounti
                     "split_stage": split_stage,
                 },
             }
+        if project_id and split_stage == "validation" and kind == "optimize":
+            try:
+                opt_diag = result.diagnostics.get("optimization") or {}
+                project_store.record_validation_optimization(
+                    project_id,
+                    run_id=payload.run_id,
+                    name=run_name,
+                    summary=_oos_summary_metrics(payload.summary),
+                    mode=opt_diag.get("optimize_mode"),
+                    target_tracking_error=opt_diag.get("target_tracking_error"),
+                    allocation_rebalance_frequency=opt_diag.get(
+                        "allocation_rebalance_frequency"
+                    ),
+                )
+            except Exception as exc:  # noqa: BLE001 - metadata failure must not fail the run
+                payload.diagnostics = {
+                    **payload.diagnostics,
+                    "validation_optimization_record_error": safe_error_message(
+                        exc, "record_validation_optimization"
+                    ),
+                }
         if project_id and split_stage == "oos":
             try:
                 updated, oos_error = project_store.record_oos_evaluation(
@@ -474,6 +544,7 @@ def _finalize_run(result, *, kind: str, request, request_dict: dict) -> Accounti
                     kind=kind,
                     name=run_name,
                     summary=_oos_summary_metrics(payload.summary),
+                    framework="risk_optimization" if kind == "optimize" else "fixed_layers",
                 )
             except Exception as exc:  # noqa: BLE001 - surface recording failures cleanly
                 updated, oos_error = None, safe_error_message(exc, "record_oos_evaluation")
@@ -485,6 +556,7 @@ def _finalize_run(result, *, kind: str, request, request_dict: dict) -> Accounti
                     "oos_evaluated": True,
                     "oos_evaluated_at": updated.oos_evaluated_at,
                     "oos_evaluation_run_id": updated.oos_evaluation_run_id,
+                    "oos_framework": updated.oos_framework,
                 }
     return payload
 
@@ -537,7 +609,7 @@ def start_portfolio_backtest_route(request: PortfolioRunRequest) -> dict:
 @router.post("/optimize/start")
 def start_optimize_route(request: OptimizeRequest) -> dict:
     def work(progress_cb):
-        stage_error = _research_request_error(request)
+        stage_error = _research_request_error(request, allow_oos=True, oos_kind="optimize")
         if stage_error:
             return AccountingBacktestResponse(ok=False, error=stage_error)
         data = _build_portfolio_data(request, optimize=True, request_opt=request)
@@ -581,7 +653,7 @@ def run_portfolio_backtest_route(request: PortfolioRunRequest) -> AccountingBack
 
 @router.post("/optimize", response_model=AccountingBacktestResponse)
 def run_optimize_route(request: OptimizeRequest) -> AccountingBacktestResponse:
-    stage_error = _research_request_error(request)
+    stage_error = _research_request_error(request, allow_oos=True, oos_kind="optimize")
     if stage_error:
         return AccountingBacktestResponse(ok=False, error=stage_error)
     try:

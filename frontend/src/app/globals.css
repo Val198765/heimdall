@@ -101,6 +101,24 @@ body {
   opacity: 0.5;
 }
 
+/* Every disabled/interaction-locked control shows the not-allowed cursor on hover so
+ * frozen/locked actions read as unavailable before clicking. */
+button:disabled,
+input:disabled,
+select:disabled,
+textarea:disabled,
+[aria-disabled="true"] {
+  cursor: not-allowed !important;
+}
+
+.btn-primary:disabled:hover {
+  background: var(--text-primary);
+}
+
+.cursor-not-allowed {
+  cursor: not-allowed !important;
+}
+
 ::-webkit-scrollbar {
   width: 10px;
   height: 10px;

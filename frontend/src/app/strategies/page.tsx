@@ -30,6 +30,7 @@ def on_rebalance(snapshot):
 export default function StrategiesPage() {
   const {
     activeProject,
+    projects,
     loading: projectsLoading,
     linkArtifact,
     unlinkArtifact,
@@ -40,6 +41,13 @@ export default function StrategiesPage() {
   const [layerType, setLayerType] = useState<"alpha" | "beta">("alpha");
   const [strategyId, setStrategyId] = useState<string | null>(null);
   const projectLocked = Boolean(activeProject && activeProject.status !== "building");
+  const frozenStrategyIds = new Set(
+    projects
+      .filter((p) => p.status !== "building")
+      .flatMap((p) => p.strategy_ids ?? [])
+  );
+  const artifactLocked = Boolean(strategyId && frozenStrategyIds.has(strategyId));
+  const editLocked = projectLocked || artifactLocked;
   const [library, setLibrary] = useState<SavedStrategy[]>([]);
   const [saveStatus, setSaveStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
 
@@ -78,6 +86,7 @@ export default function StrategiesPage() {
   };
 
   const newStrategy = () => {
+    if (projectLocked) return;
     setStrategyId(null);
     setStrategyName("");
     setCode(DEFAULT_CODE);
@@ -119,7 +128,7 @@ export default function StrategiesPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectsLoading, projectId, library.length]);
 
-  const runDisabled = projectLocked || stage === "oos";
+  const runDisabled = editLocked || stage === "oos";
 
   const runBacktest = async () => {
     if (runDisabled) return;
@@ -148,7 +157,7 @@ export default function StrategiesPage() {
   };
 
   const saveStrategy = async () => {
-    if (projectLocked) return;
+    if (editLocked) return;
     if (!strategyName.trim()) {
       setSaveStatus("error");
       return;
@@ -181,7 +190,7 @@ export default function StrategiesPage() {
   };
 
   const deleteStrategy = async () => {
-    if (!strategyId || projectLocked) return;
+    if (!strategyId || editLocked) return;
     try {
       await apiDelete(`/strategy-library/${strategyId}`);
       if (activeProject?.strategy_ids.includes(strategyId)) {
@@ -220,31 +229,50 @@ export default function StrategiesPage() {
                 <option key={s.id} value={s.id}>{s.name} · {s.layer_type || "alpha"}</option>
               ))}
             </select>
-            <button className="rounded px-2 py-1 text-[11px]" style={{ background: "var(--panel-raised)" }} onClick={newStrategy} disabled={projectLocked}>
+            <button
+              className="rounded px-2 py-1 text-[11px]"
+              style={{ background: "var(--panel-raised)" }}
+              onClick={newStrategy}
+              disabled={projectLocked}
+              title={projectLocked ? "Not allowed: project is frozen — strategies cannot be edited" : undefined}
+            >
               New
             </button>
             <input
               className="input w-44"
               placeholder="Strategy name"
               value={strategyName}
-              disabled={projectLocked}
+              disabled={editLocked}
+              title={editLocked ? "Locked: project is frozen — strategies cannot be edited" : undefined}
               onChange={(e) => { setStrategyName(e.target.value); setSaveStatus("idle"); }}
             />
             <select
               className="input w-32"
               value={layerType}
-              disabled={projectLocked}
+              disabled={editLocked}
               onChange={(e) => { setLayerType(e.target.value as "alpha" | "beta"); setSaveStatus("idle"); }}
-              title="Alpha funds are active sleeves; Beta is the single market/passive core fund"
+              title={editLocked ? "Locked: project is frozen — strategies cannot be edited" : "Alpha funds are active sleeves; Beta is the single market/passive core fund"}
             >
               <option value="alpha">Alpha fund</option>
               <option value="beta">Beta fund</option>
             </select>
-            <button className="rounded px-2 py-1 text-[11px]" style={{ background: "var(--panel-raised)" }} onClick={() => void saveStrategy()} disabled={projectLocked}>
+            <button
+              className="rounded px-2 py-1 text-[11px]"
+              style={{ background: "var(--panel-raised)" }}
+              onClick={() => void saveStrategy()}
+              disabled={editLocked}
+              title={editLocked ? "Not allowed: project is frozen — strategies cannot be edited or saved" : undefined}
+            >
               {saveStatus === "saving" ? "Saving…" : saveStatus === "saved" ? "Saved" : saveStatus === "error" ? "Save failed" : "Save"}
             </button>
             {strategyId && (
-              <button className="rounded px-2 py-1 text-[11px]" style={{ background: "var(--panel-raised)", color: "var(--status-critical)" }} onClick={() => void deleteStrategy()} disabled={projectLocked}>
+              <button
+                className="rounded px-2 py-1 text-[11px]"
+                style={{ background: "var(--panel-raised)", color: "var(--status-critical)" }}
+                onClick={() => void deleteStrategy()}
+                disabled={editLocked}
+                title={editLocked ? "Not allowed: project is frozen — strategies cannot be deleted" : undefined}
+              >
                 Delete
               </button>
             )}
@@ -252,17 +280,19 @@ export default function StrategiesPage() {
         </div>
       </div>
 
-      {projectLocked && (
+      {(projectLocked || artifactLocked) && (
         <div className="rounded border px-3 py-2 text-[11.5px]" style={{ borderColor: "var(--status-warning, #c98500)", color: "var(--text-secondary)" }}>
-          <b style={{ color: "var(--status-warning, #c98500)" }}>Project {activeProject?.status}</b> — strategies are read-only.
-          OOS runs happen only on the full layered portfolio in Portfolio &amp; Layers; individual strategy runs are disabled.
+          <b style={{ color: "var(--status-warning, #c98500)" }}>
+            {projectLocked ? `Project ${activeProject?.status}` : "Frozen project artifact"}
+          </b>{" "}— strategies are read-only and cannot be edited or saved.
+          OOS data stays locked in research/strategies until the project&apos;s one-time OOS test is recorded; strategy runs are disabled here.
         </div>
       )}
 
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-3">
         <section className="panel p-3 xl:col-span-2">
-          <div className="panel-label mb-2">Strategy code</div>
-          <CodeEditor value={code} onChange={setCode} height={360} readOnly={projectLocked} />
+          <div className="panel-label mb-2" title={editLocked ? "Locked: project is frozen or this strategy belongs to a frozen project — strategy code is read-only" : undefined}>Strategy code</div>
+          <CodeEditor value={code} onChange={setCode} height={360} readOnly={editLocked} />
         </section>
 
         <section className="panel p-3">
@@ -273,6 +303,8 @@ export default function StrategiesPage() {
               <select
                 className="input"
                 value={universeMode}
+                disabled={editLocked}
+                title={editLocked ? "Locked: project is frozen — strategy fields cannot be edited" : undefined}
                 onChange={(e) => setUniverseMode(e.target.value as "symbols" | "index")}
               >
                 <option value="index">Point-in-time index universe (whole index + benchmark)</option>
@@ -282,7 +314,7 @@ export default function StrategiesPage() {
             {universeMode === "symbols" ? (
               <label className="block">
                 <span className="panel-label mb-1 block">Symbols (advanced / custom list)</span>
-                <SymbolTypeahead value={symbols} onChange={setSymbols} />
+                <SymbolTypeahead value={symbols} onChange={setSymbols} disabled={editLocked} />
                 <span className="mt-1 block text-[10px] leading-snug" style={{ color: "var(--text-muted)" }}>
                   Usually leave this on the point-in-time index universe. Fixed tickers are for
                   custom use cases or names embedded in strategy code, not the default workflow.
@@ -291,7 +323,9 @@ export default function StrategiesPage() {
             ) : (
               <label className="block">
                 <span className="panel-label mb-1 block">Index / benchmark</span>
-                <UniversePicker value={universeIndex} onChange={setUniverseIndex} />
+                <div title={editLocked ? "Locked: project is frozen — strategy fields cannot be edited" : undefined}>
+                  <UniversePicker value={universeIndex} onChange={setUniverseIndex} disabled={editLocked} />
+                </div>
                 <span className="mt-1 block text-[10px] leading-snug" style={{ color: "var(--text-muted)" }}>
                   Runs over the whole point-in-time index universe and automatically compares
                   performance against the index&apos;s price/total-return series.
@@ -303,7 +337,7 @@ export default function StrategiesPage() {
               onStageChange={setStage}
               onApply={(s, e) => { setStart(s); setEnd(e); }}
               allowOos={false}
-              disabled={running}
+              disabled={running || editLocked}
             />
             <div className="grid grid-cols-2 gap-2">
               <label className="block">
@@ -312,6 +346,8 @@ export default function StrategiesPage() {
                   type="date"
                   className="input"
                   value={start}
+                  disabled={editLocked}
+                  title={editLocked ? "Locked: project is frozen — strategy fields cannot be edited" : undefined}
                   onChange={(e) => { setStart(e.target.value); setStage("custom"); }}
                 />
               </label>
@@ -321,12 +357,19 @@ export default function StrategiesPage() {
                   type="date"
                   className="input"
                   value={end}
+                  disabled={editLocked}
+                  title={editLocked ? "Locked: project is frozen — strategy fields cannot be edited" : undefined}
                   onChange={(e) => { setEnd(e.target.value); setStage("custom"); }}
                 />
               </label>
             </div>
-            <button className="btn-primary" onClick={() => void runBacktest()} disabled={running || runDisabled}>
-              {running ? "Running ledger backtest…" : projectLocked ? "Frozen — runs locked" : "Run Backtest"}
+            <button
+              className="btn-primary"
+              onClick={() => void runBacktest()}
+              disabled={running || runDisabled}
+              title={editLocked ? "Not allowed: project is frozen or this strategy belongs to a frozen project — strategy runs are disabled" : undefined}
+            >
+              {running ? "Running ledger backtest…" : editLocked ? "Locked — runs disabled" : "Run Backtest"}
             </button>
             {running && <ProgressBar progress={progress} />}
             <p className="text-[10.5px]" style={{ color: "var(--text-muted)" }}>

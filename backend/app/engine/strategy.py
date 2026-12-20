@@ -62,11 +62,15 @@ def precompute_members_by_day(
         return {}
     columns = list(membership_frame.columns)
     matrix = (membership_frame.to_numpy() == 1)
-    day_positions = {d: i for i, d in enumerate(membership_frame.index)}
+    index = pd.DatetimeIndex(pd.to_datetime(membership_frame.index).normalize())
     by_day: dict[pd.Timestamp, list[str]] = {}
     for d in days:
-        i = day_positions.get(d)
-        by_day[d] = [] if i is None else [columns[j] for j in np.flatnonzero(matrix[i])]
+        day = pd.Timestamp(d).normalize()
+        # Point-in-time lookup: carry the latest known membership row at or before `day`
+        # (same semantics as feed.get_index_constituents), rather than returning [] whenever
+        # the membership matrix has no row exactly on a trading day.
+        pos = int(index.searchsorted(day, side="right")) - 1
+        by_day[d] = [] if pos < 0 else [columns[j] for j in np.flatnonzero(matrix[pos])]
     return by_day
 
 

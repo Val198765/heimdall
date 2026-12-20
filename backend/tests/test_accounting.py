@@ -364,6 +364,30 @@ def test_simulator_multi_currency_cad_with_fx_conversion_dividend_and_revaluatio
     assert abs(result.ledger.equity_and_earnings()["accounting_identity_error"]) <= Decimal("0.0001")
 
 
+def test_simulator_refuses_to_backfill_leading_fx_gap_from_future():
+    days = _days(4)
+    bars = {"CNR": _bars(days, [100.0] * 4)}
+    # FX observation starts one day AFTER the run start -> must not bfill future rate.
+    fx = pd.Series([0.75, 0.74, 0.74], index=days[1:])
+    cfg = SimulationConfig(
+        base_currency="USD",
+        initial_capital=100_000,
+        auto_repay_margin=False,
+        execution=ExecutionConfig(
+            auction_spread_bps=0, slippage_bps=0, impact_bps=0,
+            commission_per_share=0.0, min_commission=0.0, min_adv_dollars=0,
+        ),
+    )
+    with pytest.raises(ValueError, match="future rate"):
+        AccountingBacktestEngine(cfg).run(
+            weights_by_signal={days[0]: {"CNR": 0.75}},
+            trading_days=days,
+            bars_by_symbol=bars,
+            instruments={"CNR": _equity("CNR", "CAD")},
+            fx_rates={"CAD": fx},
+        )
+
+
 def test_simulator_cash_parking_and_margin_interest():
     days = _days(4)
     bars = {"AAA": _bars(days, [10.0, 10.0, 10.0, 10.0])}
@@ -923,7 +947,16 @@ def test_simulator_leverage_keeps_cash_buffer_borrows_and_accrues_interest():
     assert exp["margin_loan"] > 50_000
     assert exp["free_cash"] / exp["nav"] == pytest.approx(0.02, rel=1e-3)
     assert result.cost_totals["interest_expense"] > 0
-    assert any(e["event"] == "cash_buffer_topup" for e in result.events)
+    borrow_events = [e for e in result.events if e["event"] == "margin_borrow"]
+    assert borrow_events
+    # Intraday draws are consolidated to at most one margin_borrow event per day, with the
+    # cash-buffer reason, total drawn, ending balance and draw count explained.
+    assert len({e["date"] for e in borrow_events}) == len(borrow_events)
+    assert any((e.get("reasons") or {}).get("cash_buffer_topup", 0) > 0 for e in borrow_events)
+    assert all(
+        e.get("amount", 0) > 0 and e.get("ending_balance", 0) > 0 and e.get("draw_count", 0) >= 1
+        for e in borrow_events
+    )
     assert result.final_trial_balance["balanced"] is True
     assert abs(result.ledger.equity_and_earnings()["accounting_identity_error"]) <= Decimal("0.0001")
 

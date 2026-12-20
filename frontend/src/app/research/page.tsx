@@ -132,7 +132,7 @@ function buildMlNotebook(project: { universe_index?: string | null; splits?: { t
         source:
           "## AI / ML research template\n"
           + "Follow the project's **Train → Validation → OOS** date splits. Fit models only on Train, "
-          + "compare variants on Validation, and run the OOS evaluation only once after freezing the approach.\n\n"
+          + "compare variants on Validation; OOS data stays locked everywhere until the project's one-time OOS test is recorded.\n\n"
           + `Current window: Train ${splits.train.start}..${splits.train.end} · Validation ${splits.validation.start}..${splits.validation.end} · OOS ${splits.oos.start}..${splits.oos.end}.\n\n`
           + "`ml` helpers: `ml.build_panel(...)`, `ml.CrossSectionalModel(...)`, `ml.RidgeRegressor(...)`, "
           + "`ml.LogisticClassifier(...)`, `ml.weights_from_scores(...)`. Fitted models can be saved as plain-JSON "
@@ -150,7 +150,7 @@ function buildMlNotebook(project: { universe_index?: string | null; splits?: { t
           + `members = data.index_members(UNIVERSE)\n`
           + `symbols = list(members["symbol"])[:20]\n`
           + `bars = {s: data.bars(s, start=TRAIN_START, end=VAL_END, adjusted=True) for s in symbols}\n`
-          + `print(f"Loaded {len(bars)} symbols; Train {TRAIN_START}..{TRAIN_END} / Val {VAL_START}..{VAL_END}; OOS data is hidden until project freeze.")`,
+          + `print(f"Loaded {len(bars)} symbols; Train {TRAIN_START}..{TRAIN_END} / Val {VAL_START}..{VAL_END}; OOS data is hidden until the one-time OOS test.")`,
       },
       {
         id: newId(),
@@ -338,7 +338,7 @@ function CellOutput({ output }: { output: ExecuteResponse | null | undefined }) 
  * Page
  * ------------------------------------------------------------------------------------------- */
 export default function ResearchPage() {
-  const { activeProject, loading: projectsLoading, linkArtifact, unlinkArtifact } = useProjects();
+  const { activeProject, projects, loading: projectsLoading, linkArtifact, unlinkArtifact } = useProjects();
   /* Search + explorer */
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<SearchResponse | null>(null);
@@ -363,15 +363,28 @@ export default function ResearchPage() {
   };
 
   const projectId = activeProject?.id ?? null;
+  const frozenNotebookIds = new Set(
+    projects
+      .filter((p) => p.status !== "building")
+      .flatMap((p) => p.notebook_ids ?? [])
+  );
+  const projectLocked = Boolean(
+    (activeProject && activeProject.status !== "building") ||
+    (notebook.id && frozenNotebookIds.has(notebook.id))
+  );
+  const oosDataLocked = Boolean(
+    activeProject && (activeProject.status === "building" || !activeProject.oos_evaluated)
+  );
 
   useEffect(() => {
     if (projectsLoading) return;
     const timer = setTimeout(() => {
       if (activeProject?.splits) {
         setIndexStart(activeProject.splits.train.start);
-        // While building, keep the explorer on or before validation end so OOS data stays hidden.
+        // Until the one-time OOS test is recorded, keep the explorer on or before validation end
+        // so OOS data stays hidden in research too.
         setIndexEnd(
-          activeProject.status === "building"
+          activeProject.status === "building" || !activeProject.oos_evaluated
             ? activeProject.splits.validation.end
             : activeProject.splits.oos.end
         );
@@ -382,7 +395,7 @@ export default function ResearchPage() {
     }, 0);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectsLoading, projectId, activeProject?.status]);
+  }, [projectsLoading, projectId, activeProject?.status, activeProject?.oos_evaluated]);
 
   useEffect(() => {
     if (projectsLoading) return;
@@ -478,6 +491,7 @@ export default function ResearchPage() {
 
   /* Notebook actions */
   const updateCell = (cellId: string, patch: Partial<NotebookCell>) => {
+    if (projectLocked) return;
     setNotebook((nb) => ({
       ...nb,
       cells: nb.cells.map((c) => (c.id === cellId ? { ...c, ...patch } : c)),
@@ -486,6 +500,7 @@ export default function ResearchPage() {
   };
 
   const addCell = (kind: "code" | "markdown", source = "") => {
+    if (projectLocked) return;
     setNotebook((nb) => ({
       ...nb,
       cells: [...nb.cells, { id: newId(), cell_type: kind, source }],
@@ -494,11 +509,13 @@ export default function ResearchPage() {
   };
 
   const removeCell = (cellId: string) => {
+    if (projectLocked) return;
     setNotebook((nb) => ({ ...nb, cells: nb.cells.filter((c) => c.id !== cellId) }));
     setSaveStatus("idle");
   };
 
   const runCell = async (cellId: string) => {
+    if (projectLocked) return;
     const cell = notebook.cells.find((c) => c.id === cellId);
     if (!cell || cell.cell_type !== "code") return;
     setRunningCell(cellId);
@@ -527,6 +544,7 @@ export default function ResearchPage() {
   };
 
   const runAll = async () => {
+    if (projectLocked) return;
     let current = notebook;
     for (const cell of current.cells) {
       if (cell.cell_type !== "code") continue;
@@ -557,6 +575,7 @@ export default function ResearchPage() {
   };
 
   const saveNotebook = async () => {
+    if (projectLocked) return;
     setSaveStatus("saving");
     try {
       const stored = await apiPost<Notebook>("/research/notebooks", {
@@ -591,6 +610,7 @@ export default function ResearchPage() {
   };
 
   const deleteNotebook = async (id: string) => {
+    if (projectLocked) return;
     try {
       await apiDelete(`/research/notebooks/${id}`);
       if (activeProject?.notebook_ids.includes(id)) {
@@ -732,6 +752,8 @@ export default function ResearchPage() {
               <button
                 className="rounded px-2 py-1 text-[11px]"
                 style={{ background: "var(--panel-raised)", color: "var(--series-1)" }}
+                disabled={projectLocked}
+                title={projectLocked ? "Not allowed: project is frozen — notebooks cannot be edited" : undefined}
                 onClick={() => insertCell(`df = data.bars("${symbolData.symbol}", start="2025-06-02")\nprint(df.tail())\nplot(df["adj_close"], title="${symbolData.symbol}")`)}
               >
                 + Notebook cell
@@ -845,6 +867,8 @@ export default function ResearchPage() {
               <button
                 className="rounded px-2 py-1 text-[11px]"
                 style={{ background: "var(--panel-raised)", color: "var(--series-1)" }}
+                disabled={projectLocked}
+                title={projectLocked ? "Not allowed: project is frozen — notebooks cannot be edited" : undefined}
                 onClick={() => insertCell(`members = data.index_members("${indexData.name}", as_of="${indexData.as_of}")\nprint(len(members))\nmembers`)}
               >
                 + Notebook cell
@@ -927,13 +951,23 @@ export default function ResearchPage() {
 
       {/* Notebook */}
       <section className="panel p-3">
+        {projectLocked && (
+          <div className="mb-3 rounded border px-3 py-2 text-[11.5px]" style={{ borderColor: "var(--status-warning, #c98500)", color: "var(--text-secondary)" }}>
+            <b style={{ color: "var(--status-warning, #c98500)" }}>Notebook is read-only (frozen project).</b>{" "}
+            Editing, saving, deleting, adding/removing cells, notebook templates and cell execution are locked forever.
+            {oosDataLocked ? " OOS data remains locked in Research until the one-time OOS test is recorded." : ""}
+          </div>
+        )}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2" style={{ borderColor: "var(--border)" }}>
           <div className="flex flex-wrap items-center gap-2">
             <span className="panel-label">Notebook</span>
             <input
               className="input w-56"
               value={notebook.title}
+              disabled={projectLocked}
+              title={projectLocked ? "Locked: project is frozen — notebooks cannot be edited" : undefined}
               onChange={(e) => {
+                if (projectLocked) return;
                 setNotebook((nb) => ({ ...nb, title: e.target.value }));
                 setSaveStatus("idle");
               }}
@@ -951,14 +985,22 @@ export default function ResearchPage() {
                 <option value={notebook.id}>{notebook.title}</option>
               )}
             </select>
-            <button className="rounded px-2 py-1 text-[11px]" style={{ background: "var(--panel-raised)" }} onClick={() => { setNotebook({ ...DEFAULT_NOTEBOOK, cells: DEFAULT_NOTEBOOK.cells.map((c) => ({ ...c, id: newId() })) }); setSessionId(newId()); setSaveStatus("idle"); }}>
+            <button
+              className="rounded px-2 py-1 text-[11px]"
+              style={{ background: "var(--panel-raised)" }}
+              disabled={projectLocked}
+              title={projectLocked ? "Not allowed: project is frozen — notebooks cannot be edited" : undefined}
+              onClick={() => { if (projectLocked) return; setNotebook({ ...DEFAULT_NOTEBOOK, cells: DEFAULT_NOTEBOOK.cells.map((c) => ({ ...c, id: newId() })) }); setSessionId(newId()); setSaveStatus("idle"); }}
+            >
               New
             </button>
             <button
               className="rounded px-2 py-1 text-[11px]"
               style={{ background: "var(--panel-raised)", color: "var(--series-1)" }}
-              title="Create a Train / Validation / OOS ML research notebook using the active project's date splits"
+              disabled={projectLocked}
+              title={projectLocked ? "Not allowed: project is frozen — notebooks cannot be edited" : "Create a Train / Validation / OOS ML research notebook using the active project's date splits"}
               onClick={() => {
+                if (projectLocked) return;
                 setNotebook(buildMlNotebook(activeProject));
                 setSessionId(newId());
                 setSaveStatus("idle");
@@ -966,18 +1008,51 @@ export default function ResearchPage() {
             >
               ML template
             </button>
-            <button className="btn-primary" onClick={() => void saveNotebook()} disabled={saveStatus === "saving"}>
+            <button
+              className="btn-primary"
+              onClick={() => void saveNotebook()}
+              disabled={saveStatus === "saving" || projectLocked}
+              title={projectLocked ? "Not allowed: project is frozen — notebooks cannot be edited or saved" : undefined}
+            >
               {saveStatus === "saving" ? "Saving…" : saveStatus === "saved" ? "Saved" : saveStatus === "error" ? "Save failed" : "Save"}
             </button>
-            <button className="rounded px-2 py-1 text-[11px]" style={{ background: "var(--panel-raised)", color: "var(--series-1)" }} onClick={() => void runAll()} disabled={runningCell !== null}>
+            <button
+              className="rounded px-2 py-1 text-[11px]"
+              style={{ background: "var(--panel-raised)", color: "var(--series-1)" }}
+              onClick={() => void runAll()}
+              disabled={runningCell !== null || projectLocked}
+              title={projectLocked ? "Not allowed: project is frozen — notebook execution is locked" : undefined}
+            >
               {runningCell ? "Running…" : "Run all"}
             </button>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <button className="rounded px-2 py-1 text-[11px]" style={{ background: "var(--panel-raised)" }} onClick={() => addCell("code")}>+ Code</button>
-            <button className="rounded px-2 py-1 text-[11px]" style={{ background: "var(--panel-raised)" }} onClick={() => addCell("markdown")}>+ Markdown</button>
+            <button
+              className="rounded px-2 py-1 text-[11px]"
+              style={{ background: "var(--panel-raised)" }}
+              disabled={projectLocked}
+              title={projectLocked ? "Not allowed: project is frozen — notebooks cannot be edited" : undefined}
+              onClick={() => addCell("code")}
+            >
+              + Code
+            </button>
+            <button
+              className="rounded px-2 py-1 text-[11px]"
+              style={{ background: "var(--panel-raised)" }}
+              disabled={projectLocked}
+              title={projectLocked ? "Not allowed: project is frozen — notebooks cannot be edited" : undefined}
+              onClick={() => addCell("markdown")}
+            >
+              + Markdown
+            </button>
             {notebook.id && (
-              <button className="rounded px-2 py-1 text-[11px]" style={{ background: "var(--panel-raised)", color: "var(--status-critical)" }} onClick={() => void deleteNotebook(notebook.id as string)}>
+              <button
+                className="rounded px-2 py-1 text-[11px]"
+                style={{ background: "var(--panel-raised)", color: "var(--status-critical)" }}
+                disabled={projectLocked}
+                title={projectLocked ? "Not allowed: project is frozen — notebooks cannot be deleted" : undefined}
+                onClick={() => void deleteNotebook(notebook.id as string)}
+              >
                 Delete
               </button>
             )}
@@ -997,23 +1072,32 @@ export default function ResearchPage() {
                       className="rounded px-2 py-0.5 text-[11px]"
                       style={{ background: "var(--series-1)", color: "var(--plane)" }}
                       onClick={() => void runCell(cell.id)}
-                      disabled={runningCell !== null}
+                      disabled={runningCell !== null || projectLocked}
+                      title={projectLocked ? "Not allowed: project is frozen — notebook execution is locked" : undefined}
                     >
                       {runningCell === cell.id ? "Running…" : "▶ Run"}
                     </button>
                   )}
-                  <button className="text-[11px]" style={{ color: "var(--text-muted)" }} onClick={() => removeCell(cell.id)}>
+                  <button
+                    className="text-[11px]"
+                    style={{ color: "var(--text-muted)" }}
+                    disabled={projectLocked}
+                    title={projectLocked ? "Not allowed: project is frozen — notebook cells cannot be removed" : undefined}
+                    onClick={() => removeCell(cell.id)}
+                  >
                     ✕
                   </button>
                 </div>
               </div>
               <div className="p-2">
                 {cell.cell_type === "code" ? (
-                  <CodeEditor value={cell.source} onChange={(v) => updateCell(cell.id, { source: v })} height={130} />
+                  <CodeEditor value={cell.source} onChange={(v) => updateCell(cell.id, { source: v })} height={130} readOnly={projectLocked} />
                 ) : (
                   <textarea
                     className="input min-h-16 font-mono"
                     value={cell.source}
+                    disabled={projectLocked}
+                    title={projectLocked ? "Locked: project is frozen — notebook cells cannot be edited" : undefined}
                     onChange={(e) => updateCell(cell.id, { source: e.target.value })}
                   />
                 )}
@@ -1022,8 +1106,24 @@ export default function ResearchPage() {
             </div>
           ))}
           <div className="flex gap-2">
-            <button className="rounded px-2 py-1 text-[11px]" style={{ background: "var(--panel-raised)" }} onClick={() => addCell("code")}>+ Code cell</button>
-            <button className="rounded px-2 py-1 text-[11px]" style={{ background: "var(--panel-raised)" }} onClick={() => addCell("markdown")}>+ Markdown cell</button>
+            <button
+              className="rounded px-2 py-1 text-[11px]"
+              style={{ background: "var(--panel-raised)" }}
+              disabled={projectLocked}
+              title={projectLocked ? "Not allowed: project is frozen — notebooks cannot be edited" : undefined}
+              onClick={() => addCell("code")}
+            >
+              + Code cell
+            </button>
+            <button
+              className="rounded px-2 py-1 text-[11px]"
+              style={{ background: "var(--panel-raised)" }}
+              disabled={projectLocked}
+              title={projectLocked ? "Not allowed: project is frozen — notebooks cannot be edited" : undefined}
+              onClick={() => addCell("markdown")}
+            >
+              + Markdown cell
+            </button>
           </div>
         </div>
       </section>

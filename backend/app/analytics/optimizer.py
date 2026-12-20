@@ -134,12 +134,43 @@ def portfolio_stats(weights: pd.Series, mu: pd.Series, cov: pd.DataFrame) -> tup
     return expected_return, volatility
 
 
+def active_tracking_error_annualized(
+    weights: pd.Series,
+    ex_ante_cov: pd.DataFrame,
+    *,
+    benchmark_name: str | None = None,
+    periods_per_year: int = 252,
+) -> float:
+    """Annualized forecasted tracking error from a *daily* covariance matrix.
+
+    When `benchmark_name` is provided, `ex_ante_cov` must include that column/row and the
+    active return is `sum(w_i * R_i) - R_benchmark` (cash/residual capital earns zero), i.e. the
+    active weights are `[w_sleeves..., -1]` against the joint covariance. When `benchmark_name`
+    is None this reduces to total portfolio volatility relative to zero/cash.
+    """
+    names = list(weights.index)
+    w = weights.reindex(names).fillna(0.0).to_numpy(dtype=float)
+    if benchmark_name is not None:
+        if benchmark_name not in ex_ante_cov.index or benchmark_name not in ex_ante_cov.columns:
+            raise ValueError(f"benchmark {benchmark_name!r} is missing from the covariance matrix")
+        joint_names = [*names, benchmark_name]
+        cov_arr = ex_ante_cov.reindex(index=joint_names, columns=joint_names).to_numpy(dtype=float)
+        active = np.concatenate([w, np.array([-1.0])])
+        variance = float(active @ cov_arr @ active)
+    else:
+        cov_arr = ex_ante_cov.reindex(index=names, columns=names).to_numpy(dtype=float)
+        variance = float(w @ cov_arr @ w)
+    return float(np.sqrt(max(variance, 0.0)) * np.sqrt(periods_per_year))
+
+
 def risk_budgeted_weights(
     mu: pd.Series,
     ex_ante_cov: pd.DataFrame,
     bounds: dict[str, tuple[float, float]],
     max_gross_leverage: float,
     target_tracking_error: float,
+    *,
+    benchmark_name: str | None = None,
 ) -> pd.Series:
     """Institutional risk-budgeting mode: maximize expected return subject to forecasted
     (ex ante) tracking error <= `target_tracking_error` (annualized), per-sleeve weight bounds,
@@ -148,47 +179,88 @@ def risk_budgeted_weights(
     Ledoit-Wolf shrinkage covariance in `analytics/ex_ante.py` rather than the raw sample
     covariance `mean_variance_weights` uses.
 
-    Falls back to the tightest feasible point (scaled toward zero) if even a fully-conservative
-    allocation can't hit the tracking-error budget -- SLSQP with a good starting point almost
-    always succeeds here since the constraint set is convex-ish and the feasible region always
-    contains zero."""
+    `ex_ante_cov` is a **daily** covariance matrix (the function annualizes internally; passing
+    an annualized matrix would overstate risk by sqrt(252)). When `benchmark_name` is supplied,
+    the constraint is true benchmark-relative tracking error of `sum(w_i * R_i) - R_benchmark`
+    rather than total portfolio volatility; the covariance matrix must include the benchmark
+    column/row. The solver first finds the minimum-tracking-error feasible allocation, then
+    maximizes expected return inside the tracking-error budget starting from that feasible
+    point, falling back to the minimum-risk allocation if the budget cannot be met.
+    """
     names = list(mu.index)
-    mu_arr = mu.reindex(names).to_numpy()
-    cov_arr = ex_ante_cov.reindex(index=names, columns=names).to_numpy()
-    bounds_list = [bounds.get(name, (0.0, 1.0)) for name in names]
+    mu_arr = mu.reindex(names).to_numpy(dtype=float)
+    bounds_list = {name: bounds.get(name, (0.0, 1.0)) for name in names}
+    if benchmark_name is not None:
+        if benchmark_name not in ex_ante_cov.index or benchmark_name not in ex_ante_cov.columns:
+            raise ValueError(f"benchmark {benchmark_name!r} is missing from the covariance matrix")
+        joint_names = [*names, benchmark_name]
+        cov_arr = ex_ante_cov.reindex(index=joint_names, columns=joint_names).to_numpy(dtype=float)
+
+        def active_variance(w: np.ndarray) -> float:
+            active = np.concatenate([w, np.array([-1.0])])
+            return float(active @ cov_arr @ active)
+
+    else:
+        cov_arr = ex_ante_cov.reindex(index=names, columns=names).to_numpy(dtype=float)
+
+        def active_variance(w: np.ndarray) -> float:
+            return float(w @ cov_arr @ w)
 
     def neg_expected_return(w: np.ndarray) -> float:
         return -float(mu_arr @ w)
 
+    def tracking_error(w: np.ndarray) -> float:
+        return (max(active_variance(w), 0.0) ** 0.5) * (252**0.5)
+
     def tracking_error_slack(w: np.ndarray) -> float:
-        variance = float(w @ cov_arr @ w)
-        te = (max(variance, 0.0) ** 0.5) * (252**0.5)
-        return target_tracking_error - te
+        return target_tracking_error - tracking_error(w)
 
     def leverage_slack(w: np.ndarray) -> float:
         return max_gross_leverage - float(np.sum(np.abs(w)))
 
-    x0 = np.array([(lo + hi) / 2 for lo, hi in bounds_list])
-    # Shrink the starting point until it's feasible on both constraints -- SLSQP needs a
-    # starting point inside (or near) the feasible region to converge reliably.
-    for _ in range(50):
-        if tracking_error_slack(x0) >= 0 and leverage_slack(x0) >= 0:
+    lo = np.array([float(bounds_list[name][0]) for name in names], dtype=float)
+    hi = np.array([float(bounds_list[name][1]) for name in names], dtype=float)
+    x0 = np.clip(np.array([(lo_i + hi_i) / 2.0 for lo_i, hi_i in zip(lo, hi)]), lo, hi)
+    # Keep the starting point inside the gross leverage cap.
+    for _ in range(60):
+        if leverage_slack(x0) >= -1e-9:
             break
         x0 = x0 * 0.9
+    x0 = np.clip(x0, lo, hi)
 
-    constraints = [
-        {"type": "ineq", "fun": tracking_error_slack},
-        {"type": "ineq", "fun": leverage_slack},
-    ]
-    result = minimize(
-        neg_expected_return,
+    # Stage 1: find the minimum-tracking-error feasible allocation. Starting the return-
+    # maximizing solve from a feasible point avoids SLSQP returning an infeasible near-zero
+    # guess (which previously made a 10% target look like an all-cash portfolio).
+    min_result = minimize(
+        active_variance,
         x0=x0,
         method="SLSQP",
-        bounds=bounds_list,
-        constraints=constraints,
+        bounds=[(lo_i, hi_i) for lo_i, hi_i in zip(lo, hi)],
+        constraints=[{"type": "ineq", "fun": leverage_slack}],
+        options={"maxiter": 200, "ftol": 1e-10},
+    )
+    w_min = min_result.x if min_result.success else x0
+    w_min = np.clip(w_min, lo, hi)
+    if tracking_error(w_min) > target_tracking_error + 1e-6:
+        # Budget infeasible given bounds/leverage: return the closest achievable allocation.
+        return pd.Series(w_min, index=names)
+
+    # Stage 2: maximize expected return inside the tracking-error budget.
+    result = minimize(
+        neg_expected_return,
+        x0=w_min,
+        method="SLSQP",
+        bounds=[(lo_i, hi_i) for lo_i, hi_i in zip(lo, hi)],
+        constraints=[
+            {"type": "ineq", "fun": tracking_error_slack},
+            {"type": "ineq", "fun": leverage_slack},
+        ],
         options={"maxiter": 300, "ftol": 1e-10},
     )
-    weights = result.x if result.success else x0
+    if result.success and tracking_error_slack(result.x) >= -1e-4 and leverage_slack(result.x) >= -1e-4:
+        weights = np.clip(result.x, lo, hi)
+    else:
+        weights = w_min
     return pd.Series(weights, index=names)
 
 

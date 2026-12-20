@@ -171,6 +171,29 @@ def test_index_details_point_in_time_and_changes(service):
     assert added["CNR.ca"]["date"] == "2025-01-06"
     assert removed["BMO.ca"]["date"] == "2025-01-06"
 
+    # Project data cap: index_details must default/limit as_of to the cap date AND never
+    # expose today's current watchlist as current_members (CNR.ca joins after the cap date).
+    capped = service.index_details(
+        "S&P TSX 60",
+        start=date(2024, 12, 30),
+        end=date(2025, 1, 10),
+        include_changes=False,
+        as_of_limit=date(2025, 1, 2),
+    )
+    assert capped["as_of"] == "2025-01-02"
+    assert {m["symbol"] for m in capped["members"]} == {"RY.ca", "BMO.ca"}
+    assert {m["symbol"] for m in capped["current_members"]} == {"RY.ca", "BMO.ca"}
+    assert capped["current_member_count"] == 2
+
+    from app.research.notebook import DataAPI
+
+    capped_api = DataAPI(service, max_date=date(2025, 1, 2))
+    members = capped_api.index_members("S&P TSX 60")
+    assert set(members["symbol"]) == {"RY.ca", "BMO.ca"}
+    details = capped_api.index_details("S&P TSX 60")
+    assert details["as_of"] == "2025-01-02"
+    assert {m["symbol"] for m in details["current_members"]} == {"RY.ca", "BMO.ca"}
+
     with pytest.raises(KeyError):
         service.index_details("Not A Real Index")
 
@@ -348,13 +371,36 @@ def test_project_gates_oos_data_until_frozen(client: TestClient, monkeypatch, se
     frozen = client.post(f"/api/projects/{pid}/freeze")
     assert frozen.status_code == 200, frozen.text
 
-    # Frozen: linked notebook is read-only, OOS data becomes accessible to guarded cells.
+    # Frozen before the one-time OOS run: linked notebook is read-only AND OOS data remains
+    # locked in research/notebook cell execution until the OOS test is recorded.
     locked_save = client.post(
         "/api/research/notebooks",
         json={"id": "nb-guard", "title": "Changed", "cells": []},
     )
     assert locked_save.status_code == 409
     assert client.delete("/api/research/notebooks/nb-guard").status_code == 409
+    pre_oos_cell = client.post(
+        "/api/research/execute",
+        json={
+            "code": "data.bars('RY.ca', start='2024-12-02', end='2025-05-16')",
+            "project_id": pid,
+        },
+    ).json()
+    assert pre_oos_cell["ok"] is False and "OOS data is locked" in pre_oos_cell["error"]
+    pre_oos_symbol = client.get(
+        "/api/research/symbols/RY.ca",
+        params={"project_id": pid, "start": "2024-12-02", "end": "2025-05-16"},
+    )
+    assert pre_oos_symbol.status_code == 403
+
+    # After the one-time OOS evaluation is recorded, the project is frozen forever and OOS
+    # data is available for read-only inspection.
+    from app.core.project_store import record_oos_evaluation
+
+    updated, oos_err = record_oos_evaluation(
+        pid, run_id="oos-research-1", kind="portfolio", name="OOS run", summary={}
+    )
+    assert oos_err is None and updated is not None and updated.oos_evaluated is True
     oos_cell = client.post(
         "/api/research/execute",
         json={

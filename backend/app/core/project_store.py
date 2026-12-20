@@ -87,6 +87,18 @@ class SavedProject(BaseModel):
     oos_evaluation_kind: str | None = None
     oos_evaluation_name: str | None = None
     oos_evaluation_summary: dict[str, Any] = Field(default_factory=dict)
+    # Which one-time OOS framework was chosen first: fixed_layers (Portfolio & Layers) or
+    # risk_optimization (Risk & Optimization). Once OOS is recorded the project is immutable.
+    oos_framework: str | None = None
+    # Latest completed Validation optimization for this project. Required to unlock the
+    # one-time OOS optimization path; plain fixed-layer OOS does not require it.
+    validation_optimization_run_id: str | None = None
+    validation_optimization_at: str | None = None
+    validation_optimization_name: str | None = None
+    validation_optimization_summary: dict[str, Any] = Field(default_factory=dict)
+    validation_optimization_mode: str | None = None
+    validation_optimization_target_tracking_error: float | None = None
+    validation_optimization_allocation_rebalance_frequency: str | None = None
     created_at: str = ""
     updated_at: str = ""
 
@@ -238,9 +250,14 @@ def update_project(project_id: str, patch: ProjectUpdate) -> SavedProject | None
 def delete_project(project_id: str) -> bool:
     with _lock:
         projects = _load_all()
-        remaining = [p for p in projects if p.id != project_id]
-        if len(remaining) == len(projects):
+        existing = next((p for p in projects if p.id == project_id), None)
+        if existing is None:
             return False
+        if existing.status != "building":
+            raise ProjectLockedError(
+                f"Project is {existing.status} and locked forever; it cannot be deleted."
+            )
+        remaining = [p for p in projects if p.id != project_id]
         _save_all(remaining)
     return True
 
@@ -262,16 +279,19 @@ def artifact_is_locked(kind: str, artifact_id: str) -> bool:
 def data_access_limit(project_id: str | None) -> tuple[str | None, str | None]:
     """Return `(max_iso_date, error)` for project-bound research data access.
 
-    While a project is `building`, all data access is capped at the end of the Validation
-    window — OOS data cannot be viewed under any circumstances until the project is frozen.
-    Frozen/deployed projects allow normal data access for the one-time OOS test/deployment.
+    OOS data is hidden everywhere until the project's one-time OOS test has been run: while
+    `building` and while `frozen` before OOS evaluation, all research/notebook/explorer data
+    access is capped at the end of the Validation window. Only after the one-time OOS test is
+    recorded (`oos_evaluated=True`) is normal data access allowed for inspection.
     """
     if not project_id:
         return None, None
     project = get_project(project_id)
     if project is None:
         return None, f"Unknown project {project_id!r}."
-    if project.status == "building" and project.splits is not None:
+    if project.splits is not None and (
+        project.status == "building" or not project.oos_evaluated
+    ):
         return project.splits.validation.end, None
     return None, None
 
@@ -376,6 +396,51 @@ def deploy_project(project_id: str) -> tuple[SavedProject | None, str | None]:
     return None, "Project not found"
 
 
+def record_validation_optimization(
+    project_id: str,
+    *,
+    run_id: str | None,
+    name: str | None,
+    summary: dict[str, Any] | None = None,
+    mode: str | None = None,
+    target_tracking_error: float | None = None,
+    allocation_rebalance_frequency: str | None = None,
+) -> tuple[SavedProject | None, str | None]:
+    """Record the project's latest completed Validation optimization run.
+
+    Only while the project is still `building`; this is evidence that Validation optimization
+    was run before freezing and unlocks the one-time OOS optimization path on the frozen project.
+    """
+    with _lock:
+        projects = _load_all()
+        for idx, existing in enumerate(projects):
+            if existing.id != project_id:
+                continue
+            if existing.status != "building":
+                return existing, None
+            now = _now()
+            data = existing.model_dump()
+            data.update(
+                {
+                    "validation_optimization_run_id": run_id,
+                    "validation_optimization_at": now,
+                    "validation_optimization_name": name,
+                    "validation_optimization_summary": dict(summary or {}),
+                    "validation_optimization_mode": mode,
+                    "validation_optimization_target_tracking_error": target_tracking_error,
+                    "validation_optimization_allocation_rebalance_frequency": (
+                        allocation_rebalance_frequency
+                    ),
+                    "updated_at": now,
+                }
+            )
+            updated = SavedProject.model_validate(data)
+            projects[idx] = updated
+            _save_all(projects)
+            return updated, None
+    return None, "Project not found"
+
+
 def record_oos_evaluation(
     project_id: str,
     *,
@@ -383,6 +448,7 @@ def record_oos_evaluation(
     kind: str | None,
     name: str | None,
     summary: dict[str, Any] | None = None,
+    framework: str | None = None,
 ) -> tuple[SavedProject | None, str | None]:
     """Atomically mark a project's one-time OOS evaluation (only after the project is frozen)."""
     with _lock:
@@ -392,7 +458,7 @@ def record_oos_evaluation(
                 continue
             if existing.status == "building":
                 return None, (
-                    "OOS data is locked until the project is frozen. Freeze the project after "
+                    "OOS data is locked until the project's one-time OOS test is recorded. Freeze the project after "
                     "layering the full portfolio first."
                 )
             if existing.oos_evaluated:
@@ -403,6 +469,9 @@ def record_oos_evaluation(
                     "one-time test and the project is deploy-only."
                 )
             now = _now()
+            resolved_framework = framework or (
+                "risk_optimization" if kind == "optimize" else "fixed_layers"
+            )
             data = existing.model_dump()
             data.update(
                 {
@@ -412,6 +481,7 @@ def record_oos_evaluation(
                     "oos_evaluation_kind": kind,
                     "oos_evaluation_name": name,
                     "oos_evaluation_summary": dict(summary or {}),
+                    "oos_framework": resolved_framework,
                     "updated_at": now,
                 }
             )

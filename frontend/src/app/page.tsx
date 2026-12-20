@@ -5,6 +5,8 @@ import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { apiGet } from "@/lib/api";
 import type { NotebookSummary, SavedPortfolio, SavedStrategy } from "@/lib/libraryTypes";
+import { BenchmarkPicker } from "./components/BenchmarkPicker";
+import { UniversePicker } from "./components/UniversePicker";
 import {
   PROJECT_STEPS,
   useProjects,
@@ -20,7 +22,7 @@ type LinkedArtifacts = {
 
 function recommendedStep(project: Project): ProjectStep {
   if (project.status === "deployed") return PROJECT_STEPS[4];
-  if (project.status === "frozen") return PROJECT_STEPS[2];
+  if (project.status === "frozen") return project.oos_evaluated ? PROJECT_STEPS[2] : PROJECT_STEPS[2];
   if (project.notebook_ids.length === 0) return PROJECT_STEPS[0];
   if (project.strategy_ids.length === 0) return PROJECT_STEPS[1];
   if (project.portfolio_ids.length === 0) return PROJECT_STEPS[2];
@@ -107,8 +109,8 @@ function ProjectBriefEditor({ project }: { project: Project }) {
       </div>
       {immutable && (
         <div className="mb-3 rounded border px-3 py-2 text-[11px]" style={{ borderColor: "var(--status-warning, #c98500)", color: "var(--text-secondary)" }}>
-          <b style={{ color: "var(--status-warning, #c98500)" }}>Project is {project.status} and immutable</b> — dates, brief, linked
-          artifacts and settings cannot be changed. It is deploy-only.
+          <b style={{ color: "var(--status-warning, #c98500)" }}>Project is {project.status} and locked forever</b> — dates, brief,
+          linked artifacts (notebooks, strategies, portfolios) and settings cannot be changed. Live deployment is under construction.
         </div>
       )}
       <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
@@ -133,22 +135,18 @@ function ProjectBriefEditor({ project }: { project: Project }) {
         </label>
         <label className="block">
           <span className="panel-label mb-1 block">Index universe</span>
-          <input
-            className="input"
-            placeholder="e.g. S&P TSX 60"
+          <UniversePicker
             value={universeIndex}
             disabled={immutable}
-            onChange={(e) => { setUniverseIndex(e.target.value); setStatus("idle"); }}
+            onChange={(v) => { setUniverseIndex(v); setStatus("idle"); }}
           />
         </label>
         <label className="block">
           <span className="panel-label mb-1 block">Benchmark symbol</span>
-          <input
-            className="input"
-            placeholder="SPY or $SPTSX60TR.ca"
+          <BenchmarkPicker
             value={benchmark}
             disabled={immutable}
-            onChange={(e) => { setBenchmark(e.target.value); setStatus("idle"); }}
+            onChange={(v) => { setBenchmark(v); setStatus("idle"); }}
           />
         </label>
       </div>
@@ -158,7 +156,7 @@ function ProjectBriefEditor({ project }: { project: Project }) {
           <div>
             <div className="panel-label">Date splits — locked at creation</div>
             <p className="mt-0.5 text-[10.5px]" style={{ color: "var(--text-muted)" }}>
-              Train fits models, Validation compares variants, and the OOS test window is hidden until the layered project is frozen.
+              Train fits models, Validation compares variants, and the OOS test window stays hidden until the one-time OOS test is unlocked by freezing.
             </p>
           </div>
           <span className="rounded px-2 py-0.5 text-[10px] font-semibold" style={{ background: "var(--panel-raised)", color: "var(--status-warning, #c98500)" }}>
@@ -204,7 +202,7 @@ function ProjectLifecyclePanel({
   linked: LinkedArtifacts | null;
 }) {
   const router = useRouter();
-  const { freezeProject, deployProject, deleteProject } = useProjects();
+  const { freezeProject, deleteProject } = useProjects();
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -226,8 +224,9 @@ function ProjectLifecyclePanel({
   const freeze = async () => {
     if (!canFreeze || typeof window === "undefined") return;
     if (!window.confirm(
-      `Freeze "${project.name}"? Dates, brief, linked alpha/beta funds and layered portfolio become immutable, ` +
-      "and the one-time OOS test unlocks. This cannot be undone."
+      `Freeze "${project.name}"? Dates, brief, linked alpha/beta funds, notebooks, strategies and layered portfolio become immutable forever, ` +
+      "and the one-time OOS test unlocks. The first OOS route (fixed layer weights in Portfolio & Layers, or walk-forward Risk & Optimization " +
+      "if a validation optimization was run) is one-time only. This cannot be undone."
     )) return;
     setBusy("freeze");
     setError(null);
@@ -240,23 +239,8 @@ function ProjectLifecyclePanel({
     }
   };
 
-  const deploy = async () => {
-    if (typeof window === "undefined") return;
-    if (!window.confirm(`Deploy frozen project "${project.name}" to the IBKR paper account?`)) return;
-    setBusy("deploy");
-    setError(null);
-    try {
-      await deployProject(project.id);
-      router.push("/live");
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(null);
-    }
-  };
-
   const remove = async () => {
-    if (typeof window === "undefined") return;
+    if (typeof window === "undefined" || project.status !== "building") return;
     const phrase = window.prompt(
       `Delete project "${project.name}" permanently? Type the project name to confirm:`
     );
@@ -309,9 +293,13 @@ function ProjectLifecyclePanel({
             </button>
           )}
           {project.status === "frozen" && project.oos_evaluated && (
-            <button className="btn-primary" onClick={() => void deploy()} disabled={busy !== null}>
-              {busy === "deploy" ? "Deploying…" : "Deploy to IBKR paper"}
-            </button>
+            <span
+              className="rounded px-2 py-1 text-[11px] cursor-not-allowed"
+              title="Not allowed for now: live deployment is under construction; the project stays frozen forever"
+              style={{ background: "var(--panel-raised)", color: "var(--text-muted)" }}
+            >
+              Live deployment under construction
+            </span>
           )}
           {project.status === "deployed" && (
             <Link href="/live" className="btn-primary">Open deployed Live Paper →</Link>
@@ -320,7 +308,12 @@ function ProjectLifecyclePanel({
             className="rounded px-2 py-1 text-[11px]"
             style={{ background: "var(--panel-raised)", color: "var(--status-critical)" }}
             onClick={() => void remove()}
-            disabled={busy !== null}
+            disabled={busy !== null || project.status !== "building"}
+            title={
+              project.status !== "building"
+                ? "Not allowed: frozen/deployed projects are locked forever and cannot be deleted"
+                : undefined
+            }
           >
             {busy === "delete" ? "Deleting…" : "Delete project"}
           </button>
@@ -365,18 +358,39 @@ function ProjectLifecyclePanel({
       {project.status === "building" && (
         <p className="mt-2 text-[10.5px]" style={{ color: "var(--text-muted)" }}>
           Stage 1: build the alpha/beta strategies. Stage 2: layer them into a saved portfolio. Then freeze.
-          OOS data cannot be accessed under any circumstances until frozen.
+          OOS data remains locked in Research, Strategies, Portfolio and Optimization until the one-time OOS run.
         </p>
       )}
 
       {project.status === "frozen" && (
         <div className="rounded border px-3 py-2.5 text-[11.5px]" style={{ borderColor: "var(--border)" }}>
           {!project.oos_evaluated ? (
-            <div>
-              <b>Frozen — one-time OOS test available.</b> Open the linked layered portfolio in{" "}
-              <Link href="/portfolio" style={{ color: "var(--series-1)" }}>Portfolio &amp; Layers</Link>{" "}
-              and run the OOS window once. Deployment unlocks after the OOS test is recorded.
-              OOS runs elsewhere (individual strategies/optimization) are blocked.
+            <div className="flex flex-col gap-1.5">
+              <div>
+                <b>Frozen — one-time OOS test available (choose one route; the first successful run locks the project forever).</b>
+              </div>
+              <div>
+                <b>Fixed layer weights (skip optimization):</b>{" "}
+                <Link href="/portfolio" style={{ color: "var(--series-1)" }}>Portfolio &amp; Layers</Link>{" "}
+                runs the one-time OOS Portfolio test with the saved sleeve weights; risk optimization is ignored for that run.
+              </div>
+              <div>
+                <b>Risk &amp; Optimization OOS:</b>{" "}
+                {project.validation_optimization_run_id ? (
+                  <>
+                    <Link href="/risk" style={{ color: "var(--series-1)" }}>Risk &amp; Optimization</Link>{" "}
+                    runs the one-time OOS Optimization using the walk-forward ex-ante allocation framework throughout.
+                  </>
+                ) : (
+                  <span style={{ color: "var(--text-muted)" }}>
+                    unavailable for this project because no Validation optimization run was recorded before freezing — use the fixed-layer OOS above.
+                  </span>
+                )}
+              </div>
+              <div className="text-[10.5px]" style={{ color: "var(--text-muted)" }}>
+                OOS data stays hidden in Research, Strategies, Portfolio and Optimization until the one-time OOS run completes.
+                Live deployment is under construction; no IBKR deployment will be performed now.
+              </div>
             </div>
           ) : (
             <div className="flex flex-wrap items-center gap-2">
@@ -384,7 +398,8 @@ function ProjectLifecyclePanel({
                 OOS evaluated one-time
               </span>
               <span style={{ color: "var(--text-muted)" }}>
-                {project.oos_evaluated_at ? project.oos_evaluated_at.slice(0, 10) : ""}
+                {project.oos_framework === "risk_optimization" ? "walk-forward risk optimization" : project.oos_framework === "fixed_layers" ? "fixed layer weights" : "OOS"}
+                {project.oos_evaluated_at ? ` · ${project.oos_evaluated_at.slice(0, 10)}` : ""}
                 {project.oos_evaluation_run_id ? ` · run ${project.oos_evaluation_run_id}` : ""}
               </span>
               {typeof summary.total_return === "number" && (
@@ -393,7 +408,7 @@ function ProjectLifecyclePanel({
               {typeof summary.sharpe === "number" && (
                 <span className="tabular">Sharpe {summary.sharpe.toFixed(2)}</span>
               )}
-              <span style={{ color: "var(--text-muted)" }}>Ready to deploy to IBKR paper.</span>
+              <span style={{ color: "var(--text-muted)" }}>Frozen forever · live deployment under construction.</span>
             </div>
           )}
         </div>
@@ -402,7 +417,7 @@ function ProjectLifecyclePanel({
       {project.status === "deployed" && (
         <div className="rounded border px-3 py-2.5 text-[11.5px]" style={{ borderColor: "var(--border)" }}>
           <b style={{ color: "var(--status-good)" }}>Deployed to IBKR paper</b>
-          {" "}— immutable, deploy-only.{" "}
+          {" "}— immutable, deploy-only (live deployment is under construction; no new orders from here).{" "}
           <Link href="/live" style={{ color: "var(--series-1)" }}>Open Live Paper →</Link>
         </div>
       )}
@@ -492,7 +507,7 @@ function ProjectWorkspace({ project }: { project: Project }) {
                   ? "Building · dates locked"
                   : project.status === "frozen"
                     ? project.oos_evaluated
-                      ? "Frozen · OOS done · ready to deploy"
+                      ? "Frozen · OOS done · live deployment under construction"
                       : "Frozen · one-time OOS unlocked"
                     : "Deployed · IBKR paper"}
               </span>

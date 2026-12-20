@@ -452,11 +452,12 @@ class NorgateLiveSource:
         import norgatedata
 
         roster = self.index_roster(index_name)
+        roster_set = set(roster)
         wanted = [
             s for s in dict.fromkeys(symbols)
-            if s in set(roster) and s and s[0] not in "$#%&"
+            if s in roster_set and s and s[0] not in "$#%&"
         ]
-        frames: list[pd.DataFrame] = []
+        frames: dict[str, pd.Series] = {}
 
         def one(sym: str) -> pd.DataFrame | None:
             with _translate_hard_exit(f"fetching {index_name} membership for {sym}"):
@@ -485,17 +486,19 @@ class NorgateLiveSource:
                     try:
                         frame = fut.result()
                         if frame is not None:
-                            frames.append(frame.to_frame())
+                            frames[sym] = frame
                     except Exception as exc:
                         self._log(log, "warning", f"membership fetch failed for {sym}: {exc}")
                     done += 1
                     _emit(progress_cb, done, total, "Fetching index membership")
         if not frames:
             return {}
-        matrix = pd.concat(frames, axis=1).fillna(False).astype(bool)
+        matrix = pd.DataFrame(frames).fillna(False).astype(bool)
+        columns = matrix.columns
+        values = matrix.to_numpy(dtype=bool)
         out: dict[date, set[str]] = {}
-        for ts, row in matrix.iterrows():
-            out[ts.date()] = {sym for sym, flag in row.items() if bool(flag)}
+        for i, ts in enumerate(matrix.index):
+            out[ts.date()] = {str(sym) for sym in columns[values[i]]}
         return out
 
     def load_fx_series(

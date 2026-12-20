@@ -20,6 +20,32 @@ class FakeFeed:
         return []
 
 
+def test_rebalance_frequency_only_invokes_strategy_on_decision_days():
+    code = """
+CALLS = []
+def on_rebalance(snapshot):
+    CALLS.append(str(snapshot.as_of))
+    return {"AAA": 1.0}
+"""
+
+    daily, daily_diag = run_strategy_code(
+        code, FakeFeed(), ["AAA"], date(2024, 1, 1), date(2024, 3, 29)
+    )
+    monthly, monthly_diag = run_strategy_code(
+        code,
+        FakeFeed(),
+        ["AAA"],
+        date(2024, 1, 1),
+        date(2024, 3, 29),
+        rebalance_frequency="monthly",
+    )
+    assert len(monthly) < len(daily)
+    assert len(monthly) == 3
+    assert [r["date"][:7] for r in monthly] == ["2024-01", "2024-02", "2024-03"]
+    assert monthly_diag.total_rebalance_days == 3
+    assert daily_diag.total_rebalance_days == len(daily)
+
+
 def test_equal_weight_strategy_runs_for_every_trading_day():
     code = """
 def on_rebalance(snapshot):

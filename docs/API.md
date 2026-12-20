@@ -160,6 +160,14 @@ strategies and portfolios into risk and paper trading. Persisted to `backend/dat
   "oos_evaluation_kind": null,
   "oos_evaluation_name": null,
   "oos_evaluation_summary": {},
+  "oos_framework": null,
+  "validation_optimization_run_id": null,
+  "validation_optimization_at": null,
+  "validation_optimization_name": null,
+  "validation_optimization_summary": {},
+  "validation_optimization_mode": null,
+  "validation_optimization_target_tracking_error": null,
+  "validation_optimization_allocation_rebalance_frequency": null,
   "created_at": "2026-12-19T...",
   "updated_at": "2026-12-19T..."
 }
@@ -182,26 +190,42 @@ is no OOS reset endpoint/function.
   edited. OOS data is **hidden and inaccessible everywhere**: accounting run requests touching
   or ending on/after `splits.oos.start` are rejected, research notebook execution is capped at
   Validation end, and the research explorer rejects requests extending past Validation end.
+  The project can be deleted only in this status.
 - `POST /projects/{id}/freeze` — validates the project is fully layered (≥ 1 linked `alpha`
   strategy, **exactly 1** linked `beta` strategy, and a linked portfolio with both alpha and beta
   sleeves), then sets `status="frozen"` and `frozen_at`. Frozen projects are **immutable /
-  deploy-only**: any `PUT /projects/{id}`, or edit/delete of a linked notebook, strategy or
-  portfolio, returns 409 (`ProjectLockedError`). Freezing unlocks the one-time OOS test.
+  locked forever**: any `PUT /projects/{id}`, or edit/delete of a linked notebook, strategy or
+  portfolio, returns 409 (`ProjectLockedError`); the project itself cannot be deleted (409).
+  Freezing unlocks the one-time OOS **choice** (not general OOS data visibility): research
+  notebook/explorer data caps remain at Validation end until the one-time OOS test is recorded.
 - `POST /projects/{id}/deploy` — requires `status="frozen"` and `oos_evaluated=true`; sets
   `status="deployed"`, `deployed_at` and `deployment` (IBKR paper mode, linked portfolio id).
   Deployed projects remain immutable/deploy-only. Attempting to freeze/deploy an already
-  frozen/deployed project (or deploy before OOS) returns 400.
-- `DELETE /projects/{id}` — permanently deletes the project workspace (linked notebooks,
-  strategies and portfolios are not deleted); 404 if missing, otherwise `{"ok": true}`.
+  frozen/deployed project (or deploy before OOS) returns 400. Live deployment is currently under
+  construction: the Project Home UI does not offer deploy and `/api/live/portfolios/{id}/risk`,
+  `/preview`, `/rebalance` (and `/api/agent/confirm` for that portfolio) reject any portfolio
+  linked to a project whose status is not `deployed` ("Live deployment is under construction…").
+- `DELETE /projects/{id}` — permanently deletes a **building** project workspace only (linked
+  notebooks, strategies and portfolios are not deleted); frozen/deployed returns 409 with
+  `"locked forever"`; 404 if missing, otherwise `{"ok": true}`.
 
 **One-time OOS evaluation**: the accounting run endpoints accept optional `project_id` and
 `split_stage` (`"train" | "validation" | "oos"`). When supplied, request dates must exactly
-match the project's split window. While building, windows touching OOS are rejected; after
-freeze, only the one-time `oos` run on the **saved linked layered portfolio** via
-`/accounting/portfolio/*` is allowed (strategy/optimize OOS requests return 409-style request
-errors). A successful frozen OOS run records `oos_evaluated=true` with the run id, kind and
-metrics summary; repeat OOS runs and all other runs after freeze are rejected. There is no
-reset — deployment is the only next step.
+match the project's split window. While building and while frozen before OOS evaluation, windows
+touching OOS are rejected. After freeze, either of two one-time OOS routes may run on the
+**saved linked layered portfolio** (sleeve signature must match a linked alpha+beta portfolio):
+- `/accounting/portfolio/*` with `split_stage="oos"` — fixed layer weights; risk optimization is
+  ignored/skipped for this route (no validation optimization required).
+- `/accounting/optimize` or `/accounting/optimize/start` with `split_stage="oos"` — walk-forward
+  dynamic risk-optimization OOS; requires `project.validation_optimization_run_id` to have been
+  recorded by a completed **Validation** optimize run while building, and the request's
+  `optimize_mode`, `target_tracking_error` and `allocation_rebalance_frequency` must exactly match
+  the recorded Validation settings. If absent/mismatched, the request is rejected with a message
+  to run Validation optimization first, use fixed-layer OOS, or use the recorded settings.
+Single-strategy OOS (`/accounting/backtest/*`) remains rejected. A successful OOS run records
+`oos_evaluated=true`, `oos_evaluated_at`, run id/kind/name, `oos_framework` (`"fixed_layers"` or
+`"risk_optimization"`) and a metrics summary; repeat OOS runs through either route and all other
+runs after freeze are rejected. There is no reset/unfreeze or deployment from the UI.
 
 ---
 
@@ -481,10 +505,13 @@ accounting model, Norgate live-fetch behaviour and limitations.
   `indices`, `index_members`, `index_details`), `plot()` and the `ml` research framework. Same
   `session_id` keeps Python variables between cells (in-memory kernel, 64-session bounded
   cache); response includes stdout, error, and a rich `result_type` (`chart`, `table`, `json`,
-  `text`, `value`, `none`). When `project_id` is a **building** project, data access is capped
-  at Validation end — any code loading data at/after `oos.start` raises a permission error, so
-  OOS data is never observable before freeze. Notebooks linked to frozen/deployed projects are
-  read-only (edits/deletes return 409); frozen notebooks execute guarded code normally.
+  `text`, `value`, `none`). When `project_id` is a **building** project or a **frozen** project
+  before its one-time OOS test is recorded (`oos_evaluated=false`), data access is capped at
+  Validation end — any code loading data at/after `oos.start` raises a permission error, so OOS
+  data is never observable before the one-time OOS run. Notebooks linked to frozen/deployed
+  projects are read-only (edits/deletes return 409) and the UI disables editing/execution with a
+  not-allowed cursor; notebook execution in a frozen project context uses the read-only ML API
+  (no `ml.save_model`/overwrite, only `load_model`/`list_models`).
 - `POST /api/research/notebooks/{id}/kernel/reset` — clear a notebook session's variables.
 - `GET/POST /api/research/notebooks`, `GET/DELETE /api/research/notebooks/{id}` — saved notebooks
   in `backend/data/notebooks.json` (our own notes/code, not market data).
@@ -496,7 +523,7 @@ Execution, cash, leverage, currency and delisting defaults now come from `GET/PU
 
 - `POST /api/accounting/backtest/run` — `{code, symbols|universe_index, start, end, lookback_days?, rebalance_frequency?}` -> ledger-backed whole-share backtest result. Warmup history is fetched before `start`; if the data source lacks it, the effective start shifts forward to `data_coverage_start + WARMUP_DAYS` and `diagnostics.warmup` reports `{requested_start, effective_start, data_coverage_start, warmup_days, start_adjusted}` (portfolio/optimize runs also include per-sleeve detail). `diagnostics.execution_capacity` reports average/max gross exposure, cash, capped orders, expired residuals and min-ADV rejections, with `capacity_limited=true` when a trading strategy was materially under-invested by liquidity/capacity constraints.
 - `POST /api/accounting/portfolio/run` — `{sleeves:[{name,code,symbols|universe_index,weight,layer_type?}], start, end}` -> blend sleeve target weights and run one ledger simulation. Sleeves carry `layer_type` (`alpha` | `beta`); frozen-project OOS runs must match the saved linked layered portfolio (alpha + beta sleeves).
-- `POST /api/accounting/optimize` — same as portfolio plus `optimize_mode` (default `target_te`; `risk_aversion` remains accepted for backward compatibility), `target_tracking_error`, legacy `risk_aversion`, optional per-sleeve `bounds`; sleeve returns come from the ledger engine, then the optimized blend is re-simulated. The Risk & Optimization UI optimizes to a target tracking error. Also accepts optional `project_id`/`split_stage` for Train/Validation/one-time OOS runs.
+- `POST /api/accounting/optimize` — same as portfolio plus `optimize_mode` (default `target_te`; `risk_aversion` remains accepted), `target_tracking_error`, legacy `risk_aversion`, optional per-sleeve `bounds`, and `allocation_rebalance_frequency` (`daily`/`weekly`/`monthly`, default `monthly`). Sleeve returns come from the ledger engine on the full trading-day calendar (signal day T → T+1 close execution). Allocations are **walk-forward dynamic, not one static weight set**: on each allocation decision date T the optimizer re-estimates ex-ante sleeve weights using only ex-post sleeve returns strictly before T (expanding window; first decision seeds from the saved sleeve weights), then applies the target at T+1 close — no lookahead. In `target_te` mode each decision constrains **expected ex-ante tracking error versus the common index total-return benchmark** using daily Ledoit-Wolf shrinkage covariance from prior sleeve + benchmark returns (falling back to total-volatility budgeting at that decision when no common benchmark/covariance is available). `diagnostics.optimization` (also copied into `diagnostics.portfolio`) reports `dynamic_allocation`, `allocation_rebalance_frequency`, `rebalance_count`, `weight_history` (per decision: `decision_date`, `execution_date`, `weights`, `weight_changes`, `ex_ante_tracking_error`, `target_tracking_error`, `te_basis`, `expected_return_annualized`, `expected_volatility_annualized`, `estimation_start`, `estimation_end`, `estimation_observations`, `benchmark_symbol`, `reason`), `initial_sleeve_weights`, `average_sleeve_weights`, `final_sleeve_weights`, `solved_sleeve_weights` (final), `ex_ante_tracking_error` (latest), `ex_ante_tracking_error_avg`, `ex_ante_tracking_error_max`, `te_basis`, `benchmark_symbol`, `estimation_start`, `estimation_end`, `sleeve_metrics` (per-sleeve return/vol/Sharpe, realized IR, active return/risk, weight range, approximate IC/breadth/effective breadth/implied IR), and realized `ex_post_tracking_error` / `ex_post_benchmark_symbol` from the simulated benchmark comparison. A completed **Validation** optimize run records `validation_optimization_run_id`, mode, target TE and allocation frequency on the project; a frozen project with that record may run the one-time OOS optimization with `split_stage="oos"` (see projects above). The Risk & Optimization UI shows the walk-forward weight-history chart/table, sleeve diagnostics, target/ex-ante/ex-post TE, and the one-time OOS Optimization button.
 - Local market-data cache/sync endpoints (`/data-status/auto-sync*`) are removed; `/data-coverage` is a static empty compatibility shape.
 
 ## Accounting background jobs / progress
@@ -531,7 +558,7 @@ Accounting result payloads also include `summary` performance metrics (`annualiz
 - **Short equities**: negative weights allowed; short-sale proceeds are cash and collateral equal to `short_collateral_ratio` (default 1.02 = 102% of short market value) is pledged into per-short ledger subaccounts `asset:short_collateral:<SYMBOL>`, marked daily and auto-funded from cash/parked/revolver when shorts move against the book; covers release collateral. Restricted cash is never counted as free cash; short borrow fees accrue as a payable; short dividends are paid as expense. Daily holdings/cash snapshots expose operating, restricted, parked, futures margin, free and total cash plus `cash_subaccounts`.
 - **Cash parking & cash buffer**: free operating cash is swept daily into `asset:parked_cash` (even when the policy rate is zero; interest only when positive); trades/margin calls disinvest parked cash before converting/borrowing. Default `min_cash_pct = 2%` is an independent free-cash floor: unlevered targets retain 2% cash from own capital; levered targets within `max_gross_leverage` borrow extra so the floor stays intact. When free cash falls short, the margin/revolver liability is drawn (`allow_margin` + `allow_revolver`) and daily interest accrues; auto-repay only uses free cash above the floor.
 - **Futures roll config** (Settings / `STRATEGY_SETTINGS`): `futures_contract_offset` (0 = front, 1 = next deferred, etc. for longer-dated preference) and `futures_roll_days_before_expiry` (calendar days; uses first-notice date or third-Friday fallback). Continuous aliases like `&ES` resolve to dated contracts, auto-roll with close/open fills, commissions, spread costs, per-contract margin subaccounts (`asset:futures_margin:<SYMBOL>`) with explicit old->new `futures_margin_transfer`, and a `futures_roll` event. Variation margin settles daily to cash; a contract's excess margin above maintenance can be drawn for negative VM (`futures_margin_vm_draw`) before external cash/borrowing, and margin earns no interest.
-- **Events**: dividends (long/short), splits, short sales/covers, futures roll/roll-skipped, delisting liquidation, index-removal exits (equity sells of names no longer in the point-in-time index).
+- **Events**: dividends (long/short), splits, short sales/covers, futures roll/roll-skipped, delisting liquidation, index-removal exits (equity sells of names no longer in the point-in-time index), and consolidated daily financing summaries (`margin_borrow` once per day with amount/draw count/ending balance/rate/reason breakdown; `margin_repayment` on repayment-only days).
 - **Settings**: short collateral ratio, short borrow bps, cash sweep toggle, futures roll offset/days, default 2% free-cash floor, max gross leverage, margin + revolver permissions; all exposed in the single Settings page and allowed in per-strategy code overrides.
 - **Examples**: the Strategy Library is seeded with example strategies as normal library entries (no separate examples silo): equal weight, momentum, trend, low vol, long/short low vol, cash parking, liquidity filtered, short-term reversal, ES futures roll (front), ES futures roll (longer-dated), per-strategy overrides demo.
 

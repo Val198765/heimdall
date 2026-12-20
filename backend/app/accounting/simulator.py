@@ -23,6 +23,7 @@ Scope of this first increment:
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Mapping, Sequence
@@ -35,6 +36,7 @@ from app.accounting.execution import (
     Fill,
     OrderRequest,
     RejectedOrder,
+    _membership_lookup,
     execute_orders,
     plan_target_orders,
 )
@@ -304,6 +306,14 @@ class AccountingBacktestEngine:
         self._residuals: list[OrderRequest] = []
         self._missing_sessions: dict[str, int] = {}
         self._events: list[dict[str, Any]] = []
+        # Daily financing accumulators: intraday revolver draws are summarized into one
+        # margin_borrow event per day (plus one margin_repayment event if the day ends with
+        # net repayment and no new draws).
+        self._day_borrow_amount = Decimal("0")
+        self._day_borrow_count = 0
+        self._day_borrow_reasons: dict[str, Decimal] = {}
+        self._day_repay_amount = Decimal("0")
+        self._day_start_loan = Decimal("0")
         self._index_membership = index_membership
         self._fx_rates_raw = fx_rates or {}
         self._policy_rates_raw = policy_rates or {}
@@ -339,6 +349,11 @@ class AccountingBacktestEngine:
 
         for ts in days:
             day_trades: list[tuple[str, Decimal, Decimal]] = []  # futures (symbol, signed_qty, price)
+            self._day_borrow_amount = Decimal("0")
+            self._day_borrow_count = 0
+            self._day_borrow_reasons = {}
+            self._day_repay_amount = Decimal("0")
+            self._day_start_loan = max(-self._ledger.base_balance(MARGIN_LOAN), Decimal("0"))
             execute_weights = execute_targets.get(ts)
             fx_map = {c: self._fx(ts, c) for c in self._currencies()}
             with monitor.stage("corporate_actions"):
@@ -373,6 +388,7 @@ class AccountingBacktestEngine:
                     # order was computed from actual current positions, so it already includes
                     # any remaining delta.
                     self._residuals = []
+                    orders = self._filter_nonmember_increases(ts, orders)
                 with monitor.stage("execute_orders"):
                     outcome = execute_orders(
                         ts.date(),
@@ -398,7 +414,7 @@ class AccountingBacktestEngine:
                 with monitor.stage("execute_residuals"):
                     outcome = execute_orders(
                         ts.date(),
-                        self._residuals,
+                        self._filter_nonmember_increases(ts, self._residuals),
                         self._bars_prepared,
                         self._master,
                         cfg.execution,
@@ -433,6 +449,7 @@ class AccountingBacktestEngine:
             with monitor.stage("cash_buffer"):
                 self._ensure_cash_buffer(ts)
                 self._mark_to_market(ts)
+            self._flush_daily_margin_events(ts)
 
             nav = self._ledger.net_assets()
             nav_rows.append(float(nav))
@@ -508,6 +525,7 @@ class AccountingBacktestEngine:
         self._bars_prepared: dict[str, pd.DataFrame] = {}
         self._bars_by_day: dict[str, dict[pd.Timestamp, _BarRow]] = {}
         self._adv_metrics: dict[str, dict[pd.Timestamp, tuple[float, float]]] = {}
+        self._split_events: dict[pd.Timestamp, list[tuple[str, float]]] = {}
         for sym, raw in bars_by_symbol.items():
             if raw is None or len(raw) == 0:
                 self._bars_prepared[sym] = pd.DataFrame()
@@ -545,6 +563,10 @@ class AccountingBacktestEngine:
                 )
                 for i, ts in enumerate(b.index)
             }
+            for i, ts in enumerate(b.index):
+                factor = float(split_arr[i])
+                if factor > 0 and abs(factor - 1.0) > 1e-6:
+                    self._split_events.setdefault(pd.Timestamp(ts), []).append((sym, factor))
             vol_series = pd.Series(vol_arr, index=b.index, dtype=float)
             dollars_series = pd.Series(vol_arr * close_arr, index=b.index, dtype=float)
             shares_roll = vol_series.rolling(window, min_periods=1).mean().to_numpy(dtype=float)
@@ -581,10 +603,23 @@ class AccountingBacktestEngine:
             aligned = s.reindex(pd.DatetimeIndex(days).union(s.index)).ffill().reindex(days)
             if aligned.isna().all():
                 raise ValueError(f"FX series for {ccy} has no usable observations")
-            # If the run starts before the first fx observation, use the earliest known rate
-            # rather than silently dropping the currency.
-            aligned = aligned.bfill().ffill()
-            self._fx_daily[ccy] = aligned.astype(float)
+            if aligned.isna().any():
+                first_valid = s.dropna().index.min()
+                raise ValueError(
+                    f"FX series for {ccy} starts at {first_valid.date().isoformat() if hasattr(first_valid, 'date') else first_valid} "
+                    f"after the run start {days[0].date().isoformat()}; refusing to backfill from a future "
+                    "rate (lookahead). Extend the FX history or choose a later start."
+                )
+            aligned = aligned.astype(float)
+            self._fx_daily[ccy] = aligned
+        self._fx_lookup: dict[str, dict[pd.Timestamp, Decimal]] = {
+            self._base: {pd.Timestamp(ts): _ONE for ts in days},
+            **{
+                ccy: {pd.Timestamp(ts): d(float(v)) for ts, v in series.items()}
+                for ccy, series in self._fx_daily.items()
+                if ccy != self._base
+            },
+        }
 
     def _prepare_policy_rates(self, days: list[pd.Timestamp]) -> None:
         self._policy_daily: dict[str, pd.Series] = {}
@@ -597,47 +632,56 @@ class AccountingBacktestEngine:
             s = series.copy()
             s.index = pd.to_datetime(s.index).normalize()
             s = pd.to_numeric(s.sort_index(), errors="coerce")
-            aligned = s.reindex(pd.DatetimeIndex(days).union(s.index)).ffill().reindex(days).bfill().fillna(default)
+            # Causal forward-fill only; leading gaps use the configured default policy rate,
+            # never a future observed rate backfilled into earlier dates.
+            aligned = s.reindex(pd.DatetimeIndex(days).union(s.index)).ffill().reindex(days).fillna(default)
             self._policy_daily[ccy] = aligned.astype(float)
+        self._policy_lookup: dict[str, dict[pd.Timestamp, Decimal]] = {
+            ccy: {pd.Timestamp(ts): d(float(v)) for ts, v in series.items()}
+            for ccy, series in self._policy_daily.items()
+        }
 
     def _map_execute_targets(
         self, weights_by_signal: Mapping[Any, Mapping[str, float]], days: list[pd.Timestamp]
     ) -> dict[pd.Timestamp, dict[str, float]]:
+        """Map each signal day T to the next trading day's close (T+1) in O(R log D)."""
         targets: dict[pd.Timestamp, dict[str, float]] = {}
+        n_days = len(days)
         for raw_key, weights in weights_by_signal.items():
             key = pd.Timestamp(raw_key).normalize()
             # If the signal date isn't a trading day, act on the next trading day.
-            signal_day = next((d for d in days if d >= key), None)
-            if signal_day is None:
+            pos = bisect_left(days, key)
+            if pos >= n_days or pos + 1 >= n_days:
                 continue
-            idx = days.index(signal_day)
-            if idx + 1 >= len(days):
-                continue
-            targets[days[idx + 1]] = {str(s): float(w) for s, w in weights.items() if w is not None}
+            targets[days[pos + 1]] = {str(s): float(w) for s, w in weights.items() if w is not None}
         return targets
 
     # ----------------------------------------------------------------------------------
     # small lookups
     # ----------------------------------------------------------------------------------
     def _currencies(self) -> set[str]:
+        cached = getattr(self, "_currency_cache", None)
+        if cached is not None:
+            return cached
         currencies = {self._base} | set(self._fx_daily)
         for inst in self._master.as_dict().values():
             currencies.add(inst.currency)
+        self._currency_cache = currencies
         return currencies
 
     def _fx(self, ts: pd.Timestamp, currency: str) -> Decimal:
         if currency == self._base:
             return _ONE
-        series = self._fx_daily.get(currency)
-        if series is None:
+        lookup = getattr(self, "_fx_lookup", {}).get(currency)
+        if lookup is None:
             raise ValueError(f"no FX series for currency {currency}")
-        return d(float(series.loc[ts]))
+        return lookup[ts]
 
     def _policy(self, ts: pd.Timestamp, currency: str) -> Decimal:
-        series = self._policy_daily.get(currency)
-        if series is None:
+        lookup = getattr(self, "_policy_lookup", {}).get(currency)
+        if lookup is None:
             return d(self.config.default_policy_rate)
-        return d(float(series.loc[ts]))
+        return lookup[ts]
 
     def _bar(self, symbol: str, ts: pd.Timestamp) -> _BarRow | None:
         return self._bars_by_day.get(symbol, {}).get(ts)
@@ -677,6 +721,33 @@ class AccountingBacktestEngine:
             nav += prev_qty * pos.instrument.point_value * (settle - prev_settle) * fx
         return nav
 
+    def _filter_nonmember_increases(
+        self, ts: pd.Timestamp, orders: list[OrderRequest]
+    ) -> list[OrderRequest]:
+        """Allow only exits/reductions for names that are not current index members on the
+        execution date; skip increases/new entries (e.g. a constituent removed between the
+        day-T signal and the T+1 close) quietly instead of emitting a rejected-order error on
+        every subsequent rebalance."""
+        # Only PIT-membership callables (the production service path) carry the date-aware
+        # membership transitions this filter targets; keep explicit static memberships passed
+        # directly to execute_orders/tests on the normal reject-and-record path.
+        if self._index_membership is None or not callable(self._index_membership):
+            return orders
+        day = ts.date()
+        kept: list[OrderRequest] = []
+        for order in orders:
+            if _membership_lookup(self._index_membership, order.symbol, day):
+                kept.append(order)
+                continue
+            cur = order.current_quantity
+            tgt = order.target_quantity
+            is_exit = abs(tgt) < abs(cur) and (
+                cur == 0 or tgt == 0 or (cur > 0) == (tgt > 0)
+            )
+            if is_exit:
+                kept.append(order)
+        return kept
+
     # ----------------------------------------------------------------------------------
     # cash & postings
     # ----------------------------------------------------------------------------------
@@ -705,7 +776,9 @@ class AccountingBacktestEngine:
     def _margin_account(symbol: str) -> str:
         return f"{FUTURES_MARGIN}:{symbol}"
 
-    def _borrow_base(self, ts: pd.Timestamp, amount: Decimal) -> None:
+    def _borrow_base(
+        self, ts: pd.Timestamp, amount: Decimal, *, reason: str = "liquidity"
+    ) -> None:
         if amount <= 0:
             return
         if not self._can_borrow():
@@ -720,10 +793,68 @@ class AccountingBacktestEngine:
                 Posting.base(CASH, amount, self._base),
                 Posting.base(MARGIN_LOAN, -amount, self._base),
             ],
-            metadata={"event": "margin_borrow", "facility": "revolver"},
+            metadata={"event": "margin_borrow", "facility": "revolver", "reason": reason},
         )
-        self._events.append({"date": ts.date().isoformat(), "event": "margin_borrow",
-                             "amount": float(amount), "facility": "revolver"})
+        self._day_borrow_amount += amount
+        self._day_borrow_count += 1
+        self._day_borrow_reasons[reason] = self._day_borrow_reasons.get(reason, Decimal("0")) + amount
+
+    def _flush_daily_margin_events(self, ts: pd.Timestamp) -> None:
+        """Emit one consolidated financing event for the day's revolver activity.
+
+        Individual fills/charges may draw the facility several times intraday; those draws are
+        summed with an explicit reason breakdown, starting/ending loan balance and annualized
+        rate so the Events tab explains both how much was borrowed and why. Auto-repayments are
+        folded into the same daily summary (or shown as a standalone repayment event on days
+        without new draws).
+        """
+        draws = self._day_borrow_amount
+        repaid = self._day_repay_amount
+        ending_loan = max(-self._ledger.base_balance(MARGIN_LOAN), Decimal("0"))
+        if draws > 0:
+            try:
+                rate = float(self._policy(ts, self._base) + d(self.config.margin_spread))
+            except Exception:  # noqa: BLE001 - rate is informational only
+                rate = float(self.config.margin_spread)
+            reasons = {
+                key: float(value)
+                for key, value in sorted(self._day_borrow_reasons.items())
+                if value > 0
+            }
+            event: dict[str, Any] = {
+                "date": ts.date().isoformat(),
+                "event": "margin_borrow",
+                "facility": "revolver",
+                "currency": self._base,
+                "amount": float(draws),
+                "draw_count": self._day_borrow_count,
+                "starting_balance": float(self._day_start_loan),
+                "ending_balance": float(ending_loan),
+                "rate_annualized": rate,
+                "reasons": reasons,
+            }
+            if repaid > 0:
+                event["repaid"] = float(repaid)
+            self._events.append(event)
+        elif repaid > 0:
+            self._events.append(
+                {
+                    "date": ts.date().isoformat(),
+                    "event": "margin_repayment",
+                    "facility": "revolver",
+                    "currency": self._base,
+                    "amount": float(repaid),
+                    "starting_balance": float(self._day_start_loan),
+                    "ending_balance": float(ending_loan),
+                    "rate_annualized": float(
+                        self._policy(ts, self._base) + d(self.config.margin_spread)
+                    ),
+                }
+            )
+        self._day_borrow_amount = Decimal("0")
+        self._day_borrow_count = 0
+        self._day_borrow_reasons = {}
+        self._day_repay_amount = Decimal("0")
 
     def _restricted_local(self, currency: str) -> Decimal:
         total = Decimal("0")
@@ -772,7 +903,9 @@ class AccountingBacktestEngine:
             )
         return transfer
 
-    def _ensure_base_liquidity(self, ts: pd.Timestamp, amount_base: Decimal) -> None:
+    def _ensure_base_liquidity(
+        self, ts: pd.Timestamp, amount_base: Decimal, *, reason: str = "fx_conversion"
+    ) -> None:
         if amount_base <= 0:
             return
         free = self._free_cash(self._base)
@@ -785,9 +918,11 @@ class AccountingBacktestEngine:
                 raise InsufficientCashError(
                     f"insufficient {self._base} cash: need {amount_base}, free {free}"
                 )
-            self._borrow_base(ts, need)
+            self._borrow_base(ts, need, reason=reason)
 
-    def _add_cash(self, ts: pd.Timestamp, currency: str, amount_local: Decimal) -> None:
+    def _add_cash(
+        self, ts: pd.Timestamp, currency: str, amount_local: Decimal, *, reason: str = "liquidity"
+    ) -> None:
         """Raise local cash externally (conversion from base or base-currency borrowing)."""
         if amount_local <= 0:
             return
@@ -796,11 +931,11 @@ class AccountingBacktestEngine:
                 raise InsufficientCashError(
                     f"insufficient {currency} cash: need {amount_local}"
                 )
-            self._borrow_base(ts, amount_local)
+            self._borrow_base(ts, amount_local, reason=reason)
             return
         fx = self._fx(ts, currency)
         base_paid = amount_local * fx * (_ONE + d(self.config.fx_spread_bps) / d("10000"))
-        self._ensure_base_liquidity(ts, base_paid)
+        self._ensure_base_liquidity(ts, base_paid, reason=reason)
         base_to = amount_local * fx
         loss = base_paid - base_to
         postings = [
@@ -819,7 +954,14 @@ class AccountingBacktestEngine:
                              "from": self._base, "to": currency,
                              "local_amount": float(amount_local)})
 
-    def _ensure_cash(self, ts: pd.Timestamp, currency: str, amount_local: Decimal) -> None:
+    def _ensure_cash(
+        self,
+        ts: pd.Timestamp,
+        currency: str,
+        amount_local: Decimal,
+        *,
+        reason: str = "trade_settlement",
+    ) -> None:
         """Ensure *unrestricted* `currency` cash covers `amount_local`."""
         if amount_local <= 0:
             return
@@ -828,7 +970,7 @@ class AccountingBacktestEngine:
             return
         shortfall -= self._disinvest_parked(ts, currency, shortfall)
         if shortfall > 0:
-            self._add_cash(ts, currency, shortfall)
+            self._add_cash(ts, currency, shortfall, reason=reason)
 
     def _required_short_collateral_local(self, pos: PositionState) -> Decimal:
         if pos.is_future or pos.quantity >= 0 or pos.last_price_local is None:
@@ -866,7 +1008,7 @@ class AccountingBacktestEngine:
                     deficit = diff - cash_available
                     deficit -= self._disinvest_parked(ts, ccy, deficit)
                     if deficit > 0:
-                        self._add_cash(ts, ccy, deficit)
+                        self._add_cash(ts, ccy, deficit, reason="short_collateral")
                 self._post(
                     ts,
                     f"Pledge short collateral {sym}",
@@ -946,12 +1088,7 @@ class AccountingBacktestEngine:
         if shortfall <= _TOL:
             return
         if self._can_borrow():
-            self._borrow_base(ts, shortfall)
-            self._events.append({
-                "date": ts.date().isoformat(), "event": "cash_buffer_topup",
-                "amount_base": float(shortfall), "target_base": float(target),
-                "available_base": float(current),
-            })
+            self._borrow_base(ts, shortfall, reason="cash_buffer_topup")
         else:
             self._events.append({
                 "date": ts.date().isoformat(), "event": "cash_buffer_shortfall",
@@ -1011,7 +1148,7 @@ class AccountingBacktestEngine:
     def _open_long(self, ts, fill, inst, fx, qty, commission, price):
         notional = qty * price
         total = notional + commission
-        self._ensure_cash(ts, inst.currency, total)
+        self._ensure_cash(ts, inst.currency, total, reason="trade_settlement")
         account = f"{SECURITIES}:{fill.symbol}"
         self._post(
             ts,
@@ -1100,7 +1237,7 @@ class AccountingBacktestEngine:
         released = collateral_now * (qty / abs_qty) if collateral_now > 0 else Decimal("0")
         self._release_short_collateral_for_symbol(ts, fill.symbol, inst.currency, released)
         total = notional + commission
-        self._ensure_cash(ts, inst.currency, total)
+        self._ensure_cash(ts, inst.currency, total, reason="short_cover")
         account = f"{SHORT_SECURITY}:{fill.symbol}"
         realized_plug = notional * fx - liability_removed
         self._post(
@@ -1198,7 +1335,7 @@ class AccountingBacktestEngine:
         self, ts: pd.Timestamp, fill: Fill, inst: Instrument, fx: Decimal
     ) -> list[tuple[str, Decimal, Decimal]]:
         commission = fill.commission_local
-        self._ensure_cash(ts, inst.currency, commission)
+        self._ensure_cash(ts, inst.currency, commission, reason="trade_settlement")
         self._post(
             ts,
             f"Futures {fill.side} {fill.quantity} {fill.symbol} @ {fill.fill_price}",
@@ -1231,14 +1368,7 @@ class AccountingBacktestEngine:
         scale their quantities as well so a stock split cannot leave a residual order buying or
         selling only half of the intended post-split position.
         """
-        split_by_symbol: dict[str, float] = {}
-        for sym, by_day in self._bars_by_day.items():
-            bar = by_day.get(ts)
-            if bar is None:
-                continue
-            split = float(bar.get("split_factor", 1.0) or 1.0)
-            if split > 0 and abs(split - 1.0) > 1e-6:
-                split_by_symbol[sym] = split
+        split_by_symbol = dict(self._split_events.get(ts, []))
         if not split_by_symbol:
             return
 
@@ -1364,7 +1494,7 @@ class AccountingBacktestEngine:
             elif pos.quantity < 0:
                 # Short seller owes the dividend to the stock lender.
                 div_local = abs(pos.quantity) * d(div)
-                self._ensure_cash(ts, pos.instrument.currency, div_local)
+                self._ensure_cash(ts, pos.instrument.currency, div_local, reason="short_dividend")
                 self._post(
                     ts,
                     f"Dividend paid on short {sym} {div}/share",
@@ -1504,7 +1634,7 @@ class AccountingBacktestEngine:
                     # interest, so drawing it first also preserves interest-bearing cash.
                     # The draw credits cash; ensure cash covers the full settlement debit.
                     self._draw_excess_futures_margin_for_vm(ts, sym, inst, -pnl_local)
-                    self._ensure_cash(ts, inst.currency, -pnl_local)
+                    self._ensure_cash(ts, inst.currency, -pnl_local, reason="futures_variation_margin")
                 self._post(
                     ts,
                     f"Futures daily settlement {sym}",
@@ -1574,7 +1704,7 @@ class AccountingBacktestEngine:
                 continue
             fx = self._fx(ts, ccy)
             if diff > 0:
-                self._ensure_cash(ts, ccy, diff)
+                self._ensure_cash(ts, ccy, diff, reason="futures_margin")
                 self._post(
                     ts,
                     f"Post futures margin deposit {sym} ({ccy})",
@@ -1642,6 +1772,7 @@ class AccountingBacktestEngine:
                             ],
                             metadata={"event": "margin_repayment", "facility": "revolver"},
                         )
+                        self._day_repay_amount += repay
         # 2. Sweep free operating cash into parked cash (sweep is a cash-management step,
         # independent of whether the policy rate is currently positive).
         if cfg.cash_sweep_enabled:
@@ -1721,7 +1852,7 @@ class AccountingBacktestEngine:
         if nav <= 0:
             return
         fee = nav * d(self.config.mer_annual) / d(252)
-        self._ensure_cash(ts, self._base, fee)
+        self._ensure_cash(ts, self._base, fee, reason="management_fee")
         self._post(
             ts,
             "Management fee accrual",

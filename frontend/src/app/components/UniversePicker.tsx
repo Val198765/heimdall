@@ -8,9 +8,11 @@ export type UniverseOption = { index: string; available: boolean };
 export function UniversePicker({
   value,
   onChange,
+  disabled = false,
 }: {
   value: string;
   onChange: (index: string) => void;
+  disabled?: boolean;
 }) {
   const [options, setOptions] = useState<UniverseOption[] | null>(null);
 
@@ -25,7 +27,7 @@ export function UniversePicker({
       className="input"
       value={value}
       onChange={(e) => onChange(e.target.value)}
-      disabled={!options}
+      disabled={disabled || !options}
     >
       {!value && <option value="">Select an index…</option>}
       {options?.map((o) => (

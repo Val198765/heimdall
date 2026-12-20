@@ -28,7 +28,7 @@ export function ProjectStageSelector({
   const lockedReason = (key: SplitStage): string | null => {
     if (key !== "oos") return null;
     if (building) return "OOS data is hidden until the project is frozen after layering the full portfolio.";
-    if (!allowOos) return "OOS is evaluated only on the full layered portfolio (Portfolio & Layers) after freeze.";
+    if (!allowOos) return "OOS is evaluated only on the full layered portfolio after freeze (Portfolio & Layers fixed layers, or Risk & Optimization if a Validation optimization was recorded).";
     if (activeProject.oos_evaluated) return "OOS test already evaluated once; project is deploy-only.";
     return null;
   };
@@ -44,17 +44,17 @@ export function ProjectStageSelector({
           tone: "warning",
           text:
             "OOS data is hidden until freeze. Build/layer the full portfolio, freeze the project, " +
-            "then run the one-time OOS test in Portfolio & Layers.",
+            "then choose one one-time OOS route (Portfolio & Layers fixed layers, or Risk & Optimization if Validation optimization ran).",
         }
       : stage === "oos" && allowOos
         ? {
             tone: "warning",
-            text: "One-time frozen OOS test: a successful run records the result permanently and unlocks deployment.",
+            text: "One-time frozen OOS: a successful run records the result permanently, locks the project forever and blocks the other OOS route.",
           }
         : !allowOos
           ? {
               tone: "muted",
-              text: "OOS is reserved for the one-time full-portfolio test in Portfolio & Layers after the project is frozen.",
+              text: "OOS is reserved for the one-time full-portfolio test after freeze (fixed layers in Portfolio & Layers, or Risk & Optimization if Validation optimization ran).",
             }
           : null;
 

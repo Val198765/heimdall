@@ -56,7 +56,11 @@ export function CodeEditor({
   return (
     <div
       className="overflow-hidden rounded border"
-      style={{ borderColor: "var(--border)" }}
+      title={readOnly ? "Locked: read-only while the project is frozen — code cannot be edited" : undefined}
+      style={{
+        borderColor: "var(--border)",
+        cursor: readOnly ? "not-allowed" : undefined,
+      }}
     >
       <Editor
         height={height}

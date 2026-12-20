@@ -145,16 +145,15 @@ def build_benchmark_payload(
     aligned = closes.reindex(closes.index.union(idx)).ffill().reindex(idx)
     if aligned.isna().all():
         return {}
-    if aligned.isna().any():
-        aligned = aligned.bfill()
-    if aligned.iloc[0] <= 0:
+    if (aligned.dropna() <= 0).any():
         return {}
 
+    # Causal returns only: leading benchmark gaps map to 0 return (never backfill a future
+    # benchmark price into earlier portfolio dates).
     bm_returns = aligned.pct_change().fillna(0.0)
-    bm_returns.index = nav.index
+    bm_returns.index = pd.DatetimeIndex(bm_returns.index).normalize()
     port_returns = portfolio_returns.copy()
     port_returns.index = pd.DatetimeIndex(port_returns.index).normalize()
-    bm_returns.index = pd.DatetimeIndex(bm_returns.index).normalize()
     aligned_returns = pd.concat(
         [port_returns.rename("portfolio"), bm_returns.rename("benchmark")], axis=1
     ).dropna()
@@ -164,7 +163,8 @@ def build_benchmark_payload(
         else {}
     )
     bm_metrics = compute_return_metrics(bm_returns)
-    bm_nav = float(nav.iloc[0]) * (aligned / float(aligned.iloc[0]))
+    bm_nav = float(nav.iloc[0]) * (1.0 + bm_returns).cumprod()
+    bm_nav.index = nav.index
     return {
         "symbol": symbol,
         "name": name,

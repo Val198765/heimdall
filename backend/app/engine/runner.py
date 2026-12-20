@@ -213,6 +213,7 @@ def run_strategy_code(
     lookback_days: int = 0,
     enforce_membership_eligibility: bool = False,
     progress_cb=None,
+    rebalance_frequency: str | None = None,
 ) -> tuple[list[dict[str, Any]], RunDiagnostics]:
     """Calls the compiled `on_rebalance` once per trading day in [start, end] with data
     available up to and including that day. Returns `([{date, weights}, ...], RunDiagnostics)`.
@@ -263,6 +264,7 @@ def run_strategy_code(
     # symbol per day -- this used to dominate runtime on a full-index universe (profiled at
     # ~80% of total time on an S&P 500 run). See `precompute_slice_positions`.
     slice_positions = precompute_slice_positions(bars_by_symbol, trading_days)
+    fixed_universe = list(bars_by_symbol) if not universe_index else None
 
     # Point-in-time constituents for every trading day, computed once as a numpy bool scan over
     # the membership matrix instead of one `.loc[day]` + `row.items()` pass (O(days x symbols)
@@ -273,9 +275,24 @@ def run_strategy_code(
         else None
     )
 
+    # Weekly/monthly strategies only need weights on decision days; running on_rebalance on
+    # every session and discarding it afterwards made a monthly strategy over 46 years pay
+    # ~21x more strategy calls/allocations than necessary. The simulator still carries each
+    # decision-day target forward and executes it on the next trading day (T+1 close).
+    if rebalance_frequency in ("weekly", "monthly"):
+        from app.engine.backtest import _rebalance_signal_days
+
+        decision_days = _rebalance_signal_days(trading_days, rebalance_frequency)
+        signal_days = [d for d in trading_days if d in decision_days]
+    else:
+        signal_days = trading_days
+    day_indices = {day: i for i, day in enumerate(trading_days)}
+
     results: list[dict[str, Any]] = []
     prev_weights: dict[str, float] = {}
-    for i, as_of in enumerate(trading_days):
+    total_signal_days = len(signal_days)
+    for loop_i, as_of in enumerate(signal_days):
+        i = day_indices[as_of]
         as_of_date = as_of.date() if hasattr(as_of, "date") else as_of
         if universe_index:
             if members_by_day is not None:
@@ -284,7 +301,7 @@ def run_strategy_code(
                 current_members = feed.get_index_constituents(universe_index, as_of_date)
             current_members = [s for s in current_members if s in bars_by_symbol]
         else:
-            current_members = list(bars_by_symbol)
+            current_members = fixed_universe
 
         if enforce_membership_eligibility and universe_index:
             held = {s for s, w in prev_weights.items() if w != 0.0}
@@ -325,7 +342,7 @@ def run_strategy_code(
         results.append({"date": str(as_of_date), "weights": weights})
         if progress_cb is not None:
             try:
-                progress_cb(i + 1, len(trading_days), "Running strategy")
+                progress_cb(loop_i + 1, total_signal_days, "Running strategy")
             except Exception:
                 pass
 

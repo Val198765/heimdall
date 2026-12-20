@@ -218,9 +218,14 @@ def deploy_project(project_id: str) -> dict:
 
 
 def delete_project(project_id: str) -> dict:
-    """Permanently delete a project workspace (does not delete linked notebooks/strategies/
-    portfolios). `{"ok": true}` on success; `{"error": ...}` if unknown."""
-    if not project_store.delete_project(project_id):
+    """Permanently delete a project workspace while it is still `building` (does not delete
+    linked notebooks/strategies/portfolios). Frozen/deployed projects are locked forever and
+    cannot be deleted. `{"ok": true}` on success; `{"error": ...}` otherwise."""
+    try:
+        deleted = project_store.delete_project(project_id)
+    except Exception as exc:  # noqa: BLE001 - surface locked/error cleanly
+        return {"error": str(exc)}
+    if not deleted:
         return {"error": f"Project {project_id!r} not found."}
     _audit("delete_project", {"project_id": project_id})
     return {"ok": True}

@@ -312,7 +312,7 @@ function isPastCancelCutoff(): boolean {
 }
 
 export default function LiveTradingPage() {
-  const { activeProject, loading: projectsLoading } = useProjects();
+  const { activeProject, projects, loading: projectsLoading } = useProjects();
   const loadedProjectRef = useRef<string | null>(null);
   const [account, setAccount] = useState<AccountResponse | null>(null);
   const [accountLoading, setAccountLoading] = useState(true);
@@ -464,9 +464,20 @@ export default function LiveTradingPage() {
   }, [projectsLoading, activeProject, portfolios, loadRisk]);
 
   const selectedPortfolio = portfolios.find((p) => p.id === selectedPortfolioId) ?? null;
+  const blockingProject =
+    projects.find(
+      (p) =>
+        p.status !== "deployed" &&
+        Boolean(selectedPortfolioId) &&
+        (p.portfolio_ids ?? []).includes(selectedPortfolioId)
+    ) ?? null;
+  const liveBlocked = Boolean(blockingProject);
+  const liveBlockedReason = blockingProject
+    ? `Live deployment is under construction — Live Paper is disabled for portfolio linked to project "${blockingProject.name}" (${blockingProject.status}). No previews or IBKR/paper orders can be submitted for it now.`
+    : undefined;
 
   const runPreview = async () => {
-    if (!selectedPortfolioId) return;
+    if (!selectedPortfolioId || liveBlocked) return;
     setPreviewing(true);
     setPreview(null);
     setSubmitResult(null);
@@ -486,7 +497,7 @@ export default function LiveTradingPage() {
   const canSubmit = confirmText.trim().toLowerCase() === CONFIRM_PHRASE;
 
   const runSubmit = async () => {
-    if (!selectedPortfolioId || !canSubmit) return;
+    if (!selectedPortfolioId || !canSubmit || liveBlocked) return;
     setSubmitting(true);
     try {
       const res = await apiPost<RebalanceResponse>(
@@ -946,6 +957,12 @@ export default function LiveTradingPage() {
         <p className="mb-2 text-[10.5px]" style={{ color: "var(--text-muted)" }}>
           Cash floor, leverage and execution defaults come from Settings.
         </p>
+        {liveBlocked && (
+          <div className="mb-3 rounded border px-3 py-2 text-[11.5px]" style={{ borderColor: "var(--status-warning, #c98500)", color: "var(--text-secondary)" }}>
+            <b style={{ color: "var(--status-warning, #c98500)" }}>Live deployment under construction</b>{" "}
+            — {liveBlockedReason}
+          </div>
+        )}
         <div className="grid grid-cols-[1fr_140px_140px_auto] items-end gap-2">
           <label className="block">
             <span className="panel-label mb-1 block">Portfolio</span>
@@ -970,7 +987,8 @@ export default function LiveTradingPage() {
           </label>
           <button
             onClick={runPreview}
-            disabled={!selectedPortfolioId || previewing}
+            disabled={!selectedPortfolioId || previewing || liveBlocked}
+            title={liveBlocked ? liveBlockedReason : undefined}
             className="btn-primary"
           >
             {previewing ? "Computing…" : "Preview"}
@@ -1189,11 +1207,18 @@ export default function LiveTradingPage() {
                 <div className="flex items-center gap-2">
                   <input
                     className="input flex-1"
-                    placeholder={`Type "${CONFIRM_PHRASE}" to enable submit`}
+                    placeholder={liveBlocked ? "Live deployment is under construction — submission locked" : `Type "${CONFIRM_PHRASE}" to enable submit`}
                     value={confirmText}
+                    disabled={liveBlocked}
+                    title={liveBlocked ? liveBlockedReason : undefined}
                     onChange={(e) => setConfirmText(e.target.value)}
                   />
-                  <button onClick={runSubmit} disabled={!canSubmit || submitting} className="btn-primary">
+                  <button
+                    onClick={runSubmit}
+                    disabled={!canSubmit || submitting || liveBlocked}
+                    title={liveBlocked ? liveBlockedReason : undefined}
+                    className="btn-primary"
+                  >
                     {submitting ? "Submitting…" : "Submit Rebalance (Paper)"}
                   </button>
                 </div>

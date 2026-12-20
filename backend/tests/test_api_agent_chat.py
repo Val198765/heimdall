@@ -73,7 +73,7 @@ def test_chat_runs_tool_then_answers(
     schemas = {s["function"]["name"]: s for s in calls[0][1]}
     assert "list_strategies" in schemas
     assert schemas["list_strategies"]["function"]["parameters"]["required"] == []
-    assert "run_backtest" in schemas
+    assert "run_accounting_backtest" in schemas
 
 
 def test_chat_surfaces_tool_failure(client: TestClient, agent_enabled, monkeypatch):

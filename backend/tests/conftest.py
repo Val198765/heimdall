@@ -156,20 +156,12 @@ def client(
     fake_ibkr_adapter: type[FakeIBKRExecutionAdapter],
     tmp_path,
 ) -> TestClient:
-    """A TestClient wired to `FakeFeed` everywhere the API layer reads market data, and to a
-    settings.json in an isolated temp path so tests never touch a real local settings file."""
-    import app.api.backtest as backtest_mod
+    """A TestClient wired to `FakeFeed` everywhere the active API layer reads market data, and
+    to a settings.json in an isolated temp path so tests never touch a real local settings file."""
     import app.api.live as live_mod
-    import app.api.portfolio as portfolio_mod
-    import app.api.risk as risk_mod
-    import app.api.strategies as strategies_mod
     from app.core import blotter_store, settings_store
     from app.main import app
 
-    monkeypatch.setattr(backtest_mod, "default_feed", fake_feed)
-    monkeypatch.setattr(portfolio_mod, "default_feed", fake_feed)
-    monkeypatch.setattr(risk_mod, "default_feed", fake_feed)
-    monkeypatch.setattr(strategies_mod, "default_feed", fake_feed)
     monkeypatch.setattr(live_mod, "default_feed", fake_feed)
     monkeypatch.setattr(live_mod, "IBKRExecutionAdapter", fake_ibkr_adapter)
     monkeypatch.setattr(blotter_store, "BLOTTER_PATH", tmp_path / "blotter.json")

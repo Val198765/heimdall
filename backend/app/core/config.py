@@ -57,11 +57,6 @@ class Settings(BaseSettings):
     nav_snapshot_time_utc: str = "21:05"
     nav_snapshot_check_interval_seconds: int = 60
 
-    # Legacy Parquet cache auto-sync loop (app/core/auto_sync.py). Default FALSE: market data is
-    # fetched per-run in memory through Norgate's NDU HTTP API (no persistent vendor-data cache).
-    # The legacy sync script remains available for the old research engine, but is opt-in only.
-    auto_sync_enabled: bool = False
-
     # Parallel Norgate HTTP fetches per in-memory run/session (NDU is a localhost HTTP API).
     norgate_max_workers: int = 12
 

@@ -53,7 +53,7 @@ guardrails, but an agent must also act conservatively:
    edit or delete that log.
 5. **Paper only.** IBKR connectivity is restricted by the `PAPER_PORTS` guard (`4002`, `7497`,
    `4004`); never try to point it at live-money ports.
-6. **Compute is bounded.** Heavy legacy/accounting jobs are capped (`HEIMDALL_MAX_CONCURRENT_JOBS`,
+6. **Compute is bounded.** Heavy accounting jobs are capped (`HEIMDALL_MAX_CONCURRENT_JOBS`,
    default 2; MCP allows one compute job at a time; background jobs are marked timed out after 15
    minutes; strategy code has a wall-clock deadline checked between days). Keep universes small,
    prefer `run_accounting_backtest` for authoritative results, and don't submit redundant jobs.
@@ -166,26 +166,9 @@ uses. Errors come back as `{"error": ...}` (or, for `run_accounting_backtest`,
 | `list_projects` / `get_project(project_id)` | Project workspaces: immutable `splits`, `status` (`building`/`frozen`/`deployed`), linked ids, OOS evaluation and deployment metadata |
 | `list_ml_models` / `get_ml_model(identifier)` | Saved ML model artifact summaries, or one full record including its plain-JSON state (by id or name) |
 | `get_settings` | Current global `EngineSettings` |
-| `get_data_coverage` | Compatibility/legacy research shape (the app has no persistent market-data cache) |
-| `list_universes` | Known index/universe names (legacy research helper) |
-| `search_symbols(q, limit=20)` | Prefix search over the symbol catalog (legacy research helper) |
-
-**Legacy fast-engine research tools** (explicitly approximate, not the ledger engine)
-
-| Tool | Purpose |
-|---|---|
-| `run_backtest(...)` → `get_backtest_result(job_id)` | Background single-strategy backtest on the legacy `BacktestEngine` (metrics, series, costs) |
-| `run_portfolio_backtest(sleeves, benchmark_symbol, start, end, ...)` → `get_portfolio_backtest_result(job_id)` | Background multi-sleeve blend from inline sleeve dicts |
-| `run_saved_portfolio_backtest(portfolio_id, start, end, ...)` → `get_portfolio_backtest_result(job_id)` | Background blend from a saved portfolio (benchmark defaults to its saved benchmark). Also legacy engine; has **no** `project_id`/`split_stage` OOS enforcement |
-| `optimize_portfolio(sleeves, benchmark_symbol, start, end, ...)` → `get_optimize_result(job_id)` | Background sleeve-weight optimization; `optimize_mode` is one of `risk_aversion` / `risk_budget` / `volatility_target` / `min_variance` / `custom` / `treynor_black` |
-| `run_strategy(code, start, end, symbols\|universe_index, ...)` | Fast synchronous per-rebalance-day weights (small universes) |
-| `get_tear_sheet(format="pdf"\|"excel", code=..., benchmark_symbol=..., start=..., end=..., ...)` | Base64-encoded one-page PDF or Excel tear sheet (recomputes the run) |
-
-**Job pattern:** `run_backtest`, `run_portfolio_backtest`, `run_saved_portfolio_backtest` and
-`optimize_portfolio` return `{"job_id", "status": "running"}` immediately; poll with the matching
-`get_*_result(job_id)` until done. Only **one** MCP compute job runs at a time — a second submit
-while one is running returns an "already running" error. Use this pattern; don't retry-hammer.
-Prefer `run_accounting_backtest` when you need the authoritative whole-share ledger result.
+| `get_data_coverage` | Static compatibility data-coverage shape (no persistent market-data cache) |
+| `list_universes` | Known index/universe names |
+| `search_symbols(q, limit=20)` | Prefix search over the symbol catalog |
 
 **Authoritative accounting engine tools**
 
@@ -568,7 +551,6 @@ Backend configuration uses `pydantic-settings` with env prefix `HEIMDALL_` and f
 | `HEIMDALL_NDU_SUPERVISOR_URL` | *(empty; Compose sets `http://host.docker.internal:38890`)* | Host helper URL for Docker auto-start |
 | `HEIMDALL_NDU_SUPERVISOR_TOKEN` | *(empty)* | Optional shared token for the supervisor |
 | `HEIMDALL_NDU_START_TIMEOUT_SECONDS` | `60` | Poll timeout waiting for NDU to answer |
-| `HEIMDALL_AUTO_SYNC_ENABLED` | `false` | Legacy cache auto-sync (obsolete; no market-data cache exists) |
 
 ### Other backend settings
 

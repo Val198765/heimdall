@@ -2,7 +2,9 @@
 
 Base URL: `http://localhost:8000/api` (override on the frontend via `NEXT_PUBLIC_API_URL`).
 All endpoints are FastAPI routes — interactive docs are also available at
-`http://localhost:8000/docs` (Swagger UI) whenever the backend is running.
+`http://localhost:8000/docs` (Swagger UI) whenever the backend is running. For the
+production-style API guide with request/response examples, job flows, error semantics and an
+end-to-end project workflow, open the in-app **API & Examples** page at `/guides/api`.
 
 Every `on_rebalance` strategy function below has the same shape:
 
@@ -29,8 +31,7 @@ Health check. **Response**: `{"status": "ok"}`
 ## `GET /settings` / `PUT /settings`
 
 Engine-wide configuration, persisted to `backend/data/settings.json`. Also the source of the
-default `cost_model` used by `/backtest/run`, `/portfolio/backtest`, and `/risk/optimize` when
-a request doesn't override it.
+defaults used by the ledger-backed `/api/accounting/*` endpoints and live helpers.
 
 **Schema (`EngineSettings`)**
 ```json
@@ -52,9 +53,9 @@ shape and persists it. Universe and benchmark are per-request fields on the endp
 (`universe_index`/`symbols`, `benchmark_symbol`), not global settings — there's no fund-wide
 default for either.
 
-`rebalance_frequency` (`"daily"` | `"weekly"` | `"monthly"`) actually drives how often
-`BacktestEngine.run` asks a strategy for new weights — on off days the prior rebalance's
-weights carry forward unchanged (zero turnover that day). `risk_free_rate` is a flat-rate
+`rebalance_frequency` (`"daily"` | `"weekly"` | `"monthly"`) drives how often the strategy
+runner asks a strategy for new weights — on off days the prior rebalance's weights carry forward
+unchanged (zero turnover that day). `risk_free_rate` is a flat-rate
 **fallback** for both Sharpe/Sortino and the cost model's financing charge: once
 `scripts/sync_risk_free_rates.py` has been run, both use the actual historical Norgate
 `%3MTCM` short rate for each date instead — see `GET /settings/risk-free-rate-status` below and
@@ -229,233 +230,12 @@ runs after freeze are rejected. There is no reset/unfreeze or deployment from th
 
 ---
 
-## `POST /strategies/run`
-
-Runs a strategy once per trading day in `[start, end]` and returns the weights it produced
-each day — no P&L, just "what would this strategy have decided." Used by the Strategy
-Console for fast iteration.
-
-**Request**
-```json
-{
-  "code": "def on_rebalance(snapshot):\n    s = list(snapshot.bars.keys())\n    w = 1.0/len(s)\n    return {x: w for x in s}",
-  "symbols": ["AAPL", "MSFT"],
-  "universe_index": null,
-  "start": "2024-08-01",
-  "end": "2024-08-15"
-}
-```
-
-**Response**
-```json
-{
-  "ok": true,
-  "results": [
-    {"date": "2024-08-01", "weights": {"AAPL": 0.5, "MSFT": 0.5}},
-    ...
-  ],
-  "error": null
-}
-```
-
-On a bad strategy (syntax error, missing `on_rebalance`, a raised exception, or a bad
-universe) `ok` is `false` and `error` holds a human-readable message; `results` is empty.
-
----
-
-## `POST /backtest/run`
-
-Runs a single strategy through the full backtest engine (the N → N+1 → N+2 timing model, plus
-the cost/financing model) and returns gross **and** net cumulative-return series, both sets
-of ex post metrics, the realized cost breakdown, and the NAV/leverage/revolver-draw path.
-Powers the Overview dashboard.
-
-**Request**
-```json
-{
-  "code": "def on_rebalance(snapshot): ...",
-  "symbols": ["AAPL", "MSFT"],
-  "universe_index": null,
-  "benchmark_symbol": "SPY",
-  "start": "2024-08-01",
-  "end": "2024-09-15",
-  "cost_model": null
-}
-```
-
-`cost_model` is optional — omit it (or send `null`) to use Settings' defaults, or supply a
-full or partial override (`{"commission_bps": 0.0, "mer_annual": 0.02, ...}` — the `CostModel`
-shape shown under `/settings` above, all fields optional with the same defaults) to test a
-scenario without changing global settings. `CostModel` also has
-`use_historical_financing_rate` (default `true`) — set it `false` to force the flat
-`financing_base_rate` even when the historical Norgate `%3MTCM` series is synced (this is how
-`ZERO_COST`/no-cost runs stay genuinely zero-cost regardless of sync state).
-
-**Response**
-```json
-{
-  "ok": true,
-  "series": [
-    {"date": "2024-08-05", "gross_cum_return": -0.0404, "net_cum_return": -0.0450, "benchmark_cum_return": -0.0291},
-    ...
-  ],
-  "gross_metrics": {
-    "information_ratio": -1.73, "tracking_error": 0.094, "active_return_annualized": -0.163,
-    "hit_rate": 0.414, "max_drawdown": -0.0398, "sharpe": 1.66, "benchmark_sharpe": 2.70
-  },
-  "net_metrics": { "...": "same shape as gross_metrics, computed on net_returns" },
-  "cost_totals": {
-    "total_commission": 1000.0,
-    "total_slippage": 5000.0,
-    "total_financing": 0.0,
-    "total_mer": 11612.27,
-    "trading_expense_ratio_annualized": 0.0052,
-    "financing_expense_ratio_annualized": 0.0,
-    "mer_realized_annualized": 0.00999,
-    "total_expense_ratio_annualized": 0.0152
-  },
-  "leverage_series": [
-    {"date": "2024-08-05", "nav": 10086414.5, "leverage_ratio": 1.0, "revolver_draw": 0.0},
-    ...
-  ],
-  "error": null
-}
-```
-
-Any metric that would be `NaN` (e.g. tracking error of zero making information ratio
-undefined) is returned as `null`. `total_expense_ratio_annualized` is this project's TER
-definition: MER + realized trading expense ratio + realized financing expense ratio — see
-[docs/ARCHITECTURE.md](ARCHITECTURE.md#cost--financing-model).
-
----
-
-## `POST /portfolio/backtest`
-
-Runs **multiple** strategy "sleeves" independently (gross of costs), blends their returns by
-a per-sleeve capital-allocation weight, applies the cost model **once at the blended level**
-(one MER/financing line for the whole book), and returns the blended gross/net result vs.
-benchmark plus each sleeve's own gross cumulative return (for overlay charting).
-
-**Request**
-```json
-{
-  "sleeves": [
-    {"name": "TechEW", "code": "def on_rebalance(snapshot): ...", "symbols": ["AAPL", "MSFT"], "universe_index": null, "weight": 0.6},
-    {"name": "DowMomentum", "code": "def on_rebalance(snapshot): ...", "symbols": null, "universe_index": "Dow Jones Industrial Average", "weight": 0.4}
-  ],
-  "benchmark_symbol": "SPY",
-  "start": "2024-08-01",
-  "end": "2024-09-15",
-  "cost_model": null
-}
-```
-
-Sleeve weights don't need to sum to 1 — `capital_allocation_leverage` in the response reports
-the sum of their absolute values (distinct from the day-by-day `leverage_ratio` in
-`leverage_series`, which reflects the sleeves' own internal trading exposure scaled by
-allocation, and is what the cost model actually uses for financing).
-
-**Response**
-```json
-{
-  "ok": true,
-  "capital_allocation_leverage": 1.0,
-  "series": [
-    {"date": "2024-08-05", "blended_gross_cum_return": -0.0435, "blended_net_cum_return": -0.0480, "benchmark_cum_return": -0.0291},
-    ...
-  ],
-  "sleeve_series": {
-    "TechEW": [{"date": "2024-08-05", "cum_return": -0.040}, ...],
-    "DowMomentum": [{"date": "2024-08-05", "cum_return": -0.048}, ...]
-  },
-  "gross_metrics": { "...": "same shape as /backtest/run" },
-  "net_metrics": { "...": "same shape as /backtest/run" },
-  "cost_totals": { "...": "same shape as /backtest/run" },
-  "leverage_series": [ "...": "same shape as /backtest/run" ],
-  "error": null
-}
-```
-
----
-
-## `POST /risk/optimize`
-
-Bounds-constrained mean-variance optimization across sleeves: given each sleeve's historical
-**gross** return series (computed the same way as `/portfolio/backtest`), solves for the
-weights that maximize `mu·w - risk_aversion * w'Σw` subject to per-sleeve
-`[min_weight, max_weight]` bounds and a gross leverage cap, then blends the resulting weights
-and applies the cost model exactly like `/portfolio/backtest`. Also returns an efficient
-frontier (the same optimization re-solved across a range of `risk_aversion` values) for charting.
-
-**Request**
-```json
-{
-  "sleeves": [
-    {"name": "TechEW", "code": "def on_rebalance(snapshot): ...", "symbols": ["AAPL", "MSFT"], "universe_index": null, "min_weight": 0.0, "max_weight": 1.0},
-    {"name": "DowMomentum", "code": "def on_rebalance(snapshot): ...", "symbols": null, "universe_index": "Dow Jones Industrial Average", "min_weight": 0.0, "max_weight": 1.0}
-  ],
-  "benchmark_symbol": "SPY",
-  "start": "2024-08-01",
-  "end": "2024-09-15",
-  "max_gross_leverage": 1.0,
-  "risk_aversion": 3.0,
-  "cost_model": null
-}
-```
-
-Lower `risk_aversion` chases expected return more aggressively; higher values pull toward the
-minimum-variance corner. The frontend's risk-profile presets map to: Conservative → 20,
-Moderate → 5, Aggressive → 1.
-
-**`optimize_mode`** — which objective decides sleeve weights (default `"risk_aversion"`):
-- `"risk_aversion"`: maximize `mu·w - risk_aversion * w'Σw` (mean-variance).
-- `"risk_budget"`: maximize expected return subject to forecasted (ex-ante, shrinkage-covariance)
-  tracking error <= `target_tracking_error`.
-- `"volatility_target"`: same mechanics as `risk_budget`, but against the raw sample covariance
-  and an absolute volatility dial (`target_volatility`) instead of a shrinkage-model active-risk
-  budget.
-- `"min_variance"`: ignore expected return, solve for the smallest-variance point fully invested
-  to `max_gross_leverage`.
-- `"custom"`: run a user-supplied `weighting_code` script (see `engine/weighting.py`) — the escape
-  hatch for anything the four presets above can't express.
-- `"treynor_black"`: regress each sleeve's returns on a factor basket (the benchmark as the market
-  factor, plus `factor_proxies`), solve active weights that maximize the resulting factor-adjusted
-  alpha subject to a residual tracking-error budget (`target_tracking_error`), and report a
-  beta-neutralizing core-allocation diagnostic — see `analytics/treynor_black.py`. Replaces
-  Black-Litterman.
-
-**Response**
-```json
-{
-  "ok": true,
-  "weights": {"TechEW": 1.0, "DowMomentum": 0.0},
-  "expected_return_annualized": 0.3147,
-  "volatility_annualized": 0.1897,
-  "series": [
-    {"date": "2024-08-05", "blended_gross_cum_return": -0.0404, "blended_net_cum_return": -0.0421, "benchmark_cum_return": -0.0291},
-    ...
-  ],
-  "gross_metrics": { "...": "same shape as /backtest/run" },
-  "net_metrics": { "...": "same shape as /backtest/run" },
-  "cost_totals": { "...": "same shape as /backtest/run" },
-  "leverage_series": [ "...": "same shape as /backtest/run" ],
-  "frontier": [
-    {"risk_aversion": 0.1, "expected_return_annualized": 0.252, "volatility_annualized": 0.317},
-    ...
-  ],
-  "error": null
-}
-```
-
----
-
 ## Error shape
 
-Every endpoint above returns `ok: false` with a populated `error` string on failure — bad
-strategy code, a symbol with no data in range, an empty sleeve list, etc. — rather than an
-HTTP error status, so the frontend can render the message inline without special-casing HTTP
-status codes. (Malformed request bodies — e.g. both `symbols` and `universe_index` set, or
-neither — still return a standard FastAPI 422.)
+Accounting endpoints return `ok: false` with a populated `error` string for run failures (bad
+strategy code, missing data, invalid sleeve list, etc.) so the UI can render the message inline.
+Project lifecycle / lock violations return HTTP 403/409; malformed request bodies return 422;
+background jobs expose errors through `GET /api/accounting/jobs/{job_id}`.
 
 ## Accounting engine (new)
 
@@ -523,8 +303,8 @@ Execution, cash, leverage, currency and delisting defaults now come from `GET/PU
 
 - `POST /api/accounting/backtest/run` — `{code, symbols|universe_index, start, end, lookback_days?, rebalance_frequency?}` -> ledger-backed whole-share backtest result. Warmup history is fetched before `start`; if the data source lacks it, the effective start shifts forward to `data_coverage_start + WARMUP_DAYS` and `diagnostics.warmup` reports `{requested_start, effective_start, data_coverage_start, warmup_days, start_adjusted}` (portfolio/optimize runs also include per-sleeve detail). `diagnostics.execution_capacity` reports average/max gross exposure, cash, capped orders, expired residuals and min-ADV rejections, with `capacity_limited=true` when a trading strategy was materially under-invested by liquidity/capacity constraints.
 - `POST /api/accounting/portfolio/run` — `{sleeves:[{name,code,symbols|universe_index,weight,layer_type?}], start, end}` -> blend sleeve target weights and run one ledger simulation. Sleeves carry `layer_type` (`alpha` | `beta`); frozen-project OOS runs must match the saved linked layered portfolio (alpha + beta sleeves).
-- `POST /api/accounting/optimize` — same as portfolio plus `optimize_mode` (default `target_te`; `risk_aversion` remains accepted), `target_tracking_error`, legacy `risk_aversion`, optional per-sleeve `bounds`, and `allocation_rebalance_frequency` (`daily`/`weekly`/`monthly`, default `monthly`). Sleeve returns come from the ledger engine on the full trading-day calendar (signal day T → T+1 close execution). Allocations are **walk-forward dynamic, not one static weight set**: on each allocation decision date T the optimizer re-estimates ex-ante sleeve weights using only ex-post sleeve returns strictly before T (expanding window; first decision seeds from the saved sleeve weights), then applies the target at T+1 close — no lookahead. In `target_te` mode each decision constrains **expected ex-ante tracking error versus the common index total-return benchmark** using daily Ledoit-Wolf shrinkage covariance from prior sleeve + benchmark returns (falling back to total-volatility budgeting at that decision when no common benchmark/covariance is available). `diagnostics.optimization` (also copied into `diagnostics.portfolio`) reports `dynamic_allocation`, `allocation_rebalance_frequency`, `rebalance_count`, `weight_history` (per decision: `decision_date`, `execution_date`, `weights`, `weight_changes`, `ex_ante_tracking_error`, `target_tracking_error`, `te_basis`, `expected_return_annualized`, `expected_volatility_annualized`, `estimation_start`, `estimation_end`, `estimation_observations`, `benchmark_symbol`, `reason`), `initial_sleeve_weights`, `average_sleeve_weights`, `final_sleeve_weights`, `solved_sleeve_weights` (final), `ex_ante_tracking_error` (latest), `ex_ante_tracking_error_avg`, `ex_ante_tracking_error_max`, `te_basis`, `benchmark_symbol`, `estimation_start`, `estimation_end`, `sleeve_metrics` (per-sleeve return/vol/Sharpe, realized IR, active return/risk, weight range, approximate IC/breadth/effective breadth/implied IR), and realized `ex_post_tracking_error` / `ex_post_benchmark_symbol` from the simulated benchmark comparison. A completed **Validation** optimize run records `validation_optimization_run_id`, mode, target TE and allocation frequency on the project; a frozen project with that record may run the one-time OOS optimization with `split_stage="oos"` (see projects above). The Risk & Optimization UI shows the walk-forward weight-history chart/table, sleeve diagnostics, target/ex-ante/ex-post TE, and the one-time OOS Optimization button.
-- Local market-data cache/sync endpoints (`/data-status/auto-sync*`) are removed; `/data-coverage` is a static empty compatibility shape.
+- `POST /api/accounting/optimize` — same as portfolio plus `optimize_mode` (`target_te` by default; `risk_aversion` also accepted), `target_tracking_error`, optional per-sleeve `bounds`, and `allocation_rebalance_frequency` (`daily`/`weekly`/`monthly`, default `monthly`). Sleeve returns come from the ledger engine on the full trading-day calendar (signal day T → T+1 close execution). Allocations are **walk-forward dynamic, not one static weight set**: on each allocation decision date T the optimizer re-estimates ex-ante sleeve weights using only ex-post sleeve returns strictly before T (expanding window; first decision seeds from the saved sleeve weights), then applies the target at T+1 close — no lookahead. In `target_te` mode each decision constrains **expected ex-ante tracking error versus the common index total-return benchmark** using daily Ledoit-Wolf shrinkage covariance from prior sleeve + benchmark returns (falling back to total-volatility budgeting at that decision when no common benchmark/covariance is available). `diagnostics.optimization` (also copied into `diagnostics.portfolio`) reports `dynamic_allocation`, `allocation_rebalance_frequency`, `rebalance_count`, `weight_history` (per decision: `decision_date`, `execution_date`, `weights`, `weight_changes`, `ex_ante_tracking_error`, `target_tracking_error`, `te_basis`, `expected_return_annualized`, `expected_volatility_annualized`, `estimation_start`, `estimation_end`, `estimation_observations`, `benchmark_symbol`, `reason`), `initial_sleeve_weights`, `average_sleeve_weights`, `final_sleeve_weights`, `solved_sleeve_weights` (final), `ex_ante_tracking_error` (latest), `ex_ante_tracking_error_avg`, `ex_ante_tracking_error_max`, `te_basis`, `benchmark_symbol`, `estimation_start`, `estimation_end`, `sleeve_metrics` (per-sleeve return/vol/Sharpe, realized IR, active return/risk, weight range, approximate IC/breadth/effective breadth/implied IR), and realized `ex_post_tracking_error` / `ex_post_benchmark_symbol` from the simulated benchmark comparison. A completed **Validation** optimize run records `validation_optimization_run_id`, mode, target TE and allocation frequency on the project; a frozen project with that record may run the one-time OOS optimization with `split_stage="oos"` (see projects above). The Risk & Optimization UI shows the walk-forward weight-history chart/table, sleeve diagnostics, target/ex-ante/ex-post TE, and the one-time OOS Optimization button.
+- `/data-coverage` is a static empty compatibility shape (there is no local market-data cache); NDU status lives at `/api/data-status*`.
 
 ## Accounting background jobs / progress
 

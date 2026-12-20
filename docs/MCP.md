@@ -2,10 +2,11 @@
 
 Heimdall ships an **MCP server** (per the design in
 [AUDIT_PLAN.md §6](AUDIT_PLAN.md#6-mcp-capability-scoping-design-for-later-implementation)):
-a local coding assistant or agent can list your saved strategies, check data coverage, run
-backtests/optimizations, pull tear sheets, and -- opt-in -- stage live paper rebalances for
-human approval, through the exact same handlers the web UI uses, with the same job/poll
-pattern and the same single-operator trust model.
+a local coding assistant or agent can list your saved strategies/portfolios/projects and saved
+ML model artifacts, check data coverage and settings, run authoritative ledger-backed
+accounting backtests, read/export their results, and -- opt-in -- stage live paper rebalances
+for human approval, through the exact same handlers the web UI uses, with the same
+single-operator trust model.
 
 ## Status
 
@@ -41,12 +42,11 @@ cd backend
 .venv/Scripts/python -m app.mcp
 ```
 
-Because stdio is spawned by *you* (the trusted operator), it needs no token. Heavy compute
-tools (`run_backtest`, `run_portfolio_backtest`, `optimize_portfolio`) follow the REST API's
-job pattern: they return `{"job_id", "status": "running"}` immediately, and the matching
-`*_result` tool polls. Only **one** MCP compute job runs at a time; a second submit returns
-an explicit "already running" error instead of stacking jobs. The global job runner also caps
-concurrent execution (`HEIMDALL_MAX_CONCURRENT_JOBS`, default 2).
+Because stdio is spawned by *you* (the trusted operator), it needs no token. `run_accounting_backtest`
+runs synchronously against the authoritative accounting engine; REST/UI callers can use the
+background job endpoints (`POST /api/accounting/{backtest,portfolio,optimize}/start` and poll
+`GET /api/accounting/jobs/{job_id}`), and the global job runner caps concurrent execution
+(`HEIMDALL_MAX_CONCURRENT_JOBS`, default 2).
 
 ### Connecting Claude Code
 
@@ -62,7 +62,7 @@ claude mcp add --transport stdio heimdall -- \
 ```
 
 Verify with `claude mcp list` (expect `✔ Connected`) or `/mcp` inside a session. Tools
-surface as `mcp__heimdall__run_backtest` etc.; the `summarize-strategy` prompt shows up as
+surface as `mcp__heimdall__run_accounting_backtest` etc.; the `summarize-strategy` prompt shows up as
 `/mcp__heimdall__summarize-strategy`.
 
 ### Connecting Reasonix (this workspace)
@@ -111,17 +111,11 @@ With no token set, only stdio is available. The token lives in `backend/.env` on
 | `list_portfolios` / `get_portfolio` | Saved portfolio library (sleeves, weights, layer types, benchmark), or one by id |
 | `list_projects` / `get_project` | Project workspaces: immutable splits, status (`building`/`frozen`/`deployed`), linked artifacts, OOS evaluation and deployment metadata |
 | `list_ml_models` / `get_ml_model` | Saved ML model artifact summaries, or one full artifact by id/name (JSON feature spec + scaler + coefficients, no pickle); created via `ml.save_model` in Research Lab notebooks |
-| `get_settings` | Current global engine settings (cost model defaults, margin mode) |
-| `get_data_coverage` | What price/membership/classification data is cached + date range |
-| `list_universes` | Known index universes, cached or not |
-| `search_symbols` | Prefix search over the cached symbol universe |
-| `run_backtest` / `get_backtest_result` | Strategy backtest (job) + poll; full metrics, series, costs |
-| `run_portfolio_backtest` / `get_portfolio_backtest_result` | Multi-sleeve blend from **inline sleeve dicts** (job) + poll |
-| `run_saved_portfolio_backtest` | Multi-sleeve blend from a **saved library portfolio** (job) — same poll tool |
-| `optimize_portfolio` / `get_optimize_result` | Sleeve-weight optimization (job) + poll |
-| `run_strategy` | Fast synchronous per-rebalance-day weights (small universes) |
-| `get_tear_sheet` | One-page PDF or Excel workbook, base64-encoded |
-| `run_accounting_backtest` | Authoritative ledger-backed backtest (synchronous) using current settings; persists the run as the **latest run** (replacing previous artifacts). Optional `project_id` + `split_stage` (`train`/`validation`/`oos`) enforces project split windows and the OOS lock (OOS is blocked while building, one-time after freeze). Returns `{ok, run_id, summary, benchmark, diagnostics, fills_count, rejected_count, events_count}`; validation errors include a clean `error_code` (e.g. both/neither `symbols`/`universe_index`, or `project_workflow_blocked`) |
+| `get_settings` | Current global `EngineSettings` |
+| `get_data_coverage` | Static compatibility data-coverage shape |
+| `list_universes` | Known index universes |
+| `search_symbols` | Prefix search over the symbol catalogue |
+| `run_accounting_backtest` | Authoritative ledger-backed backtest (synchronous) using current settings; persists the run as the **latest run** (replacing previous artifacts). Optional `project_id` + `split_stage` (`train`/`validation`/`oos`) enforces project split windows and the OOS lock (OOS is blocked while building and while frozen before the one-time OOS test is recorded; single-strategy OOS is not permitted). Returns `{ok, run_id, summary, benchmark, diagnostics, fills_count, rejected_count, events_count}`; validation errors include a clean `error_code` (e.g. both/neither `symbols`/`universe_index`, or `project_workflow_blocked`) |
 | `get_latest_accounting_run` | Metadata, summary, benchmark summary and trimmed result summary for the latest stored accounting run |
 | `get_accounting_holdings` | Latest run's daily holdings, cash (operating/parked/restricted/free) and margin snapshot, optionally for a specific `date` |
 | `get_accounting_ledger` | Latest run's double-entry ledger, paginated and filterable by date range and account prefix |
@@ -133,10 +127,9 @@ the latest accounting run is retained (`backend/data/accounting_runs.sqlite`); r
 `run_accounting_backtest` to replace it. The read/export tools report a clear "no accounting
 run yet" error until one has been saved.
 
-To backtest a portfolio you've saved in the UI: `list_portfolios` to find its id, then
-`run_saved_portfolio_backtest(portfolio_id, start, end)` and poll with
-`get_portfolio_backtest_result` — the sleeves come from the saved portfolio (its own benchmark
-is used unless you override `benchmark_symbol`).
+Portfolio and optimization runs are available through the REST/UI accounting endpoints
+(`/api/accounting/portfolio/*`, `/api/accounting/optimize/*`). MCP exposes saved portfolios via
+`list_portfolios` / `get_portfolio` for inspection and agent planning.
 
 **Resources:** `heimdall://strategies`, `heimdall://projects`, `heimdall://ml-models`,
 `heimdall://settings`, `heimdall://data-coverage` (subscribe instead of poll for the same data
@@ -181,7 +174,7 @@ never-mutated record of what an agent changed and when.
 | `create_project(name, start?, end?, splits?, universe_index?, benchmark_symbol?, notes?)` | Create a project workspace; Train/Validation/OOS dates are locked once created. Explicit `splits` must be contiguous (Train ends the day before Validation starts; Validation ends the day before OOS starts), or pass `start`/`end` for an automatic 60/20/20 split |
 | `update_project(project_id, ...)` | Partial update of a building project's brief/links (dates immutable; frozen/deployed projects reject changes) |
 | `freeze_project(project_id)` | Freeze a fully layered project (requires alpha fund(s), exactly one beta fund, and a layered portfolio); unlocks one-time OOS and locks all edits |
-| `deploy_project(project_id)` | Mark a frozen, OOS-evaluated project deployed to IBKR paper |
+| `deploy_project(project_id)` | Compatibility metadata transition for a frozen, OOS-evaluated project — **do not call while live deployment is under construction/pinned**; UI hides deploy and live actions are blocked for non-deployed linked portfolios |
 | `delete_project(project_id)` | Permanently delete a project workspace |
 | `update_strategy(strategy_id, ...)` | Full replace of an existing strategy (same payload rules as save; PUT semantics) |
 | `delete_strategy(strategy_id)` | Remove a strategy from the library (never touches engine data or the cache) |
@@ -203,10 +196,7 @@ never-mutated record of what an agent changed and when.
   the REST routes use (`tools_read.py`), so MCP and the web UI can never disagree.
 - **Job-based compute** — never a synchronous long run inside a tool call; the 15-minute job
   ceiling and the `max_execution_seconds` strategy deadline apply unchanged.
-- **No sync tools exposed** — `scripts/sync_*`/auto-sync triggers stay out of MCP entirely;
-  only `core/auto_sync.py` writes the Parquet cache.
-- **One MCP compute job at a time** — a semaphore in `mcp/server.py` refuses a second
-  `run_backtest` while one is running.
+- **No sync tools exposed** — market data is fetched live in memory per run; no local cache or sync loop.
 - **Security** — stdio by default (zero network); HTTP binds what FastAPI binds (localhost)
   and requires a bearer token; no auth bypasses the single-operator trust model.
 - **Audit trail for writes** — write tools (Phase 2) are opt-in behind

@@ -1,10 +1,8 @@
 """Portfolio accounting kernel: multi-currency double-entry ledger, execution modelling and a
 ledger-backed backtest simulator.
 
-This package is intentionally independent of the legacy vectorised return engine
-(`app/engine/backtest.py`).  The legacy engine remains useful as a fast research mode, but
-anything that needs realistic cash, FX, margin, futures or auction execution accounting goes
-through here.
+This package is the authoritative return/accounting engine for every product run: realistic
+cash, FX, margin, futures and auction execution accounting all go through here.
 """
 
 from app.accounting.execution import (

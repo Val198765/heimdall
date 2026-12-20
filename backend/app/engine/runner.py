@@ -280,7 +280,7 @@ def run_strategy_code(
     # ~21x more strategy calls/allocations than necessary. The simulator still carries each
     # decision-day target forward and executes it on the next trading day (T+1 close).
     if rebalance_frequency in ("weekly", "monthly"):
-        from app.engine.backtest import _rebalance_signal_days
+        from app.engine.rebalance import _rebalance_signal_days
 
         decision_days = _rebalance_signal_days(trading_days, rebalance_frequency)
         signal_days = [d for d in trading_days if d in decision_days]

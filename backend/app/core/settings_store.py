@@ -9,8 +9,6 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from app.analytics.costs import CostModel
-from app.analytics.taxes import TaxModel
 from app.core.atomic_store import write_text_atomic
 
 SETTINGS_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "settings.json"
@@ -73,7 +71,7 @@ class EngineSettings(BaseModel):
     reg_t_initial_margin_short: float = 1.50
     reg_t_maintenance_margin_long: float = 0.25
     reg_t_maintenance_margin_short: float = 0.30
-    allow_revolver: bool = True  # margin/revolver borrowing permission (accounting + legacy CostModel)
+    allow_revolver: bool = True  # margin/revolver borrowing permission
 
     # US federal tax-lot estimation defaults (see app/analytics/taxes.py) -- mirrors the
     # cost-model pattern above: `tax_enabled=False` reproduces exactly today's behavior (no tax
@@ -105,36 +103,6 @@ def load_settings() -> EngineSettings:
 def save_settings(settings: EngineSettings) -> None:
     with _lock:
         write_text_atomic(SETTINGS_PATH, settings.model_dump_json(indent=2))
-
-
-def default_cost_model(settings: EngineSettings) -> CostModel:
-    return CostModel(
-        aum=settings.aum,
-        commission_bps=settings.commission_bps,
-        slippage_bps=settings.slippage_bps,
-        mer_annual=settings.mer_annual,
-        financing_base_rate=settings.risk_free_rate,
-        financing_spread=settings.financing_spread,
-        collateral_haircut=settings.collateral_haircut,
-        short_borrow_bps=settings.short_borrow_bps,
-        margin_mode=settings.margin_mode,
-        reg_t_initial_margin_long=settings.reg_t_initial_margin_long,
-        reg_t_initial_margin_short=settings.reg_t_initial_margin_short,
-        reg_t_maintenance_margin_long=settings.reg_t_maintenance_margin_long,
-        reg_t_maintenance_margin_short=settings.reg_t_maintenance_margin_short,
-        allow_revolver=settings.allow_revolver,
-    )
-
-
-def default_tax_model(settings: EngineSettings) -> TaxModel:
-    return TaxModel(
-        enabled=settings.tax_enabled,
-        short_term_rate=settings.tax_short_term_rate,
-        long_term_rate=settings.tax_long_term_rate,
-        dividend_rate=settings.tax_dividend_rate,
-        wash_sale_enabled=settings.tax_wash_sale_enabled,
-        additional_rate=settings.tax_additional_rate,
-    )
 
 
 def default_execution_config(settings: EngineSettings):

@@ -10,7 +10,7 @@ if it's been running longer than this, even though the underlying daemon thread 
 killed -- Python has no clean way to forcibly stop a running thread. This is a real, meaningful
 improvement over the status quo (a client that would otherwise poll forever with no feedback at
 all if a single strategy call hangs -- e.g. an actual infinite loop inside one `on_rebalance`
-call, which `BacktestEngine.run`'s own `max_execution_seconds` loop-level deadline can't catch
+call, which a strategy/run loop-level deadline inside the request can't catch
 either, since that call never returns control to check it), but it is NOT a hard kill: the
 runaway thread keeps consuming CPU in the background until it finishes on its own or the process
 restarts. Full isolation would need subprocess-based execution with an OS-level kill signal, a

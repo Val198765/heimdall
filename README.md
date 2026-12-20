@@ -12,12 +12,12 @@ a strategy, both **ex ante** (forecasted risk/exposures before the fact) and **e
 ## Status
 
 Functional. Backend engine, data pipeline, and all five frontend sections (Overview,
-Strategy Console, Portfolio Builder, Risk & Optimization, Live Trading) are wired up and
+Strategy Console, Portfolio & Layers, Risk & Optimization, Live Paper) are wired up and
 verified against real Norgate data. Live Trading connects to Interactive Brokers paper
 accounts only — see [Roadmap](#roadmap) for what's still open.
 
 **Ledger-backed accounting engine** (`backend/app/accounting/`) powers the Strategy Console,
-Portfolio Builder and Risk & Optimization pages. Every run always uses whole shares /
+Portfolio & Layers and Risk & Optimization pages. Every run always uses whole shares /
 integer futures contracts, real dividends and splits, end-of-day auction fills
 (spread/slippage/impact), point-in-time index/liquidity filters, ADV participation caps,
 multi-currency cash, FX and futures margin, posted to a double-entry ledger. All knobs
@@ -122,16 +122,16 @@ Details, port map, and caveats (trusted IPs, read-only 2FA) are in
 
 | Section | Route | What it does |
 |---|---|---|
-| Project Home | `/` | Project workspace: create a project with four immutable date boundaries — beginning, two stage gates (Validation start, OOS start) and OOS end — which derive contiguous Train / Validation / OOS windows with no overlaps or gaps, plus brief (index universe, benchmark, notes), and follow the five-step workflow (Research → Strategy → Portfolio & Layers → Risk & Optimization → Live Paper). While **building**, OOS data is hidden and inaccessible everywhere (accounting, research notebooks/explorer); build one or more **alpha** funds plus exactly one **beta** fund, then layer them in Portfolio & Layers. **Freeze** (requires ≥1 linked alpha, exactly 1 linked beta, and a linked layered portfolio) makes the project and its linked notebooks/strategies/portfolios immutable/deploy-only and unlocks the one-time OOS test — which runs only on the saved layered portfolio in Portfolio & Layers. After the one-time OOS result is recorded, **deploy** to IBKR paper. Projects can be deleted with confirmation. Backed by `GET/POST/PUT/DELETE /api/projects`, `POST /api/projects/{id}/freeze` and `POST /api/projects/{id}/deploy` |
+| Project Home | `/` | Project workspace: create a project with four immutable date boundaries — beginning, two stage gates (Validation start, OOS start) and OOS end — deriving contiguous Train / Validation / OOS windows, plus brief (index universe, benchmark, notes) and the five-step workflow. OOS data is hidden in every step until the project is frozen and its one-time OOS test is recorded. Build ≥1 **alpha** fund + exactly one **beta** fund, layer a portfolio, then **freeze** (locks project + linked artifacts forever). Choose one one-time OOS route: fixed-layer Portfolio OOS (optimization ignored) or walk-forward Risk & Optimization OOS if a Validation optimization was recorded; first OOS locks forever. Frozen/deployed projects cannot be deleted. Live deployment is under construction (no UI deploy; live actions blocked for non-deployed projects). Backed by `/api/projects*`. |
 | AI / ML framework | `ml` in Research Lab / Strategy Console | Lightweight NumPy/Pandas research framework: `ml.build_panel(...)` builds leak-free cross-sectional feature panels, `ml.CrossSectionalModel` with `ml.RidgeRegressor` / `ml.LogisticClassifier` fit on Train, evaluate on Validation, and convert scores into long-only or long/short weights. Fitted models can be saved as plain-JSON artifacts via `ml.save_model(...)` in notebooks and loaded read-only via `ml.load_model(...)` in Strategy Console / OOS / live code (feature spec + scaler + coefficients, no pickle; `/api/ml-models` + MCP reads). Example ML strategies (and a Beta core fund) are seeded into the normal Strategy Library and an “ML template” notebook demonstrates the Train → Validation → frozen one-time OOS workflow (build-safe cells load only through Validation end). See [docs/ML_FRAMEWORK.md](docs/ML_FRAMEWORK.md) |
 | Research Lab | `/research` | Norgate symbol/index search, manual data explorer (price chart, stats, recent bars, dividends/splits), point-in-time index inclusions with additions/removals, and a Jupyter-style Python notebook (`pd`/`np`, live `data.bars()`/`data.index_members()`/`plot()`, saved notebooks). With a building project active, data access is capped at Validation end so OOS data stays hidden; frozen projects unlock OOS data |
 | Strategy Console | `/strategies` | Minimal code + universe + dates + fund role (`alpha` / `beta`); runs the ledger-backed whole-share backtest (accounting engine) and saves strategies to the library (rerun to reproduce; no run-history archive). OOS runs are disabled here — OOS is reserved for the frozen layered portfolio; frozen/deployed projects lock strategy editing. Result tabs show summary with full ex-post risk/return statistics and index-benchmark comparison, daily holdings (with explicit operating/restricted/parked/futures-margin/free/total cash definitions and per-subaccount rows), events, full debit/credit ledger and trades, with CSV-zip / Excel / PDF exports in three templates — full 10-page Board Review, 4-page IC Pack and 1-page dense Fact Sheet — each interior page with a clear section goal (executive summary dashboard, performance & risk, returns/calendar heatmaps, risk/exposure, portfolio & holdings, cash/collateral/financing, trading & costs, methodology, risks/governance and disclosures). Execution/cash/leverage/short/roll settings come from Settings. See [docs/WRITING_STRATEGIES.md](docs/WRITING_STRATEGIES.md) |
-| Portfolio & Layers | `/portfolio` | Stage 2: layer the project's alpha funds and single beta fund with allocation dials; blends signals and runs one ledger-backed whole-share portfolio simulation. After the project is frozen, this is the only place the one-time OOS test can run (on the saved layered portfolio); frozen/deployed portfolios are locked |
-| Risk & Optimization | `/risk` | Optimize sleeve allocations from ledger-backed sleeve returns to a target tracking error (single objective), then re-simulate the blend. Train/Validation only while building; locked once the project is frozen/deployed |
+| Portfolio & Layers | `/portfolio` | Stage 2: layer the project's alpha funds and single beta fund with allocation dials; blends signals and runs one ledger-backed whole-share portfolio simulation. After freeze, it can run the one-time fixed-layer OOS test (risk optimization ignored/skipped) on the saved layered portfolio; frozen/deployed artifacts are locked forever. |
+| Risk & Optimization | `/risk` | Walk-forward dynamic sleeve allocation: at each monthly (or configured) rebalance, ex-ante weights are re-estimated from prior ex-post sleeve returns only (no lookahead), constrained to the target ex-ante tracking error vs the common index benchmark, applied at T+1 close, then the blend is re-simulated. Reports full weight history (chart/table), sleeve IC/breadth/IR/active-risk diagnostics and realized ex-post TE. Validation optimization records metadata enabling the one-time OOS Optimization after freeze; fixed-layer Portfolio OOS skips optimization. Live deployment is under construction. |
 | Live Trading | `/live` | Connect to an IBKR **paper** account, see current holdings vs. target weights, and preview/submit holdings-aware rebalancing orders (frozen/deployed projects are deploy-only here). Target weights come from the same unified accounting signal path as backtests (Settings/per-strategy overrides, point-in-time membership, short weights, continuous-futures resolution with roll offset), with Norgate/IBKR symbol normalization (`.ca`, share classes, dated futures) and futures contract multipliers; equities use MOC, futures/FX use MKT |
 | Settings | `/settings` | The single place for all defaults: base currency/AUM/rebalance, cash floor & leverage, execution/filters, cash/FX/financing, shorting (collateral ratio, borrow bps), cash-parking sweep, futures roll offset/days, delisting handling, NDU status/start |
 | Accounting / Ledger | `/api/accounting` | Ledger-backed backtest (`POST /accounting/backtest/run`), Norgate capability probe (`GET /accounting/capabilities`), persisted books/trial balance. See [docs/ACCOUNTING.md](docs/ACCOUNTING.md) |
-| MCP (agent API) | `python -m app.mcp` | Model Context Protocol server for local AI assistants: list projects/strategies/portfolios/saved ML model artifacts, check data coverage, run accounting backtests (optional `project_id` + `split_stage` with the same OOS lock), optimize, pull tear sheets — read-only by default (stdio); write tools (save/update/delete strategies with `layer_type` alpha/beta, project create/update/freeze/deploy/delete, update settings) opt-in behind `HEIMDALL_MCP_ENABLE_WRITE_TOOLS` with an append-only audit log. See [docs/MCP.md](docs/MCP.md) |
+| MCP (agent API) | `python -m app.mcp` | Model Context Protocol server for local AI assistants: list projects/strategies/portfolios/saved ML model artifacts, check data coverage/settings/universe/symbol catalog, run authoritative ledger-backed accounting backtests (optional `project_id` + `split_stage` with OOS lock) and read/export results — read-only by default (stdio); write tools (save/update/delete strategies with `layer_type` alpha/beta, project create/update/freeze/deploy/delete, update settings) opt-in behind `HEIMDALL_MCP_ENABLE_WRITE_TOOLS` with an append-only audit log. See [docs/MCP.md](docs/MCP.md) |
 
 ## Cost & financing model
 
@@ -161,7 +161,7 @@ Builder, or Risk & Optimization via the "Index universe" toggle.
 ## Strategy Library
 
 Save a strategy once in the Strategy Console (name, code, and either fixed symbols or a
-dynamic universe), then pick any number of saved strategies as sleeves in Portfolio Builder
+dynamic universe), then pick any number of saved strategies as sleeves in Portfolio & Layers
 or Risk & Optimization — no more re-pasting code per sleeve. Backed by
 `GET/POST/PUT/DELETE /api/strategy-library`.
 
@@ -192,20 +192,16 @@ backend/
   app/
     accounting/ # Multi-currency double-entry ledger, SQLite store, execution model (auction
                 #   fills, filters, ADV caps), futures/FX/cash-parking simulator, live run service
-    data/       # NorgateLiveSource (in-memory per-run fetch, no cache); legacy DataFeed adapters
-    engine/     # Strategy protocol, BacktestEngine (N -> N+1 timing + cost/NAV walk),
-                #   strategy code runner, sleeves.py (multi-sleeve blending)
+    data/       # NorgateLiveSource (in-memory per-run fetch, no cache) + live NDU control
+    engine/     # Strategy protocol/snapshot, strategy code runner, exposure/rebalance helpers
     analytics/  # ex_post.py (realized metrics), ex_ante.py (Ledoit-Wolf shrinkage covariance +
-                #   forecasted TE/VaR/CVaR), optimizer.py (mean-variance, risk-budgeted,
-                #   Michaud resampling), fundamental_law.py, attribution.py (Brinson-Fachler),
-                #   crowding.py, liquidity.py, stress_testing.py, treynor_black.py,
-                #   costs.py (CostModel: commission/slippage/MER/financing/collateral)
+                #   forecasted TE/VaR/CVaR), optimizer.py (target-TE/mean-variance solvers),
+                #   fundamental_law.py (IC/breadth/IR diagnostics)
     live/       # IBKR paper-trading execution adapter (ibkr_client.py wraps ib_async),
                 #   holdings-aware rebalancing, client-id pooling
-    reporting/  # Tear-sheet export (PDF via reportlab/matplotlib, Excel via openpyxl)
-    api/        # FastAPI routes — one module per resource, schemas.py for shared response shapes
-    core/       # Settings persistence, strategy/portfolio library persistence, blotter store,
-                #   app config
+    api/        # FastAPI routes — one module per resource; common_schemas.py shared shapes
+    core/       # Settings persistence, project/strategy/portfolio library persistence,
+                #   blotter/nav/pending stores, jobs, config
   scripts/      # Norgate smoke tests / capability probe (no cache sync in active use)
   tests/        # pytest suite (synthetic data, no live Norgate connection required)
 frontend/
@@ -233,9 +229,9 @@ market-data database is created.
   dividends come from the entitlement-date `Dividend` column; point-in-time membership is an
   in-memory `date -> set[symbol]` map.
 - **No local market-data store:** the old Parquet/DuckDB cache, manifest and auto-sync loop are
-  no longer used by the application. Even the legacy DataFeed routes now use
-  `app/data/norgate_live_feed.py` (live NDU fetches with bounded in-process memory only). Only
-  our own application data (saved strategies/portfolios/settings/notebooks/ledger) is persisted.
+  no longer used by the application. Live helpers use in-memory NDU fetches only
+  (`app/data/norgate_live_source.py` / `norgate_live_feed.py`). Only our own application data
+  (saved strategies/portfolios/settings/notebooks/ledger) is persisted.
 - **Probe entitlement:** `backend/scripts/probe_norgate_capabilities.py` prints which Norgate
   databases/watchlists/futures sessions the current subscription/trial exposes.
 - **Auto-start NDU:** if NDU is down, Heimdall launches it on startup (native Windows/WSL:
@@ -266,8 +262,7 @@ For hands-on help see [docs/USER_GUIDE.md](docs/USER_GUIDE.md), [docs/AGENT_GUID
 See [docs/PLAN.md](docs/PLAN.md) for the **living status, startup checklist and current work
 queue** (updated every session), [docs/ROADMAP.md](docs/ROADMAP.md) for the full history of
 what's shipped, and [docs/ENGINE_ISSUES.md](docs/ENGINE_ISSUES.md) /
-[docs/FUTURE_IDEAS.md](docs/FUTURE_IDEAS.md) for deeper issue/idea notes. The MCP server ships with read/write/live-gating phases and the legacy audit/performance work
-is documented in [docs/ROADMAP.md](docs/ROADMAP.md). Current priorities are a hard-sandboxed
+[docs/FUTURE_IDEAS.md](docs/FUTURE_IDEAS.md) for deeper issue/idea notes. The MCP server ships with read/write/live-gating phases; historical work is documented in [docs/ROADMAP.md](docs/ROADMAP.md). Current priorities are a hard-sandboxed
 strategy execution worker, broker-vs-ledger trade reconciliation, and further accounting
 realism (fuller corporate actions). Local market data caching has been removed from the
 application.

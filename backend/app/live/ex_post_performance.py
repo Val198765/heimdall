@@ -15,7 +15,7 @@ import pandas as pd
 from pydantic import BaseModel
 
 from app.analytics.ex_post import compute_metrics
-from app.api.schemas import Metrics
+from app.api.common_schemas import Metrics
 from app.core.nav_history_store import NavSnapshot
 from app.data.feed import DataFeed
 

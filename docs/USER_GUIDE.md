@@ -222,7 +222,7 @@ examples.
 A **project** is the durable thread linking one research notebook → strategies → layered
 portfolio → risk/optimization → paper trading. The left sidebar always shows the active project
 selector (`+ New project` opens the creation dialog), then the five workflow steps, and the
-System links (Assistant if enabled, Settings, Guides).
+System links (Assistant if enabled, Guides, Functions & Examples, API & Examples, Settings).
 
 The five steps:
 
@@ -268,7 +268,7 @@ no gaps:
 
 - **Train**: Beginning → day before Gate 1 — fit models and research features/ideas.
 - **Validation**: Gate 1 → day before Gate 2 — compare variants and tune hyperparameters.
-- **OOS test (one-time)**: Gate 2 → End of OOS — hidden until the project is frozen.
+- **OOS test (one-time)**: Gate 2 → End of OOS — hidden in every step until the project is frozen and its one-time OOS test is recorded.
 
 The dialog previews the derived windows live and rejects invalid ordering inline (dates must be
 strictly increasing: Beginning < Gate 1 < Gate 2 < End of OOS). The backend enforces the same
@@ -483,8 +483,9 @@ A Jupyter-style Python notebook:
 What code cells can use:
 
 - `pd` (pandas), `np` (numpy), restricted builtins (no file/import/process access).
-- `data.bars(symbol, start=, end=, adjusted=True)` → date-indexed DataFrame with raw OHLC,
-  `adj_close`, `volume`, `dividend`, `split_factor`.
+- `data.bars(symbol, start=, end=, adjusted=...)` → date-indexed DataFrame with raw OHLC,
+  `adj_close`, `volume`, `dividend`, `split_factor`; with `adjusted=True` the OHLC columns are
+  swapped to CAPITAL-adjusted series while `close_raw` keeps raw close.
 - `data.search(q)`, `data.instrument(symbol)`, `data.indices()`,
   `data.index_members(index, as_of=...)`, `data.index_details(...)`.
 - `plot(series, title=...)` for charts; the last expression / `result` renders as a table,
@@ -696,10 +697,13 @@ then re-simulates the optimized blend through the same accounting engine.
 
 ## 10. Live Paper (`/live`)
 
-The **Live Paper** page (titled "Live Trading (Paper)") reconciles against your real IBKR **paper**
-account and previews/submits holdings-aware rebalancing orders. Target weights are computed fresh
-from the selected saved portfolio's code through the same unified accounting signal path as
-backtests (Settings/per-strategy overrides, point-in-time membership, short weights,
+The **Live Paper** page (titled "Live Trading (Paper)") reconciles against your IBKR **paper**
+account and previews holdings-aware rebalancing orders. **Live deployment is under construction
+and pinned:** preview/rebalance/confirm and live risk are blocked for any portfolio linked to a
+project that is not `deployed` (including `building`/`frozen` projects), and the UI shows
+disabled not-allowed controls and an under-construction notice. Target weights are computed
+fresh from the selected saved portfolio's code through the same unified accounting signal path
+as backtests (Settings/per-strategy overrides, point-in-time membership, short weights,
 continuous-futures alias resolution), with Norgate/IBKR symbol normalization and futures
 multipliers. Equities use **MOC** orders; futures/FX use **MKT**.
 
@@ -882,11 +886,14 @@ For full tool/resource/prompt catalogs, connection recipes and agent safety rule
 
 ## 13b. Functions & Examples guide
 
-The in-app **System → Functions & Examples** page (`/guides/examples`) and
-[docs/FUNCTIONS_EXAMPLES.md](FUNCTIONS_EXAMPLES.md) give a searchable reference of the Research
-Lab `DataAPI`, notebook/ML helpers, Strategy Console snapshot contract, optimizer operations,
-best practices for fast bounded code, and verified worked examples for equities, futures, ML
-and rebalancing. The main `/guides` page links directly to it.
+The in-app guides are split into three focused pages: **Guides — Overview** (`/guides`),
+**Functions & Examples** (`/guides/examples`), and **API & Examples** (`/guides/api`). The
+Functions & Examples page and [docs/FUNCTIONS_EXAMPLES.md](FUNCTIONS_EXAMPLES.md) give a
+searchable reference of the Research Lab `DataAPI`, notebook/ML helpers, Strategy Console
+snapshot contract, accounting optimization operations, best practices for fast bounded code,
+and worked examples for equities, futures, ML and rebalancing. The API page documents the
+active REST/MCP surface with request/response examples, job flows, error semantics and an
+end-to-end project workflow.
 ---
 
 ## 14. Troubleshooting & FAQ

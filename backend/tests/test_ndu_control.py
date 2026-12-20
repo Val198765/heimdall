@@ -103,9 +103,3 @@ def test_data_status_ndu_endpoints(client: TestClient, monkeypatch):
     assert resp.status_code == 200
     assert resp.json()["ok"] is True
     assert resp.json()["mode"] == "direct"
-
-
-def test_legacy_cache_autosync_defaults_off():
-    from app.core.config import Settings
-
-    assert Settings().auto_sync_enabled is False

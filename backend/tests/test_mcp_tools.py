@@ -9,7 +9,6 @@ monkeypatching conftest applies to API routes works here. We drive tools directl
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 
 import pytest
@@ -49,11 +48,9 @@ def test_registers_read_tools_only(mcp: FastMCP):
         "list_ml_models", "get_ml_model",
         "get_settings",
         "get_data_coverage", "list_universes", "search_symbols",
-        "run_backtest", "get_backtest_result",
-        "run_portfolio_backtest", "run_saved_portfolio_backtest",
-        "get_portfolio_backtest_result",
-        "optimize_portfolio", "get_optimize_result",
-        "run_strategy", "get_tear_sheet",
+        "run_accounting_backtest", "get_latest_accounting_run",
+        "get_accounting_holdings", "get_accounting_ledger",
+        "get_accounting_events", "export_accounting_fact_sheet",
     }
     assert expected <= names
     # No write/live tools by default (gated behind HEIMDALL_MCP_ENABLE_WRITE_TOOLS /
@@ -143,142 +140,6 @@ def test_search_symbols_prefix_filter(mcp: FastMCP, monkeypatch):
     monkeypatch.setattr(tools_read.symbols_api, "get_research_service", lambda: FakeResearch())
     result = _call(mcp, "search_symbols", {"q": "A", "limit": 10})
     assert result["symbols"] == ["AAPL", "AMD"]
-
-
-def test_run_strategy_returns_weights(client):
-    """The MCP server is built from the API modules' `default_feed` -- the `client` fixture
-    monkeypatches exactly those names, so a real strategy run is hermetic."""
-    mcp = build_mcp()
-    body = _call(mcp, "run_strategy", {
-        "code": EQUAL_WEIGHT_CODE,
-        "symbols": ["AAA", "BBB"],
-        "start": "2024-01-01",
-        "end": "2024-02-15",
-    })
-    assert body["ok"] is True
-    assert body["results"], "expected at least one rebalance day"
-    first = body["results"][0]["weights"]
-    assert set(first) == {"AAA", "BBB"}
-    assert abs(first["AAA"] - 0.5) < 1e-9
-
-
-def test_run_backtest_job_flow(client):
-    mcp = build_mcp()
-    started = _call(mcp, "run_backtest", {
-        "code": EQUAL_WEIGHT_CODE,
-        "symbols": ["AAA", "BBB"],
-        "benchmark_symbol": "SPY",
-        "start": "2024-01-01",
-        "end": "2024-02-15",
-    })
-    assert started["status"] == "running"
-    assert started["job_id"]
-
-    # Poll to completion.
-    body = None
-    for _ in range(200):
-        body = _call(mcp, "get_backtest_result", {"job_id": started["job_id"]})
-        if body["status"] in ("done", "error"):
-            break
-        asyncio.run(asyncio.sleep(0.02))
-
-    assert body["status"] == "done", body.get("error")
-    result = body["result"]
-    assert result["ok"] is True
-    assert result["net_metrics"] is not None
-    assert result["net_metrics"]["sharpe"] is not None
-
-
-def test_second_compute_job_is_refused_while_one_is_running(client, monkeypatch):
-    # Hold the compute slot by faking an in-flight job (the real one completes too fast to
-    # overlap deterministically).
-    monkeypatch.setattr(tools_read, "_active_compute_job_id", "fake-running-job")
-    mcp = build_mcp()
-    try:
-        result = _call(mcp, "run_backtest", {
-            "code": EQUAL_WEIGHT_CODE,
-            "symbols": ["AAA", "BBB"],
-            "benchmark_symbol": "SPY",
-            "start": "2024-01-01",
-            "end": "2024-02-15",
-        })
-        assert "already running" in result.get("error", "")
-    finally:
-        monkeypatch.setattr(tools_read, "_active_compute_job_id", None)
-
-
-def test_get_tear_sheet_returns_base64_pdf(client):
-    mcp = build_mcp()
-    body = _call(mcp, "get_tear_sheet", {
-        "format": "pdf",
-        "code": EQUAL_WEIGHT_CODE,
-        "symbols": ["AAA", "BBB"],
-        "benchmark_symbol": "SPY",
-        "start": "2024-01-01",
-        "end": "2024-02-15",
-    })
-    assert "error" not in body, body.get("error")
-    assert body["media_type"] == "application/pdf"
-    pdf_bytes = base64.b64decode(body["base64"])
-    assert pdf_bytes[:5] == b"%PDF-"
-    assert b"/Type /Page" in pdf_bytes
-
-
-def test_run_saved_portfolio_backtest_runs_the_saved_sleeves(client, tmp_path, monkeypatch):
-    """A saved portfolio's sleeves (not inline dicts) drive the backtest -- the MCP server
-    loads it from the portfolio store and runs it as a job."""
-    saved = {
-        "id": "p-blend",
-        "name": "FakeFeed Blend",
-        "benchmark_symbol": "SPY",
-        "compare_benchmark_symbols": [],
-        "sleeves": [
-            {"name": "A", "code": EQUAL_WEIGHT_CODE, "symbols": ["AAA", "BBB"],
-             "universe_index": None, "weight": 0.6,
-             "enforce_membership_eligibility": False, "layer_type": "alpha"},
-            {"name": "B", "code": "def on_rebalance(s): return {'AAA': 1.0}",
-             "symbols": ["AAA"], "universe_index": None, "weight": 0.4,
-             "enforce_membership_eligibility": False, "layer_type": "alpha"},
-        ],
-    }
-    monkeypatch.setattr(tools_read.portfolio_store, "PORTFOLIOS_PATH", tmp_path / "portfolios.json")
-    (tmp_path / "portfolios.json").write_text(
-        tools_read.portfolio_store.json.dumps([saved], indent=2)
-    )
-
-    mcp = build_mcp()
-    started = _call(mcp, "run_saved_portfolio_backtest", {
-        "portfolio_id": "p-blend",
-        "start": "2024-01-01",
-        "end": "2024-02-15",
-    })
-    assert started["status"] == "running", started
-    assert started["job_id"]
-
-    body = None
-    for _ in range(200):
-        body = _call(mcp, "get_portfolio_backtest_result", {"job_id": started["job_id"]})
-        if body["status"] in ("done", "error"):
-            break
-        asyncio.run(asyncio.sleep(0.02))
-
-    assert body["status"] == "done", body.get("error")
-    result = body["result"]
-    assert result["ok"] is True
-    assert result["net_metrics"] is not None
-    # Two sleeves blended at 0.6/0.4 -- capital allocation leverage should reflect both.
-    assert result["capital_allocation_leverage"] is not None
-
-
-def test_run_saved_portfolio_backtest_rejects_unknown_id(mcp: FastMCP, tmp_path, monkeypatch):
-    monkeypatch.setattr(tools_read.portfolio_store, "PORTFOLIOS_PATH", tmp_path / "portfolios.json")
-    (tmp_path / "portfolios.json").write_text("[]")
-    result = _call(mcp, "run_saved_portfolio_backtest", {
-        "portfolio_id": "does-not-exist",
-        "start": "2024-01-01",
-        "end": "2024-02-15",
-    })
-    assert "error" in result
 
 
 # ---------------------------------------------------------------------------

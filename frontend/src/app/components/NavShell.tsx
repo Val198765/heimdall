@@ -264,6 +264,13 @@ export function NavShell({ children }: { children: React.ReactNode }) {
               Functions &amp; Examples
             </Link>
             <Link
+              href="/guides/api"
+              className="block px-3 py-1.5 text-[12.5px] transition-colors"
+              style={navLinkStyle(pathname === "/guides/api")}
+            >
+              API &amp; Examples
+            </Link>
+            <Link
               href="/settings"
               className="block px-3 py-1.5 text-[12.5px] transition-colors"
               style={navLinkStyle(pathname === "/settings")}

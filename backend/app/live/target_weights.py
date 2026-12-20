@@ -42,7 +42,7 @@ class _DataFeedAccountingSource:
 
     Production always uses the live `NorgateLiveSource`; this keeps existing API-layer tests
     hermetic (in-memory synthetic bars, no Norgate) without duplicating the target-weight
-    logic in a second legacy implementation.
+    logic in a second implementation.
     """
 
     def __init__(self, feed: DataFeed):

@@ -35,18 +35,16 @@ MCP_SERVER_NAME = "heimdall"
 
 def build_mcp() -> FastMCP:
     instructions = (
-        "Heimdall quant portfolio terminal -- access to its local data cache, "
-        "saved strategies/portfolios, project workspaces, saved ML model artifacts, backtests, "
-        "optimizations, reports, and live reads. Projects carry immutable Train/Validation/OOS "
+        "Heimdall quant portfolio terminal -- access to saved strategies/portfolios, project "
+        "workspaces, saved ML model artifacts, accounting backtests, reports, and live reads. "
+        "Projects carry immutable Train/Validation/OOS "
         "splits and a lifecycle "
         "(building -> frozen -> deployed): OOS data is locked until freeze, OOS is evaluated "
         "once on the layered portfolio, and deployment unlocks after OOS. "
-        "Use run_backtest/run_portfolio_backtest/optimize_portfolio to start heavy compute "
-        "and poll with the matching *_result tool. Use run_accounting_backtest for the "
-        "authoritative ledger-backed backtest (optionally project_id + split_stage), then read "
-        "the latest run with get_latest_accounting_run/get_accounting_holdings/"
-        "get_accounting_ledger/get_accounting_events/export_accounting_fact_sheet. Reports come "
-        "back base64-encoded."
+        "Use run_accounting_backtest for the authoritative ledger-backed backtest (optionally "
+        "project_id + split_stage), then read the latest run with get_latest_accounting_run/"
+        "get_accounting_holdings/get_accounting_ledger/get_accounting_events/"
+        "export_accounting_fact_sheet. Reports come back base64-encoded."
     )
     if settings.mcp_enable_write_tools:
         instructions += (

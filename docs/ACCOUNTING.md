@@ -1,8 +1,7 @@
 # Accounting Engine & Norgate Data Access
 
 This document covers the ledger-backed accounting engine (`backend/app/accounting/`) and how it
-uses Norgate Data. It is the authoritative realistic backtest path; the legacy vectorised
-engine in `app/engine/` remains as a fast research mode and is explicitly approximate.
+uses Norgate Data. It is the only backtest path in the product.
 
 ## Language / performance stance
 
@@ -30,7 +29,7 @@ exposing a local HTTP API on `localhost:38889/api/v1/`.
   service, so concurrency is cheap; the result is discarded at the end of the run.
 - **No local market-data store**: `app/data/norgate_live_source.py` and
   `app/data/norgate_live_feed.py` never write prices/membership/metadata to disk. There is no
-  Parquet/DuckDB cache or auto-sync in the application; the old cache data was removed.
+  Parquet/DuckDB cache or auto-sync loop in the active application; the old cache data was removed.
 - **Raw vs adjusted prices**: `price_timeseries` accepts `StockPriceAdjustmentType.NONE`
   (raw/unadjusted), `CAPITAL` (splits/capital reconstructions only), `CAPITALSPECIAL`, and
   `TOTALRETURN`. Raw columns include Open/High/Low/Close/Volume/Turnover, plus `Unadjusted

@@ -62,18 +62,11 @@ def on_rebalance(snapshot):
     assert target.prices["AAA"] > 0 and target.prices["BBB"] == 100.0
 
 
-def test_compute_live_target_weights_uses_accounting_signal_path_not_legacy_engine(
-    fake_feed: FakeFeed, monkeypatch
-):
-    """Live targets must share the unified accounting-engine signal path (same data,
-    point-in-time membership, overrides) -- not the legacy vectorised engine/sleeve path."""
-    import app.engine.sleeves as legacy_sleeves
+def test_compute_live_target_weights_uses_accounting_signal_path(fake_feed: FakeFeed):
+    """Live targets use the unified accounting-engine signal path (same data, point-in-time
+    membership, overrides) -- verified via the engine diagnostic and weights."""
     from datetime import date
 
-    def _fail(*args, **kwargs):
-        raise AssertionError("legacy compute_sleeve_returns must not be used for live targets")
-
-    monkeypatch.setattr(legacy_sleeves, "compute_sleeve_returns", _fail)
     portfolio = SavedPortfolio(
         name="Test Blend",
         benchmark_symbol="SPY",
@@ -82,8 +75,11 @@ def test_compute_live_target_weights_uses_accounting_signal_path_not_legacy_engi
             SavedPortfolioSleeve(name="b", code=EQUAL_WEIGHT_CODE, symbols=["AAA", "BBB"], weight=0.5),
         ],
     )
-    weights = compute_live_target_weights(portfolio, fake_feed, as_of=date(2024, 3, 1))
-    assert weights["AAA"] == weights["BBB"] > 0
+    target = target_weights_mod.compute_live_target_portfolio(
+        portfolio, fake_feed, as_of=date(2024, 3, 1)
+    )
+    assert target.diagnostics["engine"] == "accounting"
+    assert target.target_weights["AAA"] == target.target_weights["BBB"] > 0
 
 
 def test_compute_live_target_weights_supports_index_universe(fake_feed: FakeFeed):

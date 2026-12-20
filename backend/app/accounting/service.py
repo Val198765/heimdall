@@ -57,7 +57,7 @@ from app.data.norgate_live_source import (
     norgate_rate_series_to_decimal,
     strategy_signal_bars,
 )
-from app.engine.backtest import _rebalance_signal_days
+from app.engine.rebalance import _rebalance_signal_days
 from app.engine.exposure import scale_target_weights
 from app.engine.runner import compile_on_rebalance, run_strategy_code
 

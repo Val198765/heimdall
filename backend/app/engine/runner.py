@@ -29,7 +29,7 @@ from app.engine.strategy import (
     precompute_members_by_day,
     precompute_slice_positions,
 )
-from app.research.ml_framework import SAFE_ML_API
+from app.research.ml_framework import STRATEGY_ML_API
 
 
 @dataclass
@@ -168,7 +168,7 @@ def compile_on_rebalance(
         "__builtins__": _SAFE_BUILTINS,
         "pd": pd,
         "np": np,
-        "ml": SAFE_ML_API,
+        "ml": STRATEGY_ML_API,
     }
     try:
         exec(compile(code, "<strategy>", "exec"), namespace)

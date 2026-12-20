@@ -109,6 +109,21 @@ immutable).
 
 ---
 
+## `GET /ml-models` / `GET /ml-models/{id_or_name}` / `DELETE /ml-models/{id_or_name}`
+
+Read/delete API for saved ML model artifacts (`backend/data/ml_models.json`; plain-JSON feature
+spec, scaler statistics, coefficients and hyperparameters — no pickles or executable code).
+Artifacts are created by `ml.save_model(name, model, ...)` in Research Lab notebooks and loaded
+read-only by `ml.load_model(name_or_id)` in notebooks / Strategy Console / OOS / live code.
+
+- `GET /ml-models` — summaries: `{id, name, description, model_type, label_column,
+  feature_columns, n_features, metrics, created_at, updated_at}`.
+- `GET /ml-models/{id_or_name}` — full record including the `artifact` state.
+- `DELETE /ml-models/{id_or_name}` — remove one artifact; 404 if missing, otherwise
+  `{"ok": true}`.
+
+---
+
 ## `GET /projects` / `POST /projects` / `GET /projects/{id}` / `PUT /projects/{id}` / `DELETE /projects/{id}`
 
 CRUD for the project workspace — the durable thread linking one research notebook through

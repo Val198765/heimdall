@@ -11,6 +11,7 @@ from app.api.agent import router as agent_router
 from app.api.data_coverage import router as data_coverage_router
 from app.api.data_status import router as data_status_router
 from app.api.live import router as live_router
+from app.api.ml_models import router as ml_models_router
 from app.api.portfolio import router as portfolio_router
 from app.api.portfolio_library import router as portfolio_library_router
 from app.api.projects import router as projects_router
@@ -84,6 +85,7 @@ app.include_router(research_router, prefix="/api")
 app.include_router(portfolio_router, prefix="/api")
 app.include_router(portfolio_library_router, prefix="/api")
 app.include_router(projects_router, prefix="/api")
+app.include_router(ml_models_router, prefix="/api")
 app.include_router(risk_router, prefix="/api")
 app.include_router(strategy_library_router, prefix="/api")
 app.include_router(universes_router, prefix="/api")

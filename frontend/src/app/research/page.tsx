@@ -135,7 +135,9 @@ function buildMlNotebook(project: { universe_index?: string | null; splits?: { t
           + "compare variants on Validation, and run the OOS evaluation only once after freezing the approach.\n\n"
           + `Current window: Train ${splits.train.start}..${splits.train.end} · Validation ${splits.validation.start}..${splits.validation.end} · OOS ${splits.oos.start}..${splits.oos.end}.\n\n`
           + "`ml` helpers: `ml.build_panel(...)`, `ml.CrossSectionalModel(...)`, `ml.RidgeRegressor(...)`, "
-          + "`ml.LogisticClassifier(...)`, `ml.weights_from_scores(...)`. The same `ml` helper is available inside Strategy Console code.",
+          + "`ml.LogisticClassifier(...)`, `ml.weights_from_scores(...)`. Fitted models can be saved as plain-JSON "
+          + "artifacts with `ml.save_model(name, model, metrics=val_metrics)` and loaded read-only in Strategy "
+          + "Console / OOS with `ml.load_model(name_or_id)` (the strategy sandbox has no save_model).",
       },
       {
         id: newId(),

@@ -36,8 +36,9 @@ MCP_SERVER_NAME = "heimdall"
 def build_mcp() -> FastMCP:
     instructions = (
         "Heimdall quant portfolio terminal -- access to its local data cache, "
-        "saved strategies/portfolios, project workspaces, backtests, optimizations, reports, "
-        "and live reads. Projects carry immutable Train/Validation/OOS splits and a lifecycle "
+        "saved strategies/portfolios, project workspaces, saved ML model artifacts, backtests, "
+        "optimizations, reports, and live reads. Projects carry immutable Train/Validation/OOS "
+        "splits and a lifecycle "
         "(building -> frozen -> deployed): OOS data is locked until freeze, OOS is evaluated "
         "once on the layered portfolio, and deployment unlocks after OOS. "
         "Use run_backtest/run_portfolio_backtest/optimize_portfolio to start heavy compute "
@@ -91,6 +92,9 @@ def _register_resources(mcp) -> None:
     )
     mcp.resource("heimdall://projects", name="Project workspaces")(
         tools_read.list_projects
+    )
+    mcp.resource("heimdall://ml-models", name="Saved ML models")(
+        tools_read.list_ml_models
     )
     mcp.resource("heimdall://settings", name="Engine settings")(tools_read.get_settings)
     mcp.resource("heimdall://data-coverage", name="Cached data coverage")(

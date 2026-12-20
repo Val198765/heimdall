@@ -11,8 +11,9 @@ pattern and the same single-operator trust model.
 
 - **Phase 1 (read-only) — implemented.** Includes project workspace reads
   (`list_projects` / `get_project`, with lifecycle status, locked Train/Validation/OOS
-  splits, linked artifacts and OOS/deployment state) plus the accounting tools, 4 resources
-  (`heimdall://projects` included) and 1 prompt.
+  splits, linked artifacts and OOS/deployment state), saved ML model artifact reads
+  (`list_ml_models` / `get_ml_model`), plus the accounting tools, 5 resources
+  (`heimdall://projects`, `heimdall://ml-models` included) and 1 prompt.
 - **Phase 2 (write tools) — implemented.** `save_strategy` / `update_strategy` /
   `delete_strategy` (with `layer_type: alpha | beta`), project lifecycle writes
   (`create_project` / `update_project` / `freeze_project` / `deploy_project` /
@@ -109,6 +110,7 @@ With no token set, only stdio is available. The token lives in `backend/.env` on
 | `list_strategies` / `get_strategy` | Saved strategy library (name, code, universe source, `layer_type` alpha/beta) |
 | `list_portfolios` / `get_portfolio` | Saved portfolio library (sleeves, weights, layer types, benchmark), or one by id |
 | `list_projects` / `get_project` | Project workspaces: immutable splits, status (`building`/`frozen`/`deployed`), linked artifacts, OOS evaluation and deployment metadata |
+| `list_ml_models` / `get_ml_model` | Saved ML model artifact summaries, or one full artifact by id/name (JSON feature spec + scaler + coefficients, no pickle); created via `ml.save_model` in Research Lab notebooks |
 | `get_settings` | Current global engine settings (cost model defaults, margin mode) |
 | `get_data_coverage` | What price/membership/classification data is cached + date range |
 | `list_universes` | Known index universes, cached or not |
@@ -136,8 +138,9 @@ To backtest a portfolio you've saved in the UI: `list_portfolios` to find its id
 `get_portfolio_backtest_result` — the sleeves come from the saved portfolio (its own benchmark
 is used unless you override `benchmark_symbol`).
 
-**Resources:** `heimdall://strategies`, `heimdall://projects`, `heimdall://settings`,
-`heimdall://data-coverage` (subscribe instead of poll for the same data the tools read).
+**Resources:** `heimdall://strategies`, `heimdall://projects`, `heimdall://ml-models`,
+`heimdall://settings`, `heimdall://data-coverage` (subscribe instead of poll for the same data
+the tools read).
 
 **Prompt:** `summarize-strategy` — ask the model to explain a strategy's code before it runs.
 

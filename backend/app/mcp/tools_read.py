@@ -36,7 +36,7 @@ from app.mcp._broker_thread import run_broker_call
 from app.api.portfolio import BlendRequest
 from app.api.risk import OptimizeRequest
 from app.api.strategies import RunStrategyRequest
-from app.core import portfolio_store, project_store, settings_store, strategy_store
+from app.core import ml_model_store, portfolio_store, project_store, settings_store, strategy_store
 from app.core.jobs import create_job, get_job, run_in_background
 from app.core.safe_errors import safe_error_message
 from app.reporting.tear_sheet import render_excel, render_pdf
@@ -93,6 +93,21 @@ def get_project(project_id: str) -> dict:
     if project is None:
         return {"error": f"Project {project_id!r} not found."}
     return _dump(project)
+
+
+def list_ml_models() -> dict:
+    """Every saved ML model artifact summary (id, name, model type, feature spec, metrics),
+    as `{"models": [...]}`; raw coefficient arrays are omitted from the list view."""
+    return {"models": [record.summary() for record in ml_model_store.list_ml_models()]}
+
+
+def get_ml_model(identifier: str) -> dict:
+    """One saved ML model artifact by id or name (including serialized state);
+    `{"error": ...}` if not found."""
+    record = ml_model_store.get_ml_model(identifier)
+    if record is None:
+        return {"error": f"ML model artifact {identifier!r} not found."}
+    return _dump(record)
 
 
 def run_saved_portfolio_backtest(
@@ -747,6 +762,8 @@ READ_TOOLS: dict[str, Any] = {
     "get_portfolio": get_portfolio,
     "list_projects": list_projects,
     "get_project": get_project,
+    "list_ml_models": list_ml_models,
+    "get_ml_model": get_ml_model,
     "get_settings": get_settings,
     "get_data_coverage": get_data_coverage,
     "list_universes": list_universes,

@@ -108,6 +108,111 @@ def test_cross_sectional_ridge_and_logistic_fit_predict_evaluate_and_respect_spl
     assert float(probs.min()) >= 0.0 and float(probs.max()) <= 1.0
 
 
+def test_ml_model_artifacts_persist_json_load_read_only_and_work_in_strategy_namespace(tmp_path, monkeypatch):
+    from app.core import ml_model_store
+    from app.engine.runner import compile_on_rebalance
+
+    monkeypatch.setattr(ml_model_store, "ML_MODELS_PATH", tmp_path / "ml_models.json")
+    assert hasattr(ml.SAFE_ML_API, "save_model") and hasattr(ml.SAFE_ML_API, "load_model")
+    assert hasattr(ml.STRATEGY_ML_API, "load_model")
+    assert not hasattr(ml.STRATEGY_ML_API, "save_model")
+
+    bars = _synthetic_bars(n_days=220, n_symbols=8)
+    panel = ml.build_panel(bars, feature_windows=(5, 21, 63), label_horizon=21)
+    unique_dates = sorted(set(panel.index.get_level_values("date")))
+    train_end = unique_dates[100]
+    val_start, val_end = unique_dates[110], unique_dates[160]
+
+    model = ml.CrossSectionalModel(ml.RidgeRegressor(alpha=15.0))
+    model.fit(panel, train_start=unique_dates[0], train_end=train_end)
+    val_metrics = model.evaluate(panel, start=val_start, end=val_end)
+
+    summary = ml.save_model(
+        "test_ridge",
+        model,
+        description="Roundtrip test model",
+        metrics=val_metrics,
+    )
+    assert summary["id"] and summary["name"] == "test_ridge"
+    assert summary["model_type"] == "ridge"
+    assert summary["label_column"] == "forward_return"
+    assert summary["feature_columns"] == model.feature_columns_
+    assert "coef" not in summary and "artifact" not in summary
+    stored = json.loads((tmp_path / "ml_models.json").read_text())
+    assert len(stored) == 1
+    artifact = stored[0]["artifact"]
+    assert artifact["model_type"] == "ridge"
+    assert artifact["params"] == {"alpha": 15.0, "fit_intercept": True}
+    assert len(artifact["scaler"]["mean"]) == len(artifact["coef"]) == len(artifact["feature_columns"])
+
+    loaded = ml.load_model("test_ridge")
+    assert loaded.read_only is True
+    assert loaded.feature_columns_ == model.feature_columns_
+    assert loaded.label_column == "forward_return"
+    assert isinstance(loaded.model, ml.RidgeRegressor)
+    original_scores = model.predict_scores(panel, as_of=val_end)
+    loaded_scores = loaded.predict_scores(panel, as_of=val_end)
+    np.testing.assert_allclose(original_scores.to_numpy(), loaded_scores.to_numpy())
+    assert loaded.weights(panel, as_of=val_end, top_n=3, gross=1.0) == model.weights(
+        panel, as_of=val_end, top_n=3, gross=1.0
+    )
+    loaded_metrics = loaded.evaluate(panel, start=val_start, end=val_end)
+    assert loaded_metrics["n_dates"] == val_metrics["n_dates"]
+    assert loaded_metrics["n_obs"] == val_metrics["n_obs"]
+    assert loaded_metrics["ic"] == pytest.approx(val_metrics["ic"])
+    with pytest.raises(RuntimeError, match="read-only"):
+        loaded.fit(panel, train_start=unique_dates[0], train_end=train_end)
+
+    # Lookup by id, list summaries, and explicit overwrite semantics.
+    by_id = ml.load_model(summary["id"])
+    assert by_id.read_only and by_id.feature_columns_ == model.feature_columns_
+    listed = ml.list_models()
+    assert [m["name"] for m in listed] == ["test_ridge"]
+    with pytest.raises(ValueError, match="already exists"):
+        ml.save_model("test_ridge", model)
+    updated = ml.save_model("test_ridge", model, description="Updated description", overwrite=True)
+    assert updated["id"] == summary["id"]
+    assert updated["description"] == "Updated description"
+
+    # Unfitted / unsupported models fail cleanly.
+    with pytest.raises(RuntimeError, match="fitted"):
+        ml.save_model("unfitted", ml.CrossSectionalModel())
+    unsupported = ml.CrossSectionalModel(model=object())
+    unsupported.feature_columns_ = ["mom_5"]
+    with pytest.raises(TypeError, match="RidgeRegressor and LogisticClassifier"):
+        ml.save_model("unsupported", unsupported)
+
+    # Logistic classifier artifacts preserve classifier hyperparameters and probabilities.
+    binary = panel.copy()
+    binary["direction"] = (binary["forward_return"] > 0).astype(float)
+    binary.loc[binary["forward_return"].isna(), "direction"] = np.nan
+    clf = ml.CrossSectionalModel(ml.LogisticClassifier(l2=2.0, epochs=40, threshold=0.45), label_column="direction")
+    clf.fit(binary, train_start=unique_dates[0], train_end=train_end)
+    clf_summary = ml.save_model("test_logistic", clf)
+    assert clf_summary["model_type"] == "logistic"
+    loaded_clf = ml.load_model("test_logistic")
+    assert isinstance(loaded_clf.model, ml.LogisticClassifier)
+    assert loaded_clf.model.threshold == 0.45 and loaded_clf.model.l2 == 2.0
+    np.testing.assert_allclose(
+        clf.predict_scores(binary, as_of=val_end).to_numpy(),
+        loaded_clf.predict_scores(binary, as_of=val_end).to_numpy(),
+    )
+    with pytest.raises(ValueError, match="missing feature_columns"):
+        ml.CrossSectionalModel.from_state({"model_type": "ridge"})
+
+    # Strategy sandbox namespace can load the saved model read-only, but not save.
+    code = """
+def on_rebalance(snapshot):
+    model = ml.load_model("test_ridge")
+    if model.read_only and model.feature_columns_ and hasattr(ml, "load_model") and not hasattr(ml, "save_model"):
+        return {"SYM0": 1.0}
+    return {}
+"""
+    on_rebalance, _warmup, _freq, _grid, _margin = compile_on_rebalance(code)
+    weights = on_rebalance(SimpleNamespace(as_of=date(2025, 12, 1), bars={}))
+    assert weights == {"SYM0": 1.0}
+
+
 def test_ml_examples_are_compiled_in_strategy_sandbox_and_seeded_once(tmp_path, monkeypatch):
     from app.core import strategy_examples, strategy_store
     from app.engine.runner import compile_on_rebalance

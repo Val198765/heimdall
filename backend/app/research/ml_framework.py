@@ -325,18 +325,136 @@ def weights_from_scores(
     return {str(sym): w for sym in s.index[:n]}
 
 
+def _finite_float_list(values: Any, label: str) -> list[float]:
+    arr = np.asarray(values, dtype=float).reshape(-1)
+    if arr.size == 0:
+        raise ValueError(f"model artifact {label} cannot be empty")
+    if not np.isfinite(arr).all():
+        raise ValueError(f"model artifact {label} must contain only finite numbers")
+    return [float(v) for v in arr.tolist()]
+
+
+def _export_estimator(model: Any) -> dict[str, Any]:
+    if isinstance(model, RidgeRegressor):
+        kind = "ridge"
+        params = {"alpha": model.alpha, "fit_intercept": model.fit_intercept}
+    elif isinstance(model, LogisticClassifier):
+        kind = "logistic"
+        params = {
+            "l2": model.l2,
+            "learning_rate": model.learning_rate,
+            "epochs": model.epochs,
+            "threshold": model.threshold,
+        }
+    else:
+        raise TypeError(
+            "Only RidgeRegressor and LogisticClassifier can be saved as model artifacts; "
+            f"got {type(model).__name__}."
+        )
+    if model.coef_ is None or model.scaler_ is None or model.scaler_.mean_ is None or model.scaler_.scale_ is None:
+        raise RuntimeError("Model must be fitted before saving as an artifact.")
+    mean = _finite_float_list(model.scaler_.mean_, "scaler mean")
+    scale = _finite_float_list(model.scaler_.scale_, "scaler scale")
+    coef = _finite_float_list(model.coef_, "coef")
+    if not (len(mean) == len(scale) == len(coef)):
+        raise RuntimeError("Fitted model has inconsistent feature dimensions.")
+    intercept = float(model.intercept_)
+    if not np.isfinite(intercept):
+        raise RuntimeError("Fitted model intercept is not finite.")
+    return {
+        "model_type": kind,
+        "params": params,
+        "scaler": {"mean": mean, "scale": scale},
+        "coef": coef,
+        "intercept": intercept,
+    }
+
+
+def _rebuild_estimator(state: Mapping[str, Any]) -> Any:
+    scaler_state = state.get("scaler")
+    if not isinstance(scaler_state, Mapping):
+        raise ValueError("model artifact is missing scaler statistics")
+    mean = np.asarray(_finite_float_list(scaler_state.get("mean"), "scaler mean"), dtype=float)
+    scale = np.asarray(_finite_float_list(scaler_state.get("scale"), "scaler scale"), dtype=float)
+    coef = np.asarray(_finite_float_list(state.get("coef"), "coef"), dtype=float)
+    if not (mean.shape == scale.shape == coef.shape):
+        raise ValueError("model artifact feature dimensions do not match between scaler and coefficients")
+    params = state.get("params") or {}
+    if not isinstance(params, Mapping):
+        raise ValueError("model artifact params must be a mapping")
+    kind = state.get("model_type")
+    if kind == "ridge":
+        estimator: Any = RidgeRegressor(
+            alpha=float(params.get("alpha", 10.0)),
+            fit_intercept=bool(params.get("fit_intercept", True)),
+        )
+    elif kind == "logistic":
+        estimator = LogisticClassifier(
+            l2=float(params.get("l2", 1.0)),
+            learning_rate=float(params.get("learning_rate", 0.25)),
+            epochs=int(params.get("epochs", 300)),
+            threshold=float(params.get("threshold", 0.5)),
+        )
+    else:
+        raise ValueError(f"unsupported model_type {kind!r} in model artifact")
+    estimator.scaler_ = StandardScaler(mean_=mean, scale_=scale)
+    estimator.coef_ = coef
+    try:
+        estimator.intercept_ = float(state.get("intercept", 0.0))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("model artifact intercept must be numeric") from exc
+    if not np.isfinite(estimator.intercept_):
+        raise ValueError("model artifact intercept must be finite")
+    return estimator
+
+
 class CrossSectionalModel:
-    """Fit a model on a (date, symbol) panel, then score / weight / evaluate cross-sections."""
+    """Fit a model on a (date, symbol) panel, then score / weight / evaluate cross-sections.
+
+    Models returned by `load_model(...)` are created with `read_only=True` so a saved artifact
+    cannot be silently refit in OOS/live code; `.fit(...)` raises until a new model is created.
+    """
 
     def __init__(
         self,
         model: Any | None = None,
         *,
         label_column: str = _LABEL_COLUMN,
+        read_only: bool = False,
     ):
         self.model = model if model is not None else RidgeRegressor(alpha=10.0)
         self.label_column = label_column
         self.feature_columns_: list[str] | None = None
+        self.read_only = bool(read_only)
+
+    def export_state(self) -> dict[str, Any]:
+        """Return a JSON-serializable artifact (feature spec + scaler + coefficients)."""
+        if self.feature_columns_ is None:
+            raise RuntimeError("CrossSectionalModel must be fitted before saving as an artifact.")
+        return {
+            "label_column": self.label_column,
+            "feature_columns": list(self.feature_columns_),
+            **_export_estimator(self.model),
+        }
+
+    @classmethod
+    def from_state(cls, state: Mapping[str, Any], *, read_only: bool = True) -> "CrossSectionalModel":
+        if not isinstance(state, Mapping):
+            raise ValueError("model artifact must be a mapping")
+        features = state.get("feature_columns")
+        if not isinstance(features, list) or not features:
+            raise ValueError("model artifact is missing feature_columns")
+        feature_cols = [str(c) for c in features]
+        estimator = _rebuild_estimator(state)
+        if len(feature_cols) != len(estimator.coef_):
+            raise ValueError("model artifact feature_columns length does not match coefficients")
+        obj = cls(
+            model=estimator,
+            label_column=str(state.get("label_column") or _LABEL_COLUMN),
+            read_only=read_only,
+        )
+        obj.feature_columns_ = feature_cols
+        return obj
 
     def _ensure_panel(self, panel: pd.DataFrame) -> None:
         if not isinstance(panel, pd.DataFrame) or panel.empty:
@@ -352,6 +470,10 @@ class CrossSectionalModel:
         train_end: Any | None = None,
         feature_columns: list[str] | None = None,
     ) -> "CrossSectionalModel":
+        if self.read_only:
+            raise RuntimeError(
+                "Loaded ML model artifacts are read-only; create a new CrossSectionalModel to retrain."
+            )
         self._ensure_panel(panel)
         if self.label_column not in panel.columns:
             raise ValueError(f"panel is missing label column {self.label_column!r}")
@@ -489,13 +611,76 @@ class CrossSectionalModel:
         }
 
 
+def save_model(
+    name: str,
+    model: CrossSectionalModel,
+    *,
+    description: str = "",
+    metrics: Mapping[str, Any] | None = None,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Persist a fitted CrossSectionalModel as a named JSON model artifact.
+
+    Returns a compact summary (id, name, model_type, feature_columns, metrics, timestamps).
+    The saved artifact contains only the feature spec, scaler statistics, coefficients and
+    hyperparameters — no pickle / executable code. Use `load_model(name_or_id)` to load it
+    read-only in later notebooks, Strategy Console, OOS or live code.
+    """
+    if not isinstance(model, CrossSectionalModel):
+        raise TypeError("save_model expects a CrossSectionalModel instance")
+    state = model.export_state()
+    from app.core.ml_model_store import save_ml_model
+
+    record = save_ml_model(
+        name,
+        state,
+        description=description,
+        metrics=dict(metrics or {}),
+        overwrite=overwrite,
+    )
+    return record.summary()
+
+
+def load_model(identifier: str) -> CrossSectionalModel:
+    """Load a saved model artifact by id or name as a read-only CrossSectionalModel."""
+    from app.core.ml_model_store import get_ml_model
+
+    record = get_ml_model(identifier)
+    if record is None:
+        raise KeyError(f"ML model artifact {identifier!r} was not found")
+    return CrossSectionalModel.from_state(record.artifact, read_only=True)
+
+
+def list_models() -> list[dict[str, Any]]:
+    """List saved ML model artifact summaries (no raw coefficient arrays)."""
+    from app.core.ml_model_store import list_ml_models
+
+    return [record.summary() for record in list_ml_models()]
+
+
+_ML_CORE_API = {
+    "RidgeRegressor": RidgeRegressor,
+    "LogisticClassifier": LogisticClassifier,
+    "StandardScaler": StandardScaler,
+    "CrossSectionalModel": CrossSectionalModel,
+    "build_panel": build_panel,
+    "feature_columns": feature_columns,
+    "weights_from_scores": weights_from_scores,
+    "default_splits": default_date_splits,
+}
+
+# Research Lab notebooks can train/save/load/list artifacts.
 SAFE_ML_API = SimpleNamespace(
-    RidgeRegressor=RidgeRegressor,
-    LogisticClassifier=LogisticClassifier,
-    StandardScaler=StandardScaler,
-    CrossSectionalModel=CrossSectionalModel,
-    build_panel=build_panel,
-    feature_columns=feature_columns,
-    weights_from_scores=weights_from_scores,
-    default_splits=default_date_splits,
+    **_ML_CORE_API,
+    save_model=save_model,
+    load_model=load_model,
+    list_models=list_models,
+)
+
+# Strategy Console / OOS / live code can only load saved artifacts read-only (no save side
+# effects during backtests/rebalances).
+STRATEGY_ML_API = SimpleNamespace(
+    **_ML_CORE_API,
+    load_model=load_model,
+    list_models=list_models,
 )

@@ -45,7 +45,9 @@ def test_registers_read_tools_only(mcp: FastMCP):
     names = {t.name for t in asyncio.run(mcp.list_tools())}
     expected = {
         "list_strategies", "get_strategy", "list_portfolios", "get_portfolio",
-        "list_projects", "get_project", "get_settings",
+        "list_projects", "get_project",
+        "list_ml_models", "get_ml_model",
+        "get_settings",
         "get_data_coverage", "list_universes", "search_symbols",
         "run_backtest", "get_backtest_result",
         "run_portfolio_backtest", "run_saved_portfolio_backtest",
@@ -66,7 +68,7 @@ def test_registers_read_tools_only(mcp: FastMCP):
 def test_registers_resources_and_prompt(mcp: FastMCP):
     uris = {str(r.uri) for r in asyncio.run(mcp.list_resources())}
     assert {
-        "heimdall://strategies", "heimdall://projects",
+        "heimdall://strategies", "heimdall://projects", "heimdall://ml-models",
         "heimdall://settings", "heimdall://data-coverage",
     } <= uris
     prompts = {p.name for p in asyncio.run(mcp.list_prompts())}
@@ -77,6 +79,31 @@ def test_list_strategies_empty_when_none_saved(mcp: FastMCP, tmp_path, monkeypat
     monkeypatch.setattr(tools_read.strategy_store, "STRATEGIES_PATH", tmp_path / "strategies.json")
     result = _call(mcp, "list_strategies", {})
     assert result == {"strategies": []}
+
+
+def test_list_and_get_ml_models(mcp: FastMCP, tmp_path, monkeypatch):
+    from app.core import ml_model_store
+
+    monkeypatch.setattr(ml_model_store, "ML_MODELS_PATH", tmp_path / "ml_models.json")
+    ml_model_store.save_ml_model(
+        "mcp-demo",
+        {
+            "model_type": "ridge",
+            "label_column": "forward_return",
+            "feature_columns": ["mom_5"],
+            "params": {"alpha": 10.0, "fit_intercept": True},
+            "scaler": {"mean": [0.0], "scale": [1.0]},
+            "coef": [0.5],
+            "intercept": 0.01,
+        },
+        description="MCP model read test",
+    )
+    listed = _call(mcp, "list_ml_models", {})
+    assert [m["name"] for m in listed["models"]] == ["mcp-demo"]
+    assert "artifact" not in listed["models"][0]
+    got = _call(mcp, "get_ml_model", {"identifier": "mcp-demo"})
+    assert got["artifact"]["coef"] == [0.5]
+    assert "error" in _call(mcp, "get_ml_model", {"identifier": "missing"})
 
 
 def test_list_portfolios_and_get_portfolio(mcp: FastMCP, tmp_path, monkeypatch):

@@ -251,13 +251,13 @@ export const PROJECTS_ENDPOINTS: EndpointDoc[] = [
   ep({
     method: "DELETE",
     path: "/projects/{project_id}",
-    summary: "Permanently delete a building project workspace (linked artifacts are preserved).",
+    summary: "Permanently delete a project workspace — allowed at any lifecycle status (linked artifacts are preserved).",
     description:
-      "Deletion is only allowed while `status == \"building\"`. Notebooks, strategies and portfolios referenced by the project stay in their libraries.",
+      "Deletes the project workspace record for a building, frozen or deployed project. Notebooks, strategies and portfolios referenced by the project stay in their libraries; deleting the project removes the frozen-project lock those artifacts inherited.",
     response: j({ ok: true }),
     notes: [
-      "Frozen or deployed project: 409 `\"Project is frozen and locked forever; it cannot be deleted.\"`.",
       "404 when the id does not exist.",
+      "Linked notebooks/strategies/portfolios are not deleted by this route.",
     ],
   }),
   ep({
@@ -270,7 +270,7 @@ export const PROJECTS_ENDPOINTS: EndpointDoc[] = [
     notes: [
       "400 with an actionable message when the checklist fails, e.g. `\"Freeze requires exactly one linked beta fund/strategy (found 0). Mark one strategy as beta and the rest as alpha.\"`, `\"Freeze requires a saved layered portfolio linked to the project...\"`, or `\"Project is already frozen; it cannot be frozen again.\"`.",
       "404 when the project id is unknown.",
-      "After freeze: project PUT, linked notebook/strategy/portfolio PUT+DELETE and project DELETE all return 409; non-OOS accounting runs with `project_id` are rejected; the one-time OOS route choice opens, but research data stays capped at Validation end until the OOS test is recorded.",
+      "After freeze: project PUT and linked notebook/strategy/portfolio PUT+DELETE return 409; non-OOS accounting runs with `project_id` are rejected; the one-time OOS route choice opens, but research data stays capped at Validation end until the OOS test is recorded. Project workspace DELETE still works (linked artifacts preserved).",
       "There is no unfreeze endpoint. Deploy does not unfreeze a project either.",
     ],
   }),

@@ -460,7 +460,7 @@ const FAQS: Faq[] = [
     id: "edit-locked",
     category: "Governance",
     q: "I cannot edit a strategy, notebook or portfolio anymore.",
-    a: "It is linked to a frozen or deployed project, or the active project is frozen. Freezing permanently locks the project brief, links and linked artifacts (409 on edits/deletes). Linked notebooks and strategies are read-only with disabled controls, not-allowed cursor/tooltips, and frozen project notebooks cannot execute or save ML models. Frozen and deployed projects also cannot be deleted. There is no unfreeze or OOS reset.",
+    a: "It is linked to a frozen or deployed project, or the active project is frozen. Freezing permanently locks the project brief, links and linked artifacts (409 on edits/deletes). Linked notebooks and strategies are read-only with disabled controls, not-allowed cursor/tooltips, and frozen project notebooks cannot execute or save ML models. The project workspace itself can still be deleted (linked artifacts remain in the library). There is no unfreeze or OOS reset.",
   },
   {
     id: "live-disabled",
@@ -1229,7 +1229,7 @@ export default function GuidesPage() {
                 {
                   title: "frozen",
                   tone: "var(--status-warning)",
-                  text: "Project and linked artifacts locked forever. Only one one-time OOS route is runnable.",
+                  text: "Project and linked artifacts locked forever (project workspace can still be deleted; linked artifacts remain). Only one one-time OOS route is runnable.",
                 },
                 {
                   title: "deployed",
@@ -1287,7 +1287,7 @@ export default function GuidesPage() {
                 >
                   <li>Project brief, dates and links cannot be changed.</li>
                   <li>Linked notebooks, strategies and portfolios cannot be edited or deleted.</li>
-                  <li>Non-OOS strategy, portfolio and optimization runs are rejected as deploy-only; the project cannot be deleted.</li>
+                  <li>Non-OOS strategy, portfolio and optimization runs are rejected as deploy-only; the project workspace can still be deleted (linked artifacts remain unlocked in the library).</li>
                   <li>Linked artifacts are read-only in the UI with not-allowed cursor/tooltips; notebook execution and ML save_model are locked for frozen projects.</li>
                   <li>While building, accounting runs on/after OOS start are rejected, notebook execution is capped at Validation end and the explorer rejects dates past Validation end.</li>
                 </ul>
@@ -1864,7 +1864,7 @@ export default function GuidesPage() {
                     </span>
                     <span className="text-[11px]">Cancel All Orders</span>
                   </div>
-                  <div>Delete project: type the <b>exact project name</b> to confirm (building projects only).</div>
+                  <div>Delete project: type the <b>exact project name</b> to confirm (any lifecycle status; linked artifacts are preserved).</div>
                 </div>
               </Card>
               <Card title="State & data" tone="var(--series-2)">
@@ -1937,7 +1937,7 @@ export default function GuidesPage() {
                 ],
                 [
                   "Research integrity",
-                  "Locked contiguous dates, OOS hidden in every step until the one-time OOS test is recorded, one-time OOS via fixed-layer Portfolio OOS or walk-forward Risk Optimization (Validation record required), no reset/unfreeze, frozen projects/artifacts cannot be edited or deleted, live blocked for undeployed portfolios.",
+                  "Locked contiguous dates, OOS hidden in every step until the one-time OOS test is recorded, one-time OOS via fixed-layer Portfolio OOS or walk-forward Risk Optimization (Validation record required), no reset/unfreeze, frozen linked artifacts cannot be edited (project workspace can still be deleted), live blocked for undeployed portfolios.",
                 ],
                 [
                   "Whole shares, limits & disclaimer",

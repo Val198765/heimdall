@@ -191,12 +191,13 @@ is no OOS reset endpoint/function.
   edited. OOS data is **hidden and inaccessible everywhere**: accounting run requests touching
   or ending on/after `splits.oos.start` are rejected, research notebook execution is capped at
   Validation end, and the research explorer rejects requests extending past Validation end.
-  The project can be deleted only in this status.
+  The project workspace can be deleted in any lifecycle status.
 - `POST /projects/{id}/freeze` — validates the project is fully layered (≥ 1 linked `alpha`
   strategy, **exactly 1** linked `beta` strategy, and a linked portfolio with both alpha and beta
   sleeves), then sets `status="frozen"` and `frozen_at`. Frozen projects are **immutable /
   locked forever**: any `PUT /projects/{id}`, or edit/delete of a linked notebook, strategy or
-  portfolio, returns 409 (`ProjectLockedError`); the project itself cannot be deleted (409).
+  portfolio, returns 409 (`ProjectLockedError`); deleting the project workspace record remains
+  allowed and preserves linked artifacts.
   Freezing unlocks the one-time OOS **choice** (not general OOS data visibility): research
   notebook/explorer data caps remain at Validation end until the one-time OOS test is recorded.
 - `POST /projects/{id}/deploy` — requires `status="frozen"` and `oos_evaluated=true`; sets
@@ -206,9 +207,10 @@ is no OOS reset endpoint/function.
   construction: the Project Home UI does not offer deploy and `/api/live/portfolios/{id}/risk`,
   `/preview`, `/rebalance` (and `/api/agent/confirm` for that portfolio) reject any portfolio
   linked to a project whose status is not `deployed` ("Live deployment is under construction…").
-- `DELETE /projects/{id}` — permanently deletes a **building** project workspace only (linked
-  notebooks, strategies and portfolios are not deleted); frozen/deployed returns 409 with
-  `"locked forever"`; 404 if missing, otherwise `{"ok": true}`.
+- `DELETE /projects/{id}` — permanently deletes a project workspace at **any lifecycle status**
+  (`building`, `frozen`, `deployed`); linked notebooks, strategies and portfolios are not deleted
+  (and stop being frozen-locked if no other frozen project references them); 404 if missing,
+  otherwise `{"ok": true}`.
 
 **One-time OOS evaluation**: the accounting run endpoints accept optional `project_id` and
 `split_stage` (`"train" | "validation" | "oos"`). When supplied, request dates must exactly

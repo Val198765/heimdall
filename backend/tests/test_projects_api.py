@@ -375,11 +375,10 @@ def test_freeze_oos_deploy_lifecycle_locks_dates_artifacts_and_oos(
         _research_request_error(matching2, allow_oos=True, oos_kind="optimize") or ""
     )
 
-    # Frozen/deployed projects are locked forever and cannot be deleted; only building projects
-    # can be deleted.
-    locked_delete = client.delete(f"/api/projects/{pid}")
-    assert locked_delete.status_code == 409 and "locked forever" in locked_delete.json()["detail"]
-    assert client.get(f"/api/projects/{pid}").status_code == 200
+    # Deployed/frozen projects can still have their workspace record deleted; linked
+    # notebooks/strategies/portfolios remain in the library.
+    deleted_deployed = client.delete(f"/api/projects/{pid}")
+    assert deleted_deployed.status_code == 200 and client.get(f"/api/projects/{pid}").status_code == 404
 
     # Live/IBKR paths are blocked for a frozen, undeployed project's portfolio (live deployment
     # under construction); no preview/rebalance can reach the paper account.
@@ -390,6 +389,8 @@ def test_freeze_oos_deploy_lifecycle_locks_dates_artifacts_and_oos(
     blocked_preview = live_api.preview_rebalance(portfolio["id"])
     assert blocked_preview.ok is False and "under construction" in (blocked_preview.error or "")
 
+    deleted_frozen = client.delete(f"/api/projects/{pid2}")
+    assert deleted_frozen.status_code == 200 and client.get(f"/api/projects/{pid2}").status_code == 404
     disposable = client.post("/api/projects", json={"name": "Disposable"}).json()
     deleted = client.delete(f"/api/projects/{disposable['id']}")
     assert deleted.status_code == 200 and client.get(f"/api/projects/{disposable['id']}").status_code == 404

@@ -1,7 +1,9 @@
 # Docker-first launcher for Heimdall on Windows.
 #   1. ensure the Docker engine is ready (starting Docker Desktop if needed)
 #   2. ensure the Windows-host NDU supervisor helper is healthy on :38890
-#   3. run `docker compose up -d` (images are NOT rebuilt unless -Build is passed)
+#   3. run `docker compose up -d` (images are NOT rebuilt unless -Build is passed; with -Build,
+#      `docker compose build --progress=plain` runs first with streamed output + heartbeat lines
+#      and a generous timeout so you can watch progress)
 #   4. wait (bounded) for backend/frontend/noVNC health and print a status summary
 #
 # Examples:
@@ -241,6 +243,113 @@ function Format-UpDown {
   return 'down'
 }
 
+# Run a native executable while streaming stdout/stderr lines live to the console, with a
+# periodic heartbeat when the process is quiet and a hard timeout.
+function Invoke-StreamingProcess {
+  param(
+    [Parameter(Mandatory = $true)][string]$FilePath,
+    [string[]]$Arguments = @(),
+    [int]$TimeoutSec = 240,
+    [string]$WorkingDirectory = $null,
+    [string]$Label = 'command',
+    [int]$HeartbeatSec = 15
+  )
+  if ($TimeoutSec -lt 1) { $TimeoutSec = 1 }
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $FilePath
+  $psi.UseShellExecute = $false
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $psi.CreateNoWindow = $true
+  if ($WorkingDirectory) { $psi.WorkingDirectory = $WorkingDirectory }
+  $psi.Arguments = ConvertTo-ArgString -Arguments $Arguments
+
+  $proc = New-Object System.Diagnostics.Process
+  $proc.StartInfo = $psi
+  $sw = [System.Diagnostics.Stopwatch]::StartNew()
+  try {
+    [void]$proc.Start()
+  } catch {
+    return [pscustomobject]@{
+      ExitCode = -1
+      TimedOut = $false
+      StartError = $_.Exception.Message
+    }
+  }
+
+  $stdoutTask = $proc.StandardOutput.ReadLineAsync()
+  $stderrTask = $proc.StandardError.ReadLineAsync()
+  $stdoutDone = $false
+  $stderrDone = $false
+  $lastBeat = 0.0
+
+  while (-not $stdoutDone -or -not $stderrDone) {
+    $activity = $false
+    if (-not $stdoutDone) {
+      $completed = $false
+      try { $completed = $stdoutTask.Wait(100) } catch { $completed = $true }
+      if ($completed) {
+        if ($stdoutTask.IsFaulted) {
+          $stdoutDone = $true
+        } else {
+          $line = $stdoutTask.Result
+          if ($null -eq $line) {
+            $stdoutDone = $true
+          } else {
+            Write-Host $line
+            $activity = $true
+            $stdoutTask = $proc.StandardOutput.ReadLineAsync()
+          }
+        }
+      }
+    }
+    if (-not $stderrDone) {
+      $completed = $false
+      try { $completed = $stderrTask.Wait(100) } catch { $completed = $true }
+      if ($completed) {
+        if ($stderrTask.IsFaulted) {
+          $stderrDone = $true
+        } else {
+          $line = $stderrTask.Result
+          if ($null -eq $line) {
+            $stderrDone = $true
+          } else {
+            Write-Host $line -ForegroundColor DarkGray
+            $activity = $true
+            $stderrTask = $proc.StandardError.ReadLineAsync()
+          }
+        }
+      }
+    }
+
+    $elapsed = $sw.Elapsed.TotalSeconds
+    if ($elapsed -ge $TimeoutSec) {
+      try { $proc.Kill() } catch { }
+      try { [void]$proc.WaitForExit(2000) } catch { }
+      return [pscustomobject]@{
+        ExitCode = -1
+        TimedOut = $true
+        StartError = $null
+      }
+    }
+    if ($activity) {
+      $lastBeat = $elapsed
+    } elseif (($elapsed - $lastBeat) -ge $HeartbeatSec) {
+      Write-Host ("  ... {0} still running ({1}s elapsed, timeout {2}s)" -f $Label, [int]$elapsed, $TimeoutSec)
+      $lastBeat = $elapsed
+    }
+  }
+
+  try { $proc.WaitForExit() } catch { }
+  $exitCode = -1
+  try { $exitCode = $proc.ExitCode } catch { $exitCode = -1 }
+  return [pscustomobject]@{
+    ExitCode = $exitCode
+    TimedOut = $false
+    StartError = $null
+  }
+}
+
 # --- 1. Docker CLI + engine ---------------------------------------------------------------
 $docker = Find-DockerCli
 if (-not $docker) {
@@ -347,33 +456,37 @@ if ($SkipNduSupervisor) {
   }
 }
 
-# --- 3. docker compose up -d --------------------------------------------------------------
+# --- 3. docker compose build / up -d ------------------------------------------------------
 Set-Location -LiteralPath $root
-$composeArgs = @('compose', 'up', '-d')
-if ($Build) { $composeArgs += '--build' }
 if ($Build) {
-  Write-Host 'Running docker compose up -d --build...'
-} else {
-  Write-Host 'Running docker compose up -d...'
+  $buildTimeoutSec = [Math]::Max($TimeoutSec, 900)
+  Write-Host ("Building images: docker compose build --progress=plain (streaming output, timeout {0}s)..." -f $buildTimeoutSec)
+  $buildResult = Invoke-StreamingProcess -FilePath $docker `
+    -Arguments @('compose', 'build', '--progress=plain') `
+    -TimeoutSec $buildTimeoutSec -WorkingDirectory $root -Label 'docker compose build'
+  if ($buildResult.StartError) {
+    Fail ("Could not start docker compose build: {0}. Check Docker Desktop, then rerun this script." -f $buildResult.StartError)
+  }
+  if ($buildResult.TimedOut) {
+    Fail ("docker compose build timed out after {0}s. Check Docker Desktop and run 'docker compose build' / 'docker compose ps' in {1}." -f $buildTimeoutSec, $root)
+  }
+  if ($buildResult.ExitCode -ne 0) {
+    Fail ("docker compose build failed (exit code {0}). Fix the error shown above, then rerun this script." -f $buildResult.ExitCode)
+  }
+  Write-Host 'Image build completed.'
 }
-$composeTimeoutMs = [Math]::Max($TimeoutSec, 10) * 1000
-$composeResult = Invoke-Process -FilePath $docker -Arguments $composeArgs -TimeoutMs $composeTimeoutMs -WorkingDirectory $root
+
+Write-Host 'Running docker compose up -d (streaming output)...'
+$composeResult = Invoke-StreamingProcess -FilePath $docker -Arguments @('compose', 'up', '-d') `
+  -TimeoutSec $TimeoutSec -WorkingDirectory $root -Label 'docker compose up -d'
+if ($composeResult.StartError) {
+  Fail ("Could not start docker compose up -d: {0}. Check Docker Desktop, then rerun this script." -f $composeResult.StartError)
+}
 if ($composeResult.TimedOut) {
   Fail ("docker compose up -d timed out after {0}s. Check Docker Desktop and run 'docker compose ps' / 'docker compose logs' in {1}." -f $TimeoutSec, $root)
 }
-$LASTEXITCODE = $composeResult.ExitCode
-if ($LASTEXITCODE -ne 0) {
-  $outText = ($composeResult.StdOut | Out-String).Trim()
-  $errText = ($composeResult.StdErr | Out-String).Trim()
-  if ($outText) {
-    Write-Host 'docker compose output:'
-    Write-Host $outText
-  }
-  if ($errText) {
-    Write-Host 'docker compose error output:'
-    Write-Host $errText
-  }
-  Fail ("docker compose up -d failed (exit code {0}). Fix the error shown above, then rerun this script or run 'docker compose up -d' manually in {1} (use 'docker compose logs' for details)." -f $LASTEXITCODE, $root)
+if ($composeResult.ExitCode -ne 0) {
+  Fail ("docker compose up -d failed (exit code {0}). Fix the error shown above, then rerun this script or run 'docker compose up -d' manually in {1} (use 'docker compose logs' for details)." -f $composeResult.ExitCode, $root)
 }
 
 # --- 4. Bounded health polling ------------------------------------------------------------

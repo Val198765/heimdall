@@ -243,7 +243,7 @@ project is `building` updates the project's `current_step`.
 - Project header with name, objective, date span, universe, benchmark, linked artifact count,
   lifecycle status badge, and a **Continue: <next step> →** button.
 - **Project workflow** cards for all five steps with per-step status and a **NEXT** marker.
-- **Project lifecycle & deployment** panel (checklist, Freeze control; live deployment is under construction; Delete is available only while building).
+- **Project lifecycle & deployment** panel (checklist, Freeze control; live deployment is under construction; Delete project works at any lifecycle status and preserves linked artifacts).
 - **Project brief** (editable only while `building`; read-only once frozen/deployed):
   project name, objective, index universe, benchmark symbol, the locked Train / Validation / OOS
   date cards, and notes.
@@ -321,8 +321,9 @@ Freezing asks for confirmation and then:
 - Makes the project brief/links and its linked notebooks, strategies and portfolios
   **immutable** (edit/delete attempts return 409). Linked notebooks and strategies are read-only
   in the UI: title, code, cells, save/delete/new/add/remove/templates and cell execution are
-  disabled with a not-allowed cursor and tooltip. The project itself cannot be deleted once
-  frozen/deployed.
+  disabled with a not-allowed cursor and tooltip. The project workspace itself can still be
+  deleted (linked artifacts remain in the library and stop being locked once no frozen project
+  references them).
 - Locks all normal runs: strategy/optimization OOS is blocked, and non-OOS runs on the frozen
   project are rejected as deploy-only. The only available run is a **one-time OOS** on the saved
   linked layered portfolio.
@@ -353,15 +354,16 @@ Project Home **Deploy to IBKR paper** action is intentionally not offered (a dis
 deployment under construction” notice is shown). The backend deploy endpoint remains for
 compatibility, but Live Paper preview/rebalance/confirm endpoints are blocked for any portfolio
 linked to a frozen (or building) project that is not deployed; no IBKR orders should be placed.
-After OOS is recorded the project stays frozen forever and cannot be deleted or unfrozen.
+After OOS is recorded the project stays frozen forever and cannot be unfrozen; its workspace
+record can still be deleted (linked artifacts are preserved).
 
 ### Deleting a project
 
-Only a **building** project can be deleted. On Project Home click **Delete project** and type the
-exact project name in the browser prompt to confirm. Frozen/deployed projects are locked forever:
-the delete button is disabled (not-allowed cursor + tooltip) and the API/MCP return a locked error
-(409 / error). Deletion removes the project workspace only — linked notebooks, strategies and
-portfolios are **not** deleted. There is no undo for the project record.
+A project can be deleted in **any lifecycle status** (`building`, `frozen` or `deployed`). On
+Project Home click **Delete project** and type the exact project name in the browser prompt to
+confirm. Deletion removes the project workspace record only — linked notebooks, strategies and
+portfolios are **not** deleted; if no other frozen project links them they become editable again.
+There is no undo for the project record.
 
 ---
 
@@ -866,8 +868,9 @@ For full tool/resource/prompt catalogs, connection recipes and agent safety rule
   is inaccessible in accounting, notebooks/explorer, strategies/portfolio and optimization until
   the project is frozen and its one-time OOS test is recorded; OOS is single-use through either
   fixed-layer Portfolio OOS (optimization ignored) or walk-forward Risk & Optimization OOS (when a
-  Validation optimization was recorded); no reset; freezing is irreversible, frozen/deployed
-  projects cannot be deleted, linked notebooks/strategies/portfolios are read-only, and live
+  Validation optimization was recorded); no reset; freezing is irreversible, linked
+  notebooks/strategies/portfolios are read-only while referenced by frozen/deployed projects (the
+  project workspace record can still be deleted with linked artifacts preserved), and live
   actions are blocked for undeployed projects while live deployment is under construction.
 - **Immutable audit trail.** The MCP write audit log (`mcp_audit.jsonl`) and trade blotter are
   append-only application records. Accounting runs persist ledger/trades/events for inspection
@@ -938,8 +941,9 @@ Portfolio & Layers; saving while the project is active links them automatically.
 use **+ Add project strategies** in Portfolio & Layers.
 
 **The project is frozen and buttons are disabled everywhere.**
-Frozen projects are immutable forever and cannot be deleted. Linked notebooks and strategies
-are read-only (no editing/saving/deleting/execution) with a not-allowed cursor and tooltip.
+Frozen projects are immutable forever (the project workspace itself can still be deleted with
+linked artifacts preserved). Linked notebooks and strategies are read-only
+(no editing/saving/deleting/execution) with a not-allowed cursor and tooltip.
 The only runnable action is one one-time OOS route (fixed-layer Portfolio OOS, or Optimized OOS
 in Risk & Optimization when a Validation optimization was recorded before freezing) before
 `oos_evaluated`. After OOS is recorded, no further runs are allowed; live deployment is under
@@ -970,9 +974,10 @@ window). While building, custom dates must end on or before Validation end.
 
 **A strategy or notebook says it cannot be edited/deleted.**
 It is linked to a frozen or deployed project (409 error), or the active project is frozen. Frozen
-projects lock linked artifacts and cannot be deleted; the UI shows disabled controls with a
-not-allowed cursor and tooltip, and notebook execution/ML saves are locked too. Intentional and
-irreversible.
+projects lock linked artifacts against edits/deletes; the UI shows disabled controls with a
+not-allowed cursor and tooltip, and notebook execution/ML saves are locked too. (The project
+workspace record itself can still be deleted, preserving linked artifacts.) Intentional and
+irreversible for the artifacts while the lock applies.
 
 **Live rebalance submit button is disabled / orders not placed.**
 Live deployment is under construction: preview/rebalance/confirm is blocked for any portfolio

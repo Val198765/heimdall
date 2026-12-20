@@ -110,7 +110,8 @@ function ProjectBriefEditor({ project }: { project: Project }) {
       {immutable && (
         <div className="mb-3 rounded border px-3 py-2 text-[11px]" style={{ borderColor: "var(--status-warning, #c98500)", color: "var(--text-secondary)" }}>
           <b style={{ color: "var(--status-warning, #c98500)" }}>Project is {project.status} and locked forever</b> — dates, brief,
-          linked artifacts (notebooks, strategies, portfolios) and settings cannot be changed. Live deployment is under construction.
+          linked artifacts (notebooks, strategies, portfolios) and settings cannot be changed. The project workspace itself can still be deleted
+          (linked artifacts remain in the library). Live deployment is under construction.
         </div>
       )}
       <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
@@ -240,7 +241,7 @@ function ProjectLifecyclePanel({
   };
 
   const remove = async () => {
-    if (typeof window === "undefined" || project.status !== "building") return;
+    if (typeof window === "undefined") return;
     const phrase = window.prompt(
       `Delete project "${project.name}" permanently? Type the project name to confirm:`
     );
@@ -308,12 +309,8 @@ function ProjectLifecyclePanel({
             className="rounded px-2 py-1 text-[11px]"
             style={{ background: "var(--panel-raised)", color: "var(--status-critical)" }}
             onClick={() => void remove()}
-            disabled={busy !== null || project.status !== "building"}
-            title={
-              project.status !== "building"
-                ? "Not allowed: frozen/deployed projects are locked forever and cannot be deleted"
-                : undefined
-            }
+            disabled={busy !== null}
+            title="Delete the project workspace permanently (linked notebooks, strategies and portfolios remain in their libraries)"
           >
             {busy === "delete" ? "Deleting…" : "Delete project"}
           </button>

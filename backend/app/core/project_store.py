@@ -248,15 +248,14 @@ def update_project(project_id: str, patch: ProjectUpdate) -> SavedProject | None
 
 
 def delete_project(project_id: str) -> bool:
+    """Delete the project workspace record (any lifecycle status). Linked notebooks,
+    strategies and portfolios remain in their libraries; freezing locks artifact edits, not
+    deletion of the project workspace itself."""
     with _lock:
         projects = _load_all()
         existing = next((p for p in projects if p.id == project_id), None)
         if existing is None:
             return False
-        if existing.status != "building":
-            raise ProjectLockedError(
-                f"Project is {existing.status} and locked forever; it cannot be deleted."
-            )
         remaining = [p for p in projects if p.id != project_id]
         _save_all(remaining)
     return True

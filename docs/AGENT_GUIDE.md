@@ -38,9 +38,10 @@ guardrails, but an agent must also act conservatively:
    ignored) or (b) walk-forward Risk & Optimization OOS if a Validation optimization was recorded
    before freezing. Whichever runs first records `oos_framework` and locks the project forever;
    there is no reset/unfreeze. Dates are immutable once a project is created.
-3. **Respect lifecycle locks.** Frozen/deployed projects reject brief/link edits, linked
-   strategy/notebook/portfolio edits and deletes, and the project itself cannot be deleted
-   (409 / tool error). Notebook execution for a frozen project context is read-only (no ML model
+3. **Respect lifecycle locks.** Frozen/deployed projects reject brief/link edits and linked
+   strategy/notebook/portfolio edits/deletes (409 / tool error). The project workspace record
+   itself can still be deleted via `delete_project` (linked artifacts are preserved). Notebook
+   execution for a frozen project context is read-only (no ML model
    save/overwrite). Live Paper preview/rebalance/confirm and live risk endpoints reject portfolios
    linked to a project whose status is not `deployed` (live deployment is under construction).
    `freeze_project` and `deploy_project` are irreversible lifecycle transitions — only call them
@@ -353,10 +354,11 @@ requires human confirmation in the UI when live is re-enabled.
 
 ### 4.7 Delete
 
-`delete_project(project_id)` is allowed only while the project is `building`; it removes the
-project workspace only — linked notebooks, strategies and portfolios remain in their libraries.
-Frozen/deployed projects are locked forever and return an error/409. The UI asks the human to
-type the project name; as an agent, only call this when explicitly instructed.
+`delete_project(project_id)` is allowed for a project at **any lifecycle status** (`building`,
+`frozen` or `deployed`); it removes the project workspace only — linked notebooks, strategies and
+portfolios remain in their libraries (and stop being frozen-locked if no other frozen project
+references them). The UI asks the human to type the project name; as an agent, only call this
+when explicitly instructed.
 
 ---
 

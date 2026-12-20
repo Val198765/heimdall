@@ -51,7 +51,7 @@ export const SECTION_METAS: SectionMeta[] = [
         tone: "var(--status-warning)",
         steps: [
           { title: "building", detail: "Editable brief, links and artifacts; Train/Validation accounting runs and capped research only. Deletable. Freeze unlocks one-time OOS." },
-          { title: "frozen", detail: "Project + linked notebooks/strategies/portfolios locked forever (edits/deletes return 409). Only the one-time OOS route is runnable." },
+          { title: "frozen", detail: "Project + linked notebooks/strategies/portfolios locked against edits (409). Project workspace can still be deleted; linked artifacts remain. Only the one-time OOS route is runnable." },
           { title: "deployed", detail: "Recorded after OOS via `POST /projects/{id}/deploy`; immutable/deploy-only. Live deployment UI is under construction; only deployed projects are eligible for paper endpoints." },
         ],
         footnote:
@@ -113,7 +113,7 @@ export const SECTION_METAS: SectionMeta[] = [
     eyebrow: "10 · Help",
     title: "Common errors & troubleshooting",
     summary:
-      "The failure modes you will hit most often: locked projects (409), OOS gates, frozen-forever deletes, job polling, split-window mismatches, validation-optimization requirements and Live Paper's under-construction guard.",
+      "The failure modes you will hit most often: locked projects (409 on edits), OOS gates, job polling, split-window mismatches, validation-optimization requirements and Live Paper's under-construction guard.",
   },
   {
     id: "e2e",
@@ -216,7 +216,7 @@ export const HTTP_STATUS_CASES: { status: string; when: string; shape: string; t
   },
   {
     status: "409",
-    when: "Date change on PUT /projects/{id}; any edit/delete of a frozen/deployed project or linked notebook/strategy/portfolio.",
+    when: "Date change on PUT /projects/{id}; edits/deletes of linked notebooks/strategies/portfolios belonging to frozen/deployed projects.",
     shape: "{ \"detail\": \"Project dates are set at creation and cannot be changed afterwards.\" }",
     tone: "var(--status-critical)",
   },
@@ -362,7 +362,7 @@ export const TROUBLESHOOTING: TroubleshootingCase[] = [
     code: "409",
     tone: "var(--status-critical)",
     cause:
-      "The project is frozen or deployed, so the project brief, links and every linked artifact are immutable forever. PUT /projects/{id} returns `Project is frozen and immutable; it is deploy-only.` Linked artifact routes return `Strategy/Portfolio/Notebook belongs to a frozen project and cannot be modified/deleted.`",
+      "The project is frozen or deployed, so the project brief, links and every linked artifact are immutable forever. PUT /projects/{id} returns `Project is frozen and immutable; it is deploy-only.` Linked artifact routes return `Strategy/Portfolio/Notebook belongs to a frozen project and cannot be modified/deleted.` Deleting the project workspace itself via DELETE /projects/{id} is still allowed; linked artifacts are preserved and stop being locked once no frozen project references them.",
     fix: [
       "Read-only analysis still works: GET the project, library items, run results and exports.",
       "To iterate on a new idea, create a new project (dates are locked per project) and save new unlinked artifacts.",
@@ -409,13 +409,13 @@ export const TROUBLESHOOTING: TroubleshootingCase[] = [
   },
   {
     id: "frozen-forever",
-    symptom: "409 deleting a project or artifacts, or trying to reset OOS / unfreeze",
+    symptom: "409 editing/deleting linked artifacts, or trying to reset OOS / unfreeze",
     code: "409",
     tone: "var(--status-critical)",
     cause:
-      "Frozen and deployed projects are locked forever: DELETE /projects/{id} returns `Project is frozen and locked forever; it cannot be deleted.` There is no unfreeze, OOS reset, or deploy-undo endpoint; once OOS is recorded it is one-time and immutable.",
+      "Frozen and deployed projects are locked against edits/deletes of linked artifacts forever, and there is no unfreeze, OOS reset, or deploy-undo endpoint; once OOS is recorded it is one-time and immutable. DELETE /projects/{id} still works for the project workspace itself.",
     fix: [
-      "DELETE /projects/{id} works only while status is building (linked notebooks, strategies and portfolios are preserved).",
+      "DELETE /projects/{id} works for any lifecycle status; linked notebooks, strategies and portfolios are preserved (and become editable again if no other frozen project locks them).",
       "Check the project's status and oos_evaluated fields via GET /projects/{id} before attempting lifecycle actions.",
       "Treat freeze and the one-time OOS run as final; duplicate the research in a new project if you need to iterate.",
     ],
@@ -575,7 +575,7 @@ export const MCP_GROUPS: {
       { name: "update_project(project_id, name=None, description=None, universe_index=None, benchmark_symbol=None, notes=None, notebook_ids=None, strategy_ids=None, portfolio_ids=None)", note: "Partial update of a building project's brief/links; dates immutable; frozen/deployed reject all updates." },
       { name: "freeze_project(project_id)", note: "Freeze a fully layered project (≥1 alpha, exactly 1 beta, linked layered portfolio with non-zero weight) — irreversible." },
       { name: "deploy_project(project_id)", note: "Mark a frozen, OOS-evaluated project deployed to IBKR paper. Do not call while live deployment is under construction; UI does not expose deploy." },
-      { name: "delete_project(project_id)", note: "Delete a building project workspace; linked artifacts are preserved." },
+      { name: "delete_project(project_id)", note: "Delete a project workspace (any status); linked artifacts are preserved." },
       { name: "update_settings(...)", note: "Partial update of global defaults (only passed fields change). Curated subset: rebalance_frequency, max_gross_leverage, risk_free_rate, aum, commission_bps, slippage_bps, mer_annual, financing_spread, collateral_haircut, short_borrow_bps, margin_mode, allow_revolver, agent_base_url, agent_model. Reg-T internals, tax defaults and the agent API key are UI-only." },
     ],
   },
@@ -1016,7 +1016,7 @@ console.log(afterOpt.validation_optimization_run_id, afterOpt.validation_optimiz
       "Lock the project and its linked artifacts and unlock the one-time OOS route choice. Freeze validates the layered setup: ≥1 linked alpha strategy, exactly 1 linked beta strategy, and a linked portfolio with alpha + beta sleeves and non-zero total weight.",
     details: [
       "Double-check GET /projects/{projectId}: strategy_ids includes the alpha and beta ids, portfolio_ids includes the layered portfolio, and status is still building.",
-      "On success status becomes frozen, frozen_at is set, project/artifact edits and deletes return 409 forever, and non-OOS accounting runs with project_id are rejected.",
+      "On success status becomes frozen, frozen_at is set, project/artifact edits and linked-artifact deletes return 409 forever, and non-OOS accounting runs with project_id are rejected. The project workspace itself can still be deleted (linked artifacts preserved).",
       "Freezing does not unlock general OOS data visibility — research notebook/explorer data stays capped at Validation end until the one-time OOS test is recorded.",
     ],
     snippet: {
